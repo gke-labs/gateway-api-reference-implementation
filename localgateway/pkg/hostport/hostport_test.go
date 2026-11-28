@@ -2027,3 +2027,592 @@ func TestHostPortAddressProvider_ExistingDeploymentUnchangedWhenPortLimitExceede
 		t.Errorf("expected Deployment to be unchanged (resourceVersion %s != %s)", currentDeployment.ResourceVersion, initialDeployment.ResourceVersion)
 	}
 }
+
+func TestHostPortAddressProvider_HostPortConflictDetectedAndCleared(t *testing.T) {
+	fixture, ctx := setupHostPortsFixture(t)
+
+	// 1. First Gateway schedules on node-1 and holds host port 80.
+	firstPod := fixture.createPod(t, ctx, "gw-hp-pod", "node-1", true)
+	fixture.setDeploymentReady(t, ctx, true)
+
+	firstAddresses, err := fixture.provider.GatewayAddresses(ctx, fixture.gateway, nil)
+	if err != nil {
+		t.Fatalf("unexpected error for first Gateway: %v", err)
+	}
+	if len(firstAddresses) != 2 || firstAddresses[0].Value != "10.0.0.5" {
+		t.Fatalf("expected node-1 addresses for first Gateway, got %+v", firstAddresses)
+	}
+
+	// 2. Second Gateway requests the same host port; its pod cannot schedule.
+	secondGateway := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gw-hp-second",
+			Namespace: fixture.gateway.Namespace,
+			UID:       types.UID("gw-hp-second-uid"),
+		},
+		Spec: gatewayv1.GatewaySpec{
+			Listeners: []gatewayv1.Listener{
+				{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			},
+		},
+	}
+
+	_, err = fixture.provider.GatewayAddresses(ctx, secondGateway, nil)
+	assertNoUnexpectedError(t, err)
+
+	secondDeploymentName := state.ResourceNameForGateway(secondGateway.Name)
+	var secondDeployment appsv1.Deployment
+	if err := fixture.client.Get(ctx, types.NamespacedName{Namespace: secondGateway.Namespace, Name: secondDeploymentName}, &secondDeployment); err != nil {
+		t.Fatalf("failed to get second Deployment: %v", err)
+	}
+	if secondDeployment.UID == "" {
+		secondDeployment.UID = types.UID("deploy-uid-hp-second")
+		if err := fixture.client.Update(ctx, &secondDeployment); err != nil {
+			t.Fatalf("failed to set second Deployment UID: %v", err)
+		}
+	}
+
+	secondReplicaSet := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      secondDeployment.Name + "-7b9f8c6d5",
+			Namespace: secondDeployment.Namespace,
+			UID:       types.UID("rs-uid-hp-second"),
+			Labels:    secondDeployment.Labels,
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion:         "apps/v1",
+					Kind:               "Deployment",
+					Name:               secondDeployment.Name,
+					UID:                secondDeployment.UID,
+					Controller:         state.Ptr(true),
+					BlockOwnerDeletion: state.Ptr(true),
+				},
+			},
+		},
+	}
+	if err := fixture.client.Create(ctx, secondReplicaSet); err != nil {
+		t.Fatalf("failed to create second ReplicaSet: %v", err)
+	}
+
+	schedulerMessage := "0/1 nodes are available: 1 node(s) didn't have free ports for the requested pod ports. preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod."
+	secondPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "gw-hp-second-pod",
+			Namespace: secondGateway.Namespace,
+			UID:       types.UID("pod-uid-gw-hp-second"),
+			Labels: map[string]string{
+				singlepod.LabelGatewayName: singlepod.LabelValueForGateway(secondGateway.Name),
+				singlepod.LabelAppName:     singlepod.AppNameValue,
+				singlepod.LabelManagedBy:   singlepod.ManagedByValue,
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion:         "apps/v1",
+					Kind:               "ReplicaSet",
+					Name:               secondReplicaSet.Name,
+					UID:                secondReplicaSet.UID,
+					Controller:         state.Ptr(true),
+					BlockOwnerDeletion: state.Ptr(true),
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{
+				{
+					Type:    corev1.PodScheduled,
+					Status:  corev1.ConditionFalse,
+					Reason:  corev1.PodReasonUnschedulable,
+					Message: schedulerMessage,
+				},
+			},
+		},
+	}
+	if err := fixture.client.Create(ctx, secondPod); err != nil {
+		t.Fatalf("failed to create second pod: %v", err)
+	}
+
+	secondAddresses, err := fixture.provider.GatewayAddresses(ctx, secondGateway, nil)
+	conditionError := requireConditionError(t, err)
+	if len(secondAddresses) != 0 {
+		t.Errorf("expected 0 addresses on host-port conflict, got %+v", secondAddresses)
+	}
+	if conditionError.Reason != string(gatewayv1.GatewayReasonAddressNotUsable) {
+		t.Errorf("expected Reason=%q, got %q", gatewayv1.GatewayReasonAddressNotUsable, conditionError.Reason)
+	}
+	if !strings.Contains(conditionError.Message, schedulerMessage) {
+		t.Errorf("expected conflict message to include scheduler message %q, got %q", schedulerMessage, conditionError.Message)
+	}
+
+	// 3. Remove the first Gateway's pod and schedule the second Gateway's pod onto node-1.
+	if err := fixture.client.Delete(ctx, firstPod); err != nil {
+		t.Fatalf("failed to delete first pod: %v", err)
+	}
+	secondPod.Spec.NodeName = "node-1"
+	secondPod.Status.Phase = corev1.PodRunning
+	secondPod.Status.Conditions = []corev1.PodCondition{
+		{
+			Type:   corev1.PodScheduled,
+			Status: corev1.ConditionTrue,
+		},
+	}
+	if err := fixture.client.Update(ctx, secondPod); err != nil {
+		t.Fatalf("failed to schedule second pod: %v", err)
+	}
+
+	// While Deployment is not yet ready, the conflict clears and transitions to Pending with node-1 addresses.
+	secondAddresses, err = fixture.provider.GatewayAddresses(ctx, secondGateway, nil)
+	conditionError = requireConditionError(t, err)
+	if conditionError.Reason != string(gatewayv1.GatewayReasonPending) {
+		t.Errorf("expected Pending once scheduled before Deployment is ready, got %+v", conditionError)
+	}
+	if len(secondAddresses) != 2 || secondAddresses[0].Value != "10.0.0.5" || secondAddresses[1].Value != "2001:db8::5" {
+		t.Errorf("expected node-1 addresses [10.0.0.5, 2001:db8::5], got %+v", secondAddresses)
+	}
+
+	// Once Deployment becomes available, no error is returned and node-1 addresses remain reported.
+	if err := fixture.client.Get(ctx, types.NamespacedName{Namespace: secondGateway.Namespace, Name: secondDeploymentName}, &secondDeployment); err != nil {
+		t.Fatalf("failed to get second Deployment: %v", err)
+	}
+	secondDeployment.Status.ReadyReplicas = 1
+	if err := fixture.client.Status().Update(ctx, &secondDeployment); err != nil {
+		t.Fatalf("failed to update second Deployment status: %v", err)
+	}
+
+	secondAddresses, err = fixture.provider.GatewayAddresses(ctx, secondGateway, nil)
+	if err != nil {
+		t.Fatalf("expected host-port conflict to clear after scheduling, got err: %v", err)
+	}
+	if len(secondAddresses) != 2 || secondAddresses[0].Value != "10.0.0.5" || secondAddresses[1].Value != "2001:db8::5" {
+		t.Fatalf("expected [10.0.0.5, 2001:db8::5] after scheduling, got %+v", secondAddresses)
+	}
+}
+
+func TestHostPortAddressProvider_HostPortConflictMixedNodeReasons(t *testing.T) {
+	fixture, ctx := setupHostPortsFixture(t)
+
+	pod := fixture.createPod(t, ctx, "gw-hp-mixed-unschedulable", "", true)
+	schedulerMessage := "0/2 nodes are available: 1 node(s) didn't have free ports for the requested pod ports, 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }."
+	pod.Status = corev1.PodStatus{
+		Phase: corev1.PodPending,
+		Conditions: []corev1.PodCondition{
+			{
+				Type:    corev1.PodScheduled,
+				Status:  corev1.ConditionFalse,
+				Reason:  corev1.PodReasonUnschedulable,
+				Message: schedulerMessage,
+			},
+		},
+	}
+	if err := fixture.client.Status().Update(ctx, pod); err != nil {
+		t.Fatalf("failed to update pod status: %v", err)
+	}
+
+	addresses, err := fixture.provider.GatewayAddresses(ctx, fixture.gateway, nil)
+	conditionError := requireConditionError(t, err)
+	if len(addresses) != 0 {
+		t.Errorf("expected 0 addresses, got %+v", addresses)
+	}
+	if conditionError.Reason != string(gatewayv1.GatewayReasonAddressNotUsable) {
+		t.Errorf("expected Reason=%q for mixed scheduler failure containing port conflict, got %q", gatewayv1.GatewayReasonAddressNotUsable, conditionError.Reason)
+	}
+	if !strings.Contains(conditionError.Message, schedulerMessage) {
+		t.Errorf("expected message to contain %q, got %q", schedulerMessage, conditionError.Message)
+	}
+}
+
+func TestHostPortAddressProvider_UnschedulableNonHostPortReasons(t *testing.T) {
+	conflictSchedulerMessage := "0/1 nodes are available: 1 node(s) didn't have free ports for the requested pod ports."
+
+	testCases := []struct {
+		name        string
+		owned       bool
+		terminating bool
+		phase       corev1.PodPhase
+		conditions  []corev1.PodCondition
+	}{
+		{
+			name:  "insufficient CPU is not a host-port conflict",
+			owned: true,
+			phase: corev1.PodPending,
+			conditions: []corev1.PodCondition{
+				{
+					Type:    corev1.PodScheduled,
+					Status:  corev1.ConditionFalse,
+					Reason:  corev1.PodReasonUnschedulable,
+					Message: "0/1 nodes are available: 1 Insufficient cpu.",
+				},
+			},
+		},
+		{
+			name:  "untolerated taint alone is not a host-port conflict",
+			owned: true,
+			phase: corev1.PodPending,
+			conditions: []corev1.PodCondition{
+				{
+					Type:    corev1.PodScheduled,
+					Status:  corev1.ConditionFalse,
+					Reason:  corev1.PodReasonUnschedulable,
+					Message: "0/1 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }.",
+				},
+			},
+		},
+		{
+			name:  "scheduling gated reason is ignored",
+			owned: true,
+			phase: corev1.PodPending,
+			conditions: []corev1.PodCondition{
+				{
+					Type:    corev1.PodScheduled,
+					Status:  corev1.ConditionFalse,
+					Reason:  corev1.PodReasonSchedulingGated,
+					Message: conflictSchedulerMessage,
+				},
+			},
+		},
+		{
+			name:  "PodScheduled True is ignored",
+			owned: true,
+			phase: corev1.PodPending,
+			conditions: []corev1.PodCondition{
+				{
+					Type:    corev1.PodScheduled,
+					Status:  corev1.ConditionTrue,
+					Reason:  corev1.PodReasonUnschedulable,
+					Message: conflictSchedulerMessage,
+				},
+			},
+		},
+		{
+			name:  "failed pod with conflict condition is ignored",
+			owned: true,
+			phase: corev1.PodFailed,
+			conditions: []corev1.PodCondition{
+				{
+					Type:    corev1.PodScheduled,
+					Status:  corev1.ConditionFalse,
+					Reason:  corev1.PodReasonUnschedulable,
+					Message: conflictSchedulerMessage,
+				},
+			},
+		},
+		{
+			name:        "terminating unscheduled pod is ignored",
+			owned:       true,
+			terminating: true,
+			phase:       corev1.PodPending,
+			conditions: []corev1.PodCondition{
+				{
+					Type:    corev1.PodScheduled,
+					Status:  corev1.ConditionFalse,
+					Reason:  corev1.PodReasonUnschedulable,
+					Message: conflictSchedulerMessage,
+				},
+			},
+		},
+		{
+			name:  "unowned pod matching labels is ignored",
+			owned: false,
+			phase: corev1.PodPending,
+			conditions: []corev1.PodCondition{
+				{
+					Type:    corev1.PodScheduled,
+					Status:  corev1.ConditionFalse,
+					Reason:  corev1.PodReasonUnschedulable,
+					Message: conflictSchedulerMessage,
+				},
+			},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			fixture, ctx := setupHostPortsFixture(t)
+			pod := fixture.createPod(t, ctx, "test-pod", "", testCase.owned)
+			if testCase.terminating {
+				pod.Finalizers = []string{"test.finalizer"}
+				if err := fixture.client.Update(ctx, pod); err != nil {
+					t.Fatalf("failed to add finalizer: %v", err)
+				}
+			}
+			pod.Status = corev1.PodStatus{
+				Phase:      testCase.phase,
+				Conditions: testCase.conditions,
+			}
+			if err := fixture.client.Status().Update(ctx, pod); err != nil {
+				t.Fatalf("failed to update pod status: %v", err)
+			}
+			if testCase.terminating {
+				if err := fixture.client.Delete(ctx, pod); err != nil {
+					t.Fatalf("failed to mark pod terminating: %v", err)
+				}
+			}
+
+			addresses, err := fixture.provider.GatewayAddresses(ctx, fixture.gateway, nil)
+			conditionError := requireConditionError(t, err)
+			if len(addresses) != 0 {
+				t.Errorf("expected 0 addresses, got %+v", addresses)
+			}
+			if conditionError.Reason != string(gatewayv1.GatewayReasonAddressNotAssigned) {
+				t.Errorf("expected Reason=%q, got %+v", gatewayv1.GatewayReasonAddressNotAssigned, conditionError)
+			}
+		})
+	}
+}
+
+func TestHostPortAddressProvider_HostPortConflictIgnoredWhenScheduledPodExists(t *testing.T) {
+	fixture, ctx := setupHostPortsFixture(t)
+
+	// Old pod is terminating on node-1 while holding the host port.
+	oldPod := fixture.createPod(t, ctx, "pod-old", "node-1", true)
+	oldPod.Finalizers = []string{"test.finalizer"}
+	if err := fixture.client.Update(ctx, oldPod); err != nil {
+		t.Fatalf("failed to add finalizer to old pod: %v", err)
+	}
+	if err := fixture.client.Delete(ctx, oldPod); err != nil {
+		t.Fatalf("failed to mark old pod terminating: %v", err)
+	}
+
+	// Replacement pod is temporarily unschedulable until oldPod releases the port.
+	newPod := fixture.createPod(t, ctx, "pod-new", "", true)
+	newPod.Status = corev1.PodStatus{
+		Phase: corev1.PodPending,
+		Conditions: []corev1.PodCondition{
+			{
+				Type:    corev1.PodScheduled,
+				Status:  corev1.ConditionFalse,
+				Reason:  corev1.PodReasonUnschedulable,
+				Message: "0/1 nodes are available: 1 node(s) didn't have free ports for the requested pod ports.",
+			},
+		},
+	}
+	if err := fixture.client.Status().Update(ctx, newPod); err != nil {
+		t.Fatalf("failed to update new pod status: %v", err)
+	}
+
+	addresses, err := fixture.provider.GatewayAddresses(ctx, fixture.gateway, nil)
+	conditionError := requireConditionError(t, err)
+	if conditionError.Reason != string(gatewayv1.GatewayReasonPending) {
+		t.Errorf("expected Pending while terminating scheduled pod holds node-1, got %+v", conditionError)
+	}
+	if len(addresses) != 2 || addresses[0].Value != "10.0.0.5" || addresses[1].Value != "2001:db8::5" {
+		t.Errorf("expected node-1 addresses while terminating pod still runs, got %+v", addresses)
+	}
+}
+
+func TestHostPortAddressProvider_GatewayReconciler_HostPortConflictEndToEnd(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add clientgoscheme: %v", err)
+	}
+	if err := gatewayv1.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add gatewayv1: %v", err)
+	}
+
+	stateStore := state.NewState()
+	stateStore.SetControllerName("test-controller")
+
+	gatewayClass := &gatewayv1.GatewayClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-class"},
+		Spec:       gatewayv1.GatewayClassSpec{ControllerName: "test-controller"},
+	}
+
+	gateway := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "conflicted-gw",
+			Namespace:  "test-ns",
+			UID:        types.UID("gw-uid-conflict-e2e"),
+			Generation: 1,
+		},
+		Spec: gatewayv1.GatewaySpec{
+			GatewayClassName: "test-class",
+			Listeners: []gatewayv1.Listener{
+				{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			},
+		},
+	}
+
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-1"},
+		Status: corev1.NodeStatus{
+			Addresses: []corev1.NodeAddress{
+				{Type: corev1.NodeInternalIP, Address: "10.200.0.1"},
+			},
+		},
+	}
+
+	bundleConfigMap := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      spiffe.BundleConfigMapName,
+		},
+		Data: map[string]string{
+			spiffe.BundleDataKey: "test-trust-bundle",
+		},
+	}
+
+	stateStore.UpsertGatewayClass(gatewayClass)
+	stateStore.UpsertGateway(gateway)
+	stateStore.Recompute()
+
+	testClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(gatewayClass, gateway, node, bundleConfigMap).
+		WithStatusSubresource(gateway).
+		WithReturnManagedFields().
+		Build()
+
+	ctx := t.Context()
+	provider, err := New(testClient, testClient, "default")
+	if err != nil {
+		t.Fatalf("failed to create HostPortAddressProvider: %v", err)
+	}
+	stateStore.SetSupportedAddressTypes(provider.SupportedAddressTypes())
+
+	reconciler := &controller.GatewayReconciler{
+		Client:          testClient,
+		Scheme:          scheme,
+		State:           stateStore,
+		ControllerName:  "test-controller",
+		AddressProvider: provider,
+	}
+
+	request := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "test-ns", Name: "conflicted-gw"}}
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("unexpected error on initial reconcile: %v", err)
+	}
+
+	deploymentName := state.ResourceNameForGateway("conflicted-gw")
+	var deployment appsv1.Deployment
+	if err := testClient.Get(ctx, types.NamespacedName{Namespace: "test-ns", Name: deploymentName}, &deployment); err != nil {
+		t.Fatalf("failed to get Deployment: %v", err)
+	}
+	if deployment.UID == "" {
+		deployment.UID = types.UID("deploy-uid-conflict-e2e")
+		if err := testClient.Update(ctx, &deployment); err != nil {
+			t.Fatalf("failed to update Deployment UID: %v", err)
+		}
+	}
+
+	replicaSet := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      deployment.Name + "-5d8c7f4b2",
+			Namespace: deployment.Namespace,
+			UID:       types.UID("rs-uid-conflict-e2e"),
+			Labels:    deployment.Labels,
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion:         "apps/v1",
+					Kind:               "Deployment",
+					Name:               deployment.Name,
+					UID:                deployment.UID,
+					Controller:         state.Ptr(true),
+					BlockOwnerDeletion: state.Ptr(true),
+				},
+			},
+		},
+	}
+	if err := testClient.Create(ctx, replicaSet); err != nil {
+		t.Fatalf("failed to create ReplicaSet: %v", err)
+	}
+
+	// 1. Pod is unschedulable due to a host-port conflict.
+	schedulerMessage := "0/1 nodes are available: 1 node(s) didn't have free ports for the requested pod ports."
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "conflicted-gw-pod",
+			Namespace: "test-ns",
+			UID:       types.UID("pod-uid-conflict-e2e"),
+			Labels: map[string]string{
+				singlepod.LabelGatewayName: singlepod.LabelValueForGateway("conflicted-gw"),
+				singlepod.LabelAppName:     singlepod.AppNameValue,
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion:         "apps/v1",
+					Kind:               "ReplicaSet",
+					Name:               replicaSet.Name,
+					UID:                replicaSet.UID,
+					Controller:         state.Ptr(true),
+					BlockOwnerDeletion: state.Ptr(true),
+				},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			Conditions: []corev1.PodCondition{
+				{
+					Type:    corev1.PodScheduled,
+					Status:  corev1.ConditionFalse,
+					Reason:  corev1.PodReasonUnschedulable,
+					Message: schedulerMessage,
+				},
+			},
+		},
+	}
+	if err := testClient.Create(ctx, pod); err != nil {
+		t.Fatalf("failed to create pod: %v", err)
+	}
+
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("unexpected error reconciling conflicted pod: %v", err)
+	}
+	stateStore.Recompute()
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("unexpected error reconciling after recompute: %v", err)
+	}
+
+	var reconciledGateway gatewayv1.Gateway
+	if err := testClient.Get(ctx, request.NamespacedName, &reconciledGateway); err != nil {
+		t.Fatalf("failed to get reconciled Gateway: %v", err)
+	}
+	if len(reconciledGateway.Status.Addresses) != 0 {
+		t.Fatalf("expected 0 addresses on host-port conflict, got %+v", reconciledGateway.Status.Addresses)
+	}
+	programmedCondition := state.FindCondition(reconciledGateway.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+	if programmedCondition == nil || programmedCondition.Status != metav1.ConditionFalse || programmedCondition.Reason != string(gatewayv1.GatewayReasonAddressNotUsable) {
+		t.Fatalf("expected Programmed=False/AddressNotUsable, got %+v", programmedCondition)
+	}
+	if !strings.Contains(programmedCondition.Message, schedulerMessage) {
+		t.Errorf("expected Programmed message to include %q, got %q", schedulerMessage, programmedCondition.Message)
+	}
+
+	// 2. Conflicting Gateway goes away; pod schedules onto worker-1 and becomes ready.
+	pod.Spec.NodeName = "worker-1"
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.Conditions = []corev1.PodCondition{
+		{
+			Type:   corev1.PodScheduled,
+			Status: corev1.ConditionTrue,
+		},
+	}
+	if err := testClient.Update(ctx, pod); err != nil {
+		t.Fatalf("failed to schedule pod: %v", err)
+	}
+	if err := testClient.Get(ctx, types.NamespacedName{Namespace: "test-ns", Name: deploymentName}, &deployment); err != nil {
+		t.Fatalf("failed to get Deployment before marking ready: %v", err)
+	}
+	deployment.Status.ReadyReplicas = 1
+	if err := testClient.Status().Update(ctx, &deployment); err != nil {
+		t.Fatalf("failed to mark Deployment ready: %v", err)
+	}
+
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("unexpected error reconciling scheduled pod: %v", err)
+	}
+	stateStore.Recompute()
+	if _, err := reconciler.Reconcile(ctx, request); err != nil {
+		t.Fatalf("unexpected error reconciling scheduled pod after recompute: %v", err)
+	}
+
+	if err := testClient.Get(ctx, request.NamespacedName, &reconciledGateway); err != nil {
+		t.Fatalf("failed to get reconciled Gateway: %v", err)
+	}
+	if len(reconciledGateway.Status.Addresses) != 1 || reconciledGateway.Status.Addresses[0].Value != "10.200.0.1" {
+		t.Fatalf("expected Gateway address [10.200.0.1], got %+v", reconciledGateway.Status.Addresses)
+	}
+	programmedCondition = state.FindCondition(reconciledGateway.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+	if programmedCondition == nil || programmedCondition.Status != metav1.ConditionTrue || programmedCondition.Reason != string(gatewayv1.GatewayReasonProgrammed) {
+		t.Fatalf("expected Programmed=True/Programmed after conflict clears, got %+v", programmedCondition)
+	}
+}
