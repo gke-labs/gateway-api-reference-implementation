@@ -17,6 +17,7 @@ package engine
 import (
 	"bytes"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,7 +27,14 @@ type gatedLog struct {
 	Log
 	durableLSN    atomic.Uint64
 	maxLSN        atomic.Uint64
+	mu            sync.Mutex
 	onSyncThrough func(uint64)
+}
+
+func (g *gatedLog) setOnSyncThrough(fn func(uint64)) {
+	g.mu.Lock()
+	g.onSyncThrough = fn
+	g.mu.Unlock()
 }
 
 func (g *gatedLog) MaxLSN() uint64 {
@@ -39,8 +47,11 @@ func (g *gatedLog) MaxLSN() uint64 {
 func (g *gatedLog) DurableLSN() uint64 { return g.durableLSN.Load() }
 
 func (g *gatedLog) SyncThrough(lsn uint64) error {
-	if g.onSyncThrough != nil {
-		g.onSyncThrough(lsn)
+	g.mu.Lock()
+	hook := g.onSyncThrough
+	g.mu.Unlock()
+	if hook != nil {
+		hook(lsn)
 	}
 	if lsn > g.durableLSN.Load() {
 		return ErrNotDurable
@@ -114,7 +125,7 @@ func TestBlockPool_ErrNotDurableFlushAndIdleSweep(t *testing.T) {
 	}
 
 	// Simulate a concurrent writer advancing DirtyLSN while the flush is in flight.
-	log.onSyncThrough = func(uint64) { pool.MarkDirty(1, 20) }
+	log.setOnSyncThrough(func(uint64) { pool.MarkDirty(1, 20) })
 	if err := pool.FlushPage(1); !errors.Is(err, ErrNotDurable) {
 		t.Fatalf("FlushPage error = %v, want ErrNotDurable", err)
 	}
@@ -129,7 +140,7 @@ func TestBlockPool_ErrNotDurableFlushAndIdleSweep(t *testing.T) {
 	}
 	pool.mu.Unlock()
 
-	log.onSyncThrough = nil
+	log.setOnSyncThrough(nil)
 	log.durableLSN.Store(20)
 	if err := pool.FlushPage(1); err != nil {
 		t.Fatalf("retry FlushPage: %v", err)
@@ -140,6 +151,67 @@ func TestBlockPool_ErrNotDurableFlushAndIdleSweep(t *testing.T) {
 		t.Fatalf("after retry flush: dirty=%v dirtyLSN=%d physicalBlock=%d", descriptor.Dirty, descriptor.DirtyLSN, descriptor.PhysicalBlock)
 	}
 	pool.mu.Unlock()
+}
+
+func TestBlockPool_ErrNotDurableReclaimFailureIsFatal(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(WithDir(dir), WithCreate(), WithNumPoolBlocks(2), WithCompressionCodec(CodecNone))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	if err := store.Put("t", "k1", bytes.Repeat([]byte("a"), 2500)); err != nil {
+		t.Fatalf("Put k1: %v", err)
+	}
+
+	gated := &gatedLog{Log: store.wal}
+	gated.durableLSN.Store(0)
+	// Stop backgroundIdleSweep before replacing bp.wal so no goroutine reads bp.wal concurrently.
+	stopBackgroundSweep(store.bp)
+	store.bp.SetOnFailure(nil)
+	store.bp.wal = gated
+	store.cp.wal = gated
+	t.Cleanup(func() {
+		gated.setOnSyncThrough(nil)
+		gated.durableLSN.Store(^uint64(0))
+		if closeErr := store.Close(); closeErr != nil {
+			t.Errorf("store.Close: %v", closeErr)
+		}
+	})
+
+	// Corrupt reclamation by freeing the newly allocated batch block before SyncThrough returns ErrNotDurable.
+	gated.setOnSyncThrough(func(uint64) {
+		store.buddy.mu.Lock()
+		var allocated []uint64
+		for block := range store.buddy.allocated {
+			allocated = append(allocated, block)
+		}
+		store.buddy.mu.Unlock()
+		for _, block := range allocated {
+			if freeErr := store.buddy.Free(block); freeErr != nil {
+				t.Errorf("buddy.Free(%d): %v", block, freeErr)
+			}
+		}
+	})
+
+	err = store.Checkpoint()
+	if err == nil {
+		t.Fatalf("Checkpoint succeeded, want fatal error")
+	}
+	if errors.Is(err, ErrNotDurable) {
+		t.Fatalf("reclamation failure must not match ErrNotDurable: %v", err)
+	}
+	if !errors.Is(err, ErrFailed) || !errors.Is(store.Err(), ErrFailed) {
+		t.Fatalf("expected engine to enter failed state on reclamation failure: err=%v store.Err()=%v", err, store.Err())
+	}
+}
+
+func stopBackgroundSweep(pool *BlockPool) {
+	close(pool.bgStop)
+	<-pool.bgDone
+	pool.bgStop = make(chan struct{})
+	pool.bgDone = make(chan struct{})
+	close(pool.bgDone)
 }
 
 func TestCheckpointer_SyncThroughGatesMetaAdvance(t *testing.T) {
@@ -204,6 +276,8 @@ func TestEngine_ErrNotDurableAndPositions(t *testing.T) {
 
 	gated := &gatedLog{Log: store.wal}
 	gated.durableLSN.Store(2)
+	// Stop backgroundIdleSweep before replacing bp.wal so no goroutine reads bp.wal concurrently.
+	stopBackgroundSweep(store.bp)
 	store.bp.wal = gated
 	store.cp.wal = gated
 

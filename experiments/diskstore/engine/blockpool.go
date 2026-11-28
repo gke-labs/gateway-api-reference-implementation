@@ -862,7 +862,13 @@ func (bp *BlockPool) flushBlockRunUnlocked(chunk []*PageDesc) error {
 			}
 		}
 		if len(freeErrs) > 0 {
-			flushErr = errors.Join(flushErr, fmt.Errorf("failed to free batch blocks on flush failure: %w", errors.Join(freeErrs...)))
+			if notDurable {
+				// Block reclamation failure is fatal; do not wrap ErrNotDurable so
+				// callers cannot mistake it for a transient durability wait.
+				flushErr = fmt.Errorf("failed to free batch blocks after %v: %w", flushErr, errors.Join(freeErrs...))
+			} else {
+				flushErr = errors.Join(flushErr, fmt.Errorf("failed to free batch blocks on flush failure: %w", errors.Join(freeErrs...)))
+			}
 		}
 		if (!notDurable || len(freeErrs) > 0) && bp.onFailure != nil {
 			bp.onFailure(flushErr)
