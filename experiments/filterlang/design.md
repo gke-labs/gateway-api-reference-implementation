@@ -46,9 +46,9 @@ It provides readable in-process scripts whose type, null-handling, and pattern-s
    Any non-nullable type `T` can form a nullable type `T | None`.
    The type checker requires explicit `is None` or `is not None` narrowing before code uses a nullable value as `T`.
 4. **Bound CPU, stack, and memory per request.**
-   The evaluator enforces explicit step, recursion, loop, and allocation limits with no ambient I/O.
+   The evaluator enforces explicit step, call-depth, and allocation limits with no ambient I/O.
 5. **Stay pure Go and small enough to audit.**
-   The language core uses only the Go standard library and breaks down into small PRs matching the repository's 200-line budget (including tests).
+   The language core uses only the Go standard library and breaks down into small PRs targeting roughly 200 non-test lines each.
 
 ### Non-Goals
 
@@ -103,7 +103,7 @@ filterlang defines a small, indentation-delimited subset of Python syntax.
 - **Line continuation:** The lexer ignores embedded newlines and indentation inside `(...)`, `[...]`, or `{...}`.
   The lexer rejects backslash line continuations outside delimiters.
 - **Identifiers and keywords:** Identifiers use ASCII letters, digits, and underscores (`[A-Za-z_][A-Za-z0-9_]*`).
-  Reserved keywords are `and`, `break`, `continue`, `def`, `elif`, `else`, `False`, `for`, `if`, `in`, `is`, `None`, `not`, `or`, `pass`, `return`, and `True`.
+  Reserved keywords are `and`, `break`, `continue`, `def`, `elif`, `else`, `False`, `for`, `if`, `in`, `is`, `None`, `not`, `or`, `pass`, `return`, `True`, and `while`.
 
 ### Literals and Expressions
 
@@ -167,7 +167,7 @@ Inside a function body, filterlang supports:
 - Local assignment and rebinding: `x = expr` or `x: Type = expr`.
 - Tuple unpacking assignment: `prefix, target = pair`.
 - Conditionals: `if cond:`, `elif cond:`, and `else:`.
-- Bounded loops: `for item in iterable:` and `for first, second in pairs:`, with `break` and `continue`.
+- Loops: `for item in iterable:`, `for first, second in pairs:`, and `while cond:`, with `break` and `continue`.
 - Explicit returns: `return expr`.
 - Empty placeholder: `pass`.
 
@@ -179,7 +179,7 @@ filterlang omits these Python features by design:
   Omitting classes keeps the type system structural and avoids mutable object graphs.
 - **Exceptions (`try`, `except`, `finally`, `raise`):** Scripts handle recoverable absence through `T | None`, which the compiler checks ahead of time.
   Unrecoverable faults (budget exhaustion, division by zero, or invalid HTTP output) abort the script immediately and fail closed.
-- **`while` loops and generators:** Bounded `for` loops over finite collections and bounded `range` prevent accidental infinite loops while the step budget caps total work.
+- **Generators (`yield`):** Scripts iterate over finite collections or loop with `while` under the step and allocation budgets rather than suspending frames as generators.
 - **Dynamic evaluation and reflection (`eval`, `exec`, `getattr`, `setattr`, `__import__`):** The compiler resolves every name, attribute, and function call statically.
 - **Arbitrary imports and I/O modules:** Scripts can reference only the fixed host prelude.
 - **Mutation aliasing (in-place list or dict mutation and mutable globals):** All composite values (`list`, `dict`, `tuple`) are immutable.
@@ -187,7 +187,7 @@ filterlang omits these Python features by design:
 - **Closures, nested `def`, `lambda`, `*args`, and `**kwargs`:** First-order top-level functions with fixed arity keep type inference and call-stack analysis simple.
 - **Floating-point numbers (`float`) and sets (`set`):** HTTP redirect and header filters operate on strings, integers, booleans, lists, and dicts.
   Omitting `float` avoids NaN, infinity, and rounding edge cases.
-- **Implicit truthiness:** The type checker rejects `if s:` when `s` has type `str`, `list[T]`, or `T | None`.
+- **Implicit truthiness:** The type checker rejects `if s:` or `while s:` when `s` has type `str`, `list[T]`, or `T | None`.
   Requiring `bool` prevents confusing empty strings (`""`) with missing values (`None`).
 
 ## Type System
@@ -215,7 +215,8 @@ The type checker enforces five invariants:
 1. **Flat nullability:** The type checker normalizes `(T | None) | None` to `T | None` and `None | None` to `None`.
    `T | None` wraps a single non-nullable type `T`.
    General union types such as `int | str` do not exist.
-2. **No implicit coercions:** Every operator, f-string interpolation, and function parameter rejects mismatched types.
+2. **No implicit coercions:** Every operator, condition (`if`, `elif`, and `while`), f-string interpolation, and function parameter rejects mismatched types.
+   Conditions must have type `bool`.
    The only implicit widening passes or returns a non-nullable `T` where `T | None` is expected.
 3. **Null safety:** The type checker rejects passing `T | None` to a parameter of type `T`, interpolating `T | None` in an f-string, applying operators to `T | None`, or accessing attributes and methods on `T | None` until control flow narrows the value to `T`.
 4. **Sound narrowing:** The type checker narrows only immutable bindings and local variable slots whose reassignments it tracks within the current function.
@@ -263,6 +264,7 @@ The checker supports four narrowing forms:
      Inside the matching `else:`, it narrows `x` to `None`.
    - Inside `if x is None:`, the checker narrows `x` to `None`.
      Inside the matching `else:`, it narrows `x` to `T`.
+   - Inside `while x is not None:`, the checker narrows `x` from `T | None` to `T` at the start of the loop body.
 2. **Guard-clause early exit:**
    When every path inside `if x is None:` exits (`return`, `break`, or `continue`), the checker narrows `x` to `T` for all statements after the `if` block.
    ```python
@@ -279,6 +281,7 @@ The checker supports four narrowing forms:
      This enables both `if go_get is None or go_get != "1":` (where `go_get` narrows to `str` before `!= "1"`) and `if a is None or b is None: return next()` (where both `a` and `b` narrow after the guard).
 4. **Rebinding invalidation:**
    When a statement reassigns `x = expr`, the checker checks `expr` against `x`'s slot type (widening an unannotated slot via `join`) and resets `x`'s narrowed type to the type of `expr`.
+   Before checking a loop (`for` or `while`), the checker resets any variable reassigned inside that loop back to its slot type so narrowing remains sound across iterations.
 
 **Trade-off (local variables only):** The checker narrows local variable names, not arbitrary call expressions.
 Writing `if request.query.get("q") is not None:` does not narrow a second call to `request.query.get("q")`.
@@ -319,11 +322,13 @@ A buggy or adversarial script must not hang a request goroutine, exhaust pod mem
 1. **No ambient authority:** The evaluator exposes no filesystem, network, clock, randomness, environment variable, or concurrency APIs.
    Evaluating the same compiled `Program` on the same `Request` produces the same `Action`.
 2. **Step budget:** Every statement, expression evaluation, loop iteration, and function call consumes from a per-request step budget.
-   Pattern matching (`.match(text)`) and linear string scans (substring `in` and `.split`) charge steps proportional to input length (1 step per 64 bytes scanned, minimum 1 step) so a bounded loop cannot scan megabytes of text for a handful of steps.
+   Pattern matching (`.match(text)`) and linear string scans (substring `in` and `.split`) charge steps proportional to input length (1 step per 64 bytes scanned, minimum 1 step) so a loop cannot scan megabytes of text for a handful of steps.
    Exhausting the step budget aborts evaluation immediately.
 3. **Call-depth bound:** Every function call counts against a per-request maximum call depth.
    Exceeding the call-depth bound aborts evaluation immediately.
-4. **Loop bound:** Because `while` does not exist, every `for` loop iterates over a finite collection or bounded `range`, and each iteration consumes the step budget.
+4. **Bounded loops:** The language allows both `for` and `while` loops rather than forbidding `while`.
+   The evaluator charges every loop condition check and iteration against the step budget and every allocation inside a loop against the allocation budget.
+   A runaway loop aborts evaluation as soon as it exhausts either budget.
 5. **Memory and size bounds:** Every string allocation (concatenation, f-string formatting, escaping, slicing, split), list allocation, and dict allocation checks single-value size caps and charges a per-request cumulative allocation budget before allocating.
    Exceeding any cap aborts evaluation immediately.
 6. **Linear-time pattern matching:** The compiler compiles regular expressions with Go's standard `regexp` package (RE2), which matches in time linear in the input length without backtracking blowups.
@@ -556,15 +561,15 @@ def handle_sbom(request):
     )
 
 
-def maybe_go_get_response(request):
-    # Serve ?go-get=1 HTML directly in-process; inferred return type is Action | None.
+def handle_k8s_io(request):
+    # Serve ?go-get=1 HTML directly in-process; fall through via next() otherwise.
     go_get = request.query.get("go-get")
     if go_get is None or go_get != "1":
-        return None
+        return next()
 
     repo = capture(GO_GET_PATTERN.match(request.path), "repo")
     if repo is None:
-        return None
+        return next()
 
     safe_repo = html_escape(repo)
     body = (
@@ -577,7 +582,7 @@ def maybe_go_get_response(request):
 
 def handle(request):
     if request.host == "k8s.io":
-        return unwrap_or(maybe_go_get_response(request), next())
+        return handle_k8s_io(request)
     if request.host == "git.k8s.io":
         return handle_git(request)
     if request.host == "go.k8s.io":
@@ -591,8 +596,9 @@ def handle(request):
 
 ### Ergonomics Notes from the Examples
 
-- **Uniform null safety across all types:** `request.query.get("go-get")` (`str | None`), `GIT_REPO_PATTERN.match(...)` (`Match | None`), `match.named("extension")` (`str | None`), `raw_version.strip_prefix("v")` (`str | None`), and `maybe_go_get_response(request)` (`Action | None`) all use the same `T | None` narrowing rules.
-- **Let-polymorphism reduces boilerplate:** The 4-line `unwrap_or` helper infers `(T | None, T) -> T` and works cleanly on both `str | None` (in `handle_sbom`) and `Action | None` (in `handle`), while `capture(match, name)` collapses chained `Match | None` and `str | None` checks into one `str | None` check.
+- **Uniform null safety across all types:** `request.query.get("go-get")` (`str | None`), `GIT_REPO_PATTERN.match(...)` (`Match | None`), `match.named("extension")` (`str | None`), and `raw_version.strip_prefix("v")` (`str | None`) all use the same `T | None` narrowing rules.
+- **Let-polymorphism reduces boilerplate:** The 4-line `unwrap_or` helper infers `(T | None, T) -> T`, which `handle_sbom` applies to `str | None` and other scripts can reuse for any `T | None`.
+  The `capture(match, name)` helper collapses chained `Match | None` and `str | None` checks into one `str | None` check.
 - **Trade-off on required captures:** Because `match.named(...)` returns `str | None` even for required capture groups, scripts still check or unwrap required captures.
   This keeps the type checker independent of regex AST analysis.
   A later enhancement can inspect compiled pattern metadata to type required groups as `str` directly if scripts find the check noisy.
@@ -616,26 +622,27 @@ def handle(request):
 
 ## Implementation Breakdown
 
-Following `AGENTS.md`, each follow-up issue targets at most 200 lines **including tests**, with explicit split points noted where an indivisible core plus unit tests may approach that ceiling.
+Each follow-up issue targets roughly 200 lines **excluding tests**, keeping PRs as short as practical.
+Cohesive slices such as the parser may exceed 200 non-test lines slightly when splitting would hurt clarity.
 No production code lands in this design PR.
 
-1. **Issue 1 — `experiments/filterlang`: source spans, token definitions, and AST (~160 lines including tests)**
-   - Define 1-based source spans, token kinds, and AST nodes for declarations, statements, expressions, and type annotations, with basic span/formatting tests.
-2. **Issue 2 — `experiments/filterlang`: indentation-tracking lexer (~200 lines including tests)**
+1. **Issue 1 — `experiments/filterlang`: source spans, token definitions, and AST (~160 lines excluding tests)**
+   - Define 1-based source spans, token kinds (including `while`), and AST nodes for declarations, statements (including `for` and `while` loops), expressions, and type annotations, with basic span/formatting tests.
+2. **Issue 2 — `experiments/filterlang`: indentation-tracking lexer (~200 lines excluding tests)**
    - Implement space-only indentation block scanning (rejecting leading tabs), multiline delimiter grouping, raw strings, and f-string tokenization, with unit tests for edge cases and lexical error spans.
-3. **Issue 3 — `experiments/filterlang`: expression and statement parser (~200 lines including tests)**
-   - Parse top-level declarations, optional type annotations, statements, and operator-precedence expressions while enforcing compile-time source-size and AST-node caps.
-   - If unit tests push this slice over 200 total lines, split into expression parsing (3a) followed by statement/declaration parsing (3b).
-4. **Issue 4 — `experiments/filterlang`: type model, unifier, and flat nullability (~180 lines including tests)**
+3. **Issue 3 — `experiments/filterlang`: expression and statement parser (~200–250 lines excluding tests)**
+   - Parse top-level declarations, optional type annotations, statements (including `while` loops), and operator-precedence expressions while enforcing compile-time source-size and AST-node caps.
+   - Keep expression and statement parsing in one cohesive slice when splitting would hurt clarity.
+4. **Issue 4 — `experiments/filterlang`: type model, unifier, and flat nullability (~180 lines excluding tests)**
    - Implement type representations, type variables, unification with occurs check, flat `T | None` normalization and `join`, directed assignability, and unit tests.
-5. **Issue 5 — `experiments/filterlang`: core type checker and SCC inference (~200 lines including tests)**
-   - Implement call-graph SCC topological checking, attribute and deferred overload resolution, let-polymorphism, exhaustive return checking, and `handle` entry-point signature verification.
-6. **Issue 6 — `experiments/filterlang`: flow-sensitive narrowing and diagnostics (~200 lines including tests)**
+5. **Issue 5 — `experiments/filterlang`: core type checker and SCC inference (~200 lines excluding tests)**
+   - Implement call-graph SCC topological checking, attribute and deferred overload resolution, let-polymorphism, `bool` condition checking (`if`, `elif`, and `while`), exhaustive return checking, and `handle` entry-point signature verification.
+6. **Issue 6 — `experiments/filterlang`: flow-sensitive narrowing and diagnostics (~200 lines excluding tests)**
    - Add `is None` / `is not None` branch and early-exit guard narrowing, `and`/`or` short-circuit narrowing, rebinding invalidation, and caret-formatted `line:col` diagnostics with hints.
-7. **Issue 7 — `experiments/filterlang`: immutable runtime values and bounded evaluator (~200 lines including tests)**
-   - Implement top-level constant initialization, deterministic AST evaluation, and enforcement of the compile-time and per-request step, call-depth, loop, and allocation budgets.
-8. **Issue 8 — `experiments/filterlang`: HTTP host API, pattern compilation, and output safety (~200 lines including tests)**
+7. **Issue 7 — `experiments/filterlang`: immutable runtime values and bounded evaluator (~200 lines excluding tests)**
+   - Implement top-level constant initialization, deterministic AST evaluation (including `for` and `while` loops), and enforcement of the compile-time and per-request step, call-depth, and allocation budgets.
+8. **Issue 8 — `experiments/filterlang`: HTTP host API, pattern compilation, and output safety (~200 lines excluding tests)**
    - Implement read-only request bindings, compile-time RE2 and path-template compilation (reusing `pkg/pathtemplate` from #1637 if merged), escaping/string helpers, HTTP output safety validation, and the concurrent `Compile` / `Program.Eval` entry points.
-   - If tests push this slice over 200 total lines, split pattern matchers and escaping helpers (8a) from HTTP request/action bindings and safety checks (8b).
+   - If the non-test implementation exceeds ~200 lines, split pattern matchers and escaping helpers (8a) from HTTP request/action bindings and safety checks (8b).
 9. **Issue 9 — `experiments/filterlang`: `k8s.io` corpus tests, fuzz targets, and benchmarks (~200 lines, tests and benchmarks only)**
    - Run the full `k8s.io` script and negative compile-time cases end to end, add fuzz targets verifying panic-free bounded execution on arbitrary input, and benchmark `Program.Eval` against a handwritten Go `http.Handler` to inform future GARI `ExtensionRef` integration.
