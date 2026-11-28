@@ -107,7 +107,7 @@ func extractHostPortSignatures(ports []corev1.ContainerPort) []hostPortSignature
 	return signatures
 }
 
-func TestHostPortAddressProvider_MatchesSinglePodWithHostPorts(t *testing.T) {
+func TestHostPortAddressProvider_DeploymentAndNoService(t *testing.T) {
 	ctx := t.Context()
 
 	gateway := &gatewayv1.Gateway{
@@ -135,18 +135,6 @@ func TestHostPortAddressProvider_MatchesSinglePodWithHostPorts(t *testing.T) {
 
 	resourceName := state.ResourceNameForGateway(gateway.Name)
 
-	// 1. Expected: run existing singlepod provider with WithHostPorts()
-	expectedClient := setupTestClient(t)
-	singlePodHP := singlepod.NewAddressProvider(expectedClient, "default", singlepod.WithHostPorts())
-	expectedAddresses, expectedErr := singlePodHP.GatewayAddresses(ctx, gateway, effectiveListeners)
-	expectedCondErr := requireConditionError(t, expectedErr)
-
-	var expectedDeployment appsv1.Deployment
-	if err := expectedClient.Get(ctx, types.NamespacedName{Namespace: gateway.Namespace, Name: resourceName}, &expectedDeployment); err != nil {
-		t.Fatalf("failed to get expected Deployment: %v", err)
-	}
-
-	// 2. Actual: run HostPortAddressProvider
 	actualClient := setupTestClient(t)
 	hostPortProvider, err := New(actualClient, actualClient, "default")
 	if err != nil {
@@ -160,7 +148,7 @@ func TestHostPortAddressProvider_MatchesSinglePodWithHostPorts(t *testing.T) {
 		t.Fatalf("failed to get actual Deployment: %v", err)
 	}
 
-	// 3. Deployment rollout strategy verification: RollingUpdate with maxSurge: 0 and maxUnavailable: 1
+	// Verify Deployment rollout strategy: RollingUpdate with maxSurge: 0 and maxUnavailable: 1.
 	if actualDeployment.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType {
 		t.Errorf("expected Deployment strategy RollingUpdate, got %s", actualDeployment.Spec.Strategy.Type)
 	}
@@ -174,37 +162,32 @@ func TestHostPortAddressProvider_MatchesSinglePodWithHostPorts(t *testing.T) {
 		t.Errorf("expected maxUnavailable=1, got %v", actualDeployment.Spec.Strategy.RollingUpdate.MaxUnavailable)
 	}
 
-	// Verify strategy matches singlepod.WithHostPorts() exactly
-	if !reflect.DeepEqual(actualDeployment.Spec.Strategy, expectedDeployment.Spec.Strategy) {
-		t.Errorf("strategy mismatch:\ngot  %+v\nwant %+v", actualDeployment.Spec.Strategy, expectedDeployment.Spec.Strategy)
+	// Verify container host-port mappings.
+	actualSignatures := extractHostPortSignatures(actualDeployment.Spec.Template.Spec.Containers[0].Ports)
+	expectedSignatures := []hostPortSignature{
+		{containerPort: singlepod.DataPlaneHTTPPort, hostPort: 80, protocol: corev1.ProtocolTCP},
+		{containerPort: singlepod.DataPlaneHTTPSPort, hostPort: 443, protocol: corev1.ProtocolTCP},
+		{containerPort: singlepod.DataPlaneHTTPSPort, hostPort: 443, protocol: corev1.ProtocolUDP},
+		{containerPort: 9000, hostPort: 9000, protocol: corev1.ProtocolTCP},
+		{containerPort: 5353, hostPort: 5353, protocol: corev1.ProtocolUDP},
 	}
-
-	// 4. Container ports verification: compare hostPort, containerPort, and protocol with singlepod.WithHostPorts()
-	actualPorts := actualDeployment.Spec.Template.Spec.Containers[0].Ports
-	expectedPorts := expectedDeployment.Spec.Template.Spec.Containers[0].Ports
-
-	actualSignatures := extractHostPortSignatures(actualPorts)
-	expectedSignatures := extractHostPortSignatures(expectedPorts)
 
 	if !reflect.DeepEqual(actualSignatures, expectedSignatures) {
 		t.Errorf("host port signatures mismatch:\ngot  %+v\nwant %+v", actualSignatures, expectedSignatures)
 	}
 
-	// 5. Verify no Service created
+	// Verify the provider does not create a Service.
 	var service corev1.Service
 	if err := actualClient.Get(ctx, types.NamespacedName{Namespace: gateway.Namespace, Name: resourceName}, &service); !apierrors.IsNotFound(err) {
 		t.Errorf("expected no Service to be created, got err: %v", err)
 	}
 
-	// 6. Verify address and not-ready ConditionError
+	// Verify the provider returns no addresses and reports AddressNotAssigned.
 	if len(actualAddresses) > 0 {
 		t.Errorf("expected 0 addresses in this step, got %+v", actualAddresses)
 	}
-	if !reflect.DeepEqual(actualAddresses, expectedAddresses) {
-		t.Errorf("addresses mismatch: got %+v, want %+v", actualAddresses, expectedAddresses)
-	}
-	if actualCondErr.Reason != expectedCondErr.Reason {
-		t.Errorf("ConditionError.Reason mismatch: got %q, want %q", actualCondErr.Reason, expectedCondErr.Reason)
+	if actualCondErr.Reason != string(gatewayv1.GatewayReasonAddressNotAssigned) {
+		t.Errorf("ConditionError.Reason mismatch: got %q, want %q", actualCondErr.Reason, gatewayv1.GatewayReasonAddressNotAssigned)
 	}
 }
 
@@ -236,15 +219,6 @@ func TestHostPortAddressProvider_ReservedPortsSkipped(t *testing.T) {
 
 	resourceName := state.ResourceNameForGateway(gateway.Name)
 
-	expectedClient := setupTestClient(t)
-	singlePodHP := singlepod.NewAddressProvider(expectedClient, "default", singlepod.WithHostPorts())
-	_, err := singlePodHP.GatewayAddresses(ctx, gateway, effectiveListeners)
-	assertNoUnexpectedError(t, err)
-	var expectedDeployment appsv1.Deployment
-	if err := expectedClient.Get(ctx, types.NamespacedName{Namespace: gateway.Namespace, Name: resourceName}, &expectedDeployment); err != nil {
-		t.Fatalf("failed to get expected Deployment: %v", err)
-	}
-
 	actualClient := setupTestClient(t)
 	hostPortProvider, err := New(actualClient, actualClient, "default")
 	if err != nil {
@@ -258,13 +232,8 @@ func TestHostPortAddressProvider_ReservedPortsSkipped(t *testing.T) {
 	}
 
 	actualSignatures := extractHostPortSignatures(actualDeployment.Spec.Template.Spec.Containers[0].Ports)
-	expectedSignatures := extractHostPortSignatures(expectedDeployment.Spec.Template.Spec.Containers[0].Ports)
 
-	if !reflect.DeepEqual(actualSignatures, expectedSignatures) {
-		t.Errorf("host port signatures mismatch:\ngot  %+v\nwant %+v", actualSignatures, expectedSignatures)
-	}
-
-	// Only port 80 should have a hostPort; reserved ports 8080 TCP, 8443 UDP, and 8999 TCP should be skipped
+	// Only port 80 gets a hostPort. The provider skips reserved ports 8080 TCP, 8443 UDP, and 8999 TCP.
 	if len(actualSignatures) != 1 {
 		t.Fatalf("expected exactly 1 host port signature, got %d: %+v", len(actualSignatures), actualSignatures)
 	}
@@ -302,15 +271,6 @@ func TestHostPortAddressProvider_NonDefaultPorts(t *testing.T) {
 
 	resourceName := state.ResourceNameForGateway(gateway.Name)
 
-	expectedClient := setupTestClient(t)
-	singlePodHP := singlepod.NewAddressProvider(expectedClient, "default", singlepod.WithHostPorts())
-	_, err := singlePodHP.GatewayAddresses(ctx, gateway, effectiveListeners)
-	assertNoUnexpectedError(t, err)
-	var expectedDeployment appsv1.Deployment
-	if err := expectedClient.Get(ctx, types.NamespacedName{Namespace: gateway.Namespace, Name: resourceName}, &expectedDeployment); err != nil {
-		t.Fatalf("failed to get expected Deployment: %v", err)
-	}
-
 	actualClient := setupTestClient(t)
 	hostPortProvider, err := New(actualClient, actualClient, "default")
 	if err != nil {
@@ -324,7 +284,11 @@ func TestHostPortAddressProvider_NonDefaultPorts(t *testing.T) {
 	}
 
 	actualSignatures := extractHostPortSignatures(actualDeployment.Spec.Template.Spec.Containers[0].Ports)
-	expectedSignatures := extractHostPortSignatures(expectedDeployment.Spec.Template.Spec.Containers[0].Ports)
+	expectedSignatures := []hostPortSignature{
+		{containerPort: singlepod.DataPlaneHTTPPort, hostPort: 8081, protocol: corev1.ProtocolTCP},
+		{containerPort: singlepod.DataPlaneHTTPSPort, hostPort: 8444, protocol: corev1.ProtocolTCP},
+		{containerPort: singlepod.DataPlaneHTTPSPort, hostPort: 8444, protocol: corev1.ProtocolUDP},
+	}
 
 	if !reflect.DeepEqual(actualSignatures, expectedSignatures) {
 		t.Errorf("host port signatures mismatch:\ngot  %+v\nwant %+v", actualSignatures, expectedSignatures)
@@ -448,15 +412,6 @@ func TestHostPortAddressProvider_ListenerSetListener(t *testing.T) {
 
 	resourceName := state.ResourceNameForGateway(gateway.Name)
 
-	expectedClient := setupTestClient(t)
-	singlePodHP := singlepod.NewAddressProvider(expectedClient, "default", singlepod.WithHostPorts())
-	_, err := singlePodHP.GatewayAddresses(ctx, gateway, effectiveListeners)
-	assertNoUnexpectedError(t, err)
-	var expectedDeployment appsv1.Deployment
-	if err := expectedClient.Get(ctx, types.NamespacedName{Namespace: gateway.Namespace, Name: resourceName}, &expectedDeployment); err != nil {
-		t.Fatalf("failed to get expected Deployment: %v", err)
-	}
-
 	actualClient := setupTestClient(t)
 	hostPortProvider, err := New(actualClient, actualClient, "default")
 	if err != nil {
@@ -470,22 +425,13 @@ func TestHostPortAddressProvider_ListenerSetListener(t *testing.T) {
 	}
 
 	actualSignatures := extractHostPortSignatures(actualDeployment.Spec.Template.Spec.Containers[0].Ports)
-	expectedSignatures := extractHostPortSignatures(expectedDeployment.Spec.Template.Spec.Containers[0].Ports)
+	expectedSignatures := []hostPortSignature{
+		{containerPort: singlepod.DataPlaneHTTPPort, hostPort: 80, protocol: corev1.ProtocolTCP},
+		{containerPort: 9090, hostPort: 9090, protocol: corev1.ProtocolTCP},
+	}
 
 	if !reflect.DeepEqual(actualSignatures, expectedSignatures) {
 		t.Errorf("host port signatures mismatch:\ngot  %+v\nwant %+v", actualSignatures, expectedSignatures)
-	}
-
-	// Verify the ListenerSet's TCP port 9090 got a hostPort
-	foundListenerSetPort := false
-	for _, signature := range actualSignatures {
-		if signature.hostPort == 9090 && signature.containerPort == 9090 && signature.protocol == corev1.ProtocolTCP {
-			foundListenerSetPort = true
-			break
-		}
-	}
-	if !foundListenerSetPort {
-		t.Errorf("expected hostPort 9090 from ListenerSet in actual signatures: %+v", actualSignatures)
 	}
 }
 
