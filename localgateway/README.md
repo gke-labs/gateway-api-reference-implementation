@@ -1,28 +1,19 @@
 # localgateway
 
-`localgateway` is a Gateway API implementation designed for homelabs and local environments. It embeds the Gateway API Reference Implementation (GARI) as an **all-in-one controller and in-process proxy** running with `hostNetwork: true`.
-
-It is purpose-built to serve single-label `.local` hostnames (such as `grafana.local` or `vault.local`) over HTTP directly from the Kubernetes host network, without requiring cloud load balancers or per-Gateway pod provisioning.
+`localgateway` implements the Kubernetes Gateway API for homelabs and local clusters. It serves single-label `.local` hostnames, such as `grafana.local` or `vault.local`, over HTTP on the local network without cloud load balancers.
 
 ## Architecture
 
-- **All-in-One `hostNetwork` Pod:** Operates as a single pod with `hostNetwork: true` and `dnsPolicy: ClusterFirstWithHostNet`.
-- **In-Process Data Plane:** The HTTP proxy runs directly within the controller process and binds to the host's HTTP port (`:80` by default). No separate data-plane Deployments or Services are provisioned.
-- **Hostname Rules:**
-  - Valid hostnames must be single-label `.local` domains (exactly `<label>.local`, where `<label>` conforms to RFC 1123 DNS label rules).
-  - Multi-label `.local` names (e.g. `a.b.local`), foreign domains (e.g. `example.com`), wildcards (`*.local`), and empty hostnames are rejected with condition `Accepted=False` (`Reason: UnsupportedValue`) and `Programmed=False` (`Reason: Invalid`).
-  - Standard Gateway API listener/route hostname intersection naturally restricts attached HTTPRoutes to the listener's `.local` hostname.
-- **HTTP Only:** `localgateway` currently supports HTTP listeners only. HTTPS/TLS listeners are rejected with condition `Accepted=False` (`Reason: UnsupportedProtocol`) and `Programmed=False` (`Reason: Invalid`).
-- **LAN Address Provider:** Populates the node's LAN IPv4 and IPv6 addresses into `Gateway.status.addresses` via `--interface` or Node `InternalIP`.
-- **mDNS Publishing from the Data Plane:**
-  - Built-in pure-Go mDNS responder based on `golang.org/x/net/dns/dnsmessage`.
-  - Automatically publishes served `.local` hostnames on the LAN over mDNS (multicast UDP `224.0.0.251:5353` and `[ff02::fb]:5353`), so devices on the network resolve `grafana.local` to the gateway with no manual DNS configuration.
-  - **Port 5353 Ownership:** `localgateway` owns UDP port 5353 on the node. Any host `avahi-daemon` or systemd-resolved mDNS must be stopped or bound elsewhere; `localgateway` will fail clearly at startup if port 5353 is already taken.
-  - **RFC 6762 Probing & Conflict Detection:** Probes before claiming a name. If another host on the LAN already responds to the name, `localgateway` stops the claim, reports `Published=False` and `Conflicted=True` with reason `HostnameConflict` on the listener status, and periodically retries.
-  - **Lifecycle Management:** Sends unsolicited mDNS announcements when claiming a name, re-announces when interface addresses change, and sends goodbye (TTL 0) packets when a listener or Gateway is deleted and during graceful shutdown.
-  - **Status Reporting:** Provides a `Published` condition on each listener indicating whether its hostname is published, probing, in conflict, or rejected.
-- **Privileged Port 80 on hostNetwork:** The container image has `cap_net_bind_service=+ep` set on the binary, allowing non-root UID 65532 to bind port 80 when the container spec includes capability `NET_BIND_SERVICE`. If running in environments where the container runtime does not grant file capabilities, running as root (`runAsUser: 0`) is also supported.
-- **Auxiliary Port (8999):** The auxiliary port (8999 by default) exposes readiness and Prometheus metrics without authentication, so on a shared LAN restrict it with a host firewall rule (it exposes no configuration or secrets).
+`localgateway` separates control, traffic forwarding, and mDNS publishing into three components:
+
+- **`localgateway` controller (`k8s/controller.yaml`):** The controller runs as an in-cluster Deployment without host networking. It reconciles Gateway API resources, validates listeners, and provisions one host-port data-plane Deployment per Gateway. It serves compiled configurations to data planes over the SPIFFE-authenticated internal API on port 8443 and writes the `localgateway-dns` Secret.
+- **Per-Gateway host-port data planes:** The controller creates a Deployment for each Gateway using the Gateway API Reference Implementation (GARI) data-plane image (`gari-controller:latest` by default) in `--dataplane-mode` without `hostNetwork` or elevated capabilities. The Deployment maps the HTTP listener host port to container port `8080`, creates no `Service`, and rolls out with `maxSurge: 0` and `maxUnavailable: 1`. Each Gateway allows at most one HTTP port, and each node hosts at most one Gateway per host port. The controller populates `Gateway.status.addresses` from the `NodeInternalIP` addresses of the nodes running the Gateway's data-plane pods.
+- **`localgateway-dns` (`k8s/dns.yaml`):** The mDNS responder runs as a single-replica Deployment with `strategy: Recreate`, `hostNetwork: true`, and `dnsPolicy: ClusterFirstWithHostNet`. Its Role grants read access only to the `localgateway-dns` Secret, and the process opens no listening TCP port. It answers multicast DNS queries on UDP port 5353 (`224.0.0.251:5353` and `[ff02::fb]:5353`) and probes names per RFC 6762 before announcing them. When another host conflicts with a name, it withdraws the name and logs an error. It sends goodbye packets when records change or during shutdown. Stop or move any host `avahi-daemon` or `systemd-resolved` mDNS responder off UDP port 5353 before deploying `localgateway-dns`.
+
+### Listener Rules
+
+- **Single-label `.local` hostnames:** The controller accepts only `<label>.local` hostnames where `<label>` follows RFC 1123. It rejects empty hostnames, wildcards (`*.local`), multi-label `.local` names (`a.b.local`), and non-`.local` domains with `Accepted=False` (`UnsupportedValue`) and `Programmed=False` (`Invalid`).
+- **HTTP only:** The controller accepts only HTTP listeners. It rejects non-HTTP listeners with `Accepted=False` (`UnsupportedProtocol`) and `Programmed=False` (`Invalid`).
 
 ---
 
@@ -30,7 +21,7 @@ It is purpose-built to serve single-label `.local` hostnames (such as `grafana.l
 
 ### 1. Prerequisites
 
-- A standard Kubernetes cluster (kubeadm, kind, etc.).
+- A Kubernetes cluster with CNI `hostPort` (portmap) support, such as kubeadm or kind.
 - Standard Gateway API CRDs installed:
   ```bash
   kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
@@ -38,12 +29,17 @@ It is purpose-built to serve single-label `.local` hostnames (such as `grafana.l
 
 ### 2. Deploy localgateway
 
-Deploy the controller, RBAC, and `GatewayClass`:
+Deploy the controller, SPIFFE credentials Job, internal API Service, RBAC, and `GatewayClass`:
 ```bash
 kubectl apply -f k8s/controller.yaml
 ```
 
-Verify that the `GatewayClass` is registered and accepted:
+Deploy `localgateway-dns` to publish `.local` hostnames over mDNS on the LAN:
+```bash
+kubectl apply -f k8s/dns.yaml
+```
+
+Verify that the controller accepts the `GatewayClass`:
 ```bash
 kubectl get gatewayclass localgateway
 ```
@@ -94,14 +90,14 @@ kubectl apply -f route.yaml
 
 ### 4. Verify Gateway Status
 
-Inspect the Gateway status to verify that the listener is accepted and programmed, and node LAN addresses are assigned:
+Inspect the Gateway status to confirm that the controller accepts and programs the listener and assigns node `InternalIP` addresses:
 ```bash
 kubectl get gateway homelab-gateway -o yaml
 ```
 
 ### 5. Test Access
 
-Send an HTTP request directly to the node's LAN IP with the configured `.local` host header:
+Send an HTTP request to the node's LAN IP with the `.local` host header, or browse `http://grafana.local/` directly from the LAN when `localgateway-dns` runs:
 ```bash
 curl -v -H "Host: grafana.local" http://<NODE_LAN_IP>/
 ```
@@ -110,13 +106,27 @@ curl -v -H "Host: grafana.local" http://<NODE_LAN_IP>/
 
 ## Configuration Flags
 
+### `localgateway` Controller
+
+The controller also requires the `POD_NAMESPACE` environment variable.
+
 | Flag | Default | Description |
 |---|---|---|
 | `--controller-name` | `github.com/gke-labs/gateway-api-reference-implementation/localgateway` | GatewayClass controller name managed by this instance |
-| `--proxy-bind-address` | `:80` | Host network address and port for the HTTP proxy |
-| `--mdns-port` | `5353` | UDP port for mDNS responder |
-| `--interface` | `""` | Network interface to read LAN IP(s) from (e.g. `eth0`). If unset, node addresses are used. |
-| `--node-name` | `$NODE_NAME` | Kubernetes node name for resolving fallback LAN addresses |
+| `--dataplane-image` | `$GARI_IMAGE` or `gari-controller:latest` | Container image for per-Gateway data-plane Deployments |
+| `--internal-api-bind-address` | `""` (required) | Bind address for the internal API server (for example, `:8443`) |
+| `--internal-api-tls-cert-file` | `""` (required) | TLS certificate file for the internal API server |
+| `--internal-api-tls-key-file` | `""` (required) | TLS private key file for the internal API server |
 | `--metrics-bind-address` | `:8999` | Address for Prometheus metrics |
 | `--health-probe-bind-address` | `:8999` | Address for `/readyz` and `/healthz` health probes |
 | `--leader-elect` | `false` | Enable leader election |
+| `--leader-election-id` | `localgateway-controller` | Lease name used for leader election |
+
+### `localgateway-dns`
+
+| Flag | Default | Description |
+|---|---|---|
+| `--secret-namespace` | `default` | Namespace of the DNS configuration Secret |
+| `--secret-name` | `localgateway-dns` | Name of the DNS configuration Secret |
+| `--interface` | `""` | Network interface on which to publish mDNS records |
+| `--mdns-port` | `5353` | UDP port for mDNS publishing |
