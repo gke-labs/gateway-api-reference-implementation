@@ -75,7 +75,7 @@ func (s Span) String() string {
 // FormatLocation formats the start position with an optional source identifier
 // as "source:line:column" for compile-time diagnostics.
 func (s Span) FormatLocation(source string) string {
-	if !s.Start.IsValid() {
+	if !s.IsValid() {
 		if source != "" {
 			return source
 		}

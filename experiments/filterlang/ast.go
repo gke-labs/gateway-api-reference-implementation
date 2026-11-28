@@ -14,7 +14,7 @@
 
 package filterlang
 
-// Node is the common interface implemented by every AST node.
+// Every AST node implements Node.
 type Node interface {
 	SourceSpan() Span
 }
@@ -22,25 +22,25 @@ type Node interface {
 // Declaration is a top-level module declaration.
 type Declaration interface {
 	Node
-	DeclarationNode()
+	declarationNode()
 }
 
 // Statement is a statement inside a function body.
 type Statement interface {
 	Node
-	StatementNode()
+	statementNode()
 }
 
 // Expression is a value-producing expression.
 type Expression interface {
 	Node
-	ExpressionNode()
+	expressionNode()
 }
 
 // TypeAnnotation is an optional static type annotation in source code.
 type TypeAnnotation interface {
 	Node
-	TypeAnnotationNode()
+	typeAnnotationNode()
 }
 
 // Module is the root AST node for a filterlang source file.
@@ -311,35 +311,69 @@ func (n *DictType) SourceSpan() Span             { return n.Span }
 func (n *TupleType) SourceSpan() Span            { return n.Span }
 func (n *NullableType) SourceSpan() Span         { return n.Span }
 
-func (*ConstantDeclaration) DeclarationNode() {}
-func (*FunctionDeclaration) DeclarationNode() {}
+func (*ConstantDeclaration) declarationNode() {}
+func (*FunctionDeclaration) declarationNode() {}
 
-func (*AssignStatement) StatementNode()   {}
-func (*IfStatement) StatementNode()       {}
-func (*ForStatement) StatementNode()      {}
-func (*WhileStatement) StatementNode()    {}
-func (*ReturnStatement) StatementNode()   {}
-func (*BreakStatement) StatementNode()    {}
-func (*ContinueStatement) StatementNode() {}
-func (*PassStatement) StatementNode()     {}
+func (*AssignStatement) statementNode()   {}
+func (*IfStatement) statementNode()       {}
+func (*ForStatement) statementNode()      {}
+func (*WhileStatement) statementNode()    {}
+func (*ReturnStatement) statementNode()   {}
+func (*BreakStatement) statementNode()    {}
+func (*ContinueStatement) statementNode() {}
+func (*PassStatement) statementNode()     {}
 
-func (*BoolLiteral) ExpressionNode()          {}
-func (*IntLiteral) ExpressionNode()           {}
-func (*StringLiteral) ExpressionNode()        {}
-func (*NoneLiteral) ExpressionNode()          {}
-func (*FStringExpression) ExpressionNode()    {}
-func (*ListLiteral) ExpressionNode()          {}
-func (*DictLiteral) ExpressionNode()          {}
-func (*TupleLiteral) ExpressionNode()         {}
-func (*IdentifierExpression) ExpressionNode() {}
-func (*UnaryExpression) ExpressionNode()      {}
-func (*BinaryExpression) ExpressionNode()     {}
-func (*CallExpression) ExpressionNode()       {}
-func (*AttributeExpression) ExpressionNode()  {}
-func (*SliceExpression) ExpressionNode()      {}
+func (*BoolLiteral) expressionNode()          {}
+func (*IntLiteral) expressionNode()           {}
+func (*StringLiteral) expressionNode()        {}
+func (*NoneLiteral) expressionNode()          {}
+func (*FStringExpression) expressionNode()    {}
+func (*ListLiteral) expressionNode()          {}
+func (*DictLiteral) expressionNode()          {}
+func (*TupleLiteral) expressionNode()         {}
+func (*IdentifierExpression) expressionNode() {}
+func (*UnaryExpression) expressionNode()      {}
+func (*BinaryExpression) expressionNode()     {}
+func (*CallExpression) expressionNode()       {}
+func (*AttributeExpression) expressionNode()  {}
+func (*SliceExpression) expressionNode()      {}
 
-func (*NamedType) TypeAnnotationNode()    {}
-func (*ListType) TypeAnnotationNode()     {}
-func (*DictType) TypeAnnotationNode()     {}
-func (*TupleType) TypeAnnotationNode()    {}
-func (*NullableType) TypeAnnotationNode() {}
+func (*NamedType) typeAnnotationNode()    {}
+func (*ListType) typeAnnotationNode()     {}
+func (*DictType) typeAnnotationNode()     {}
+func (*TupleType) typeAnnotationNode()    {}
+func (*NullableType) typeAnnotationNode() {}
+
+// Reference unexported marker methods directly because ap's unused analyzer
+// does not recognize unexported interface-satisfaction methods.
+var (
+	_ = (*ConstantDeclaration).declarationNode
+	_ = (*FunctionDeclaration).declarationNode
+	_ = (*AssignStatement).statementNode
+	_ = (*IfStatement).statementNode
+	_ = (*ForStatement).statementNode
+	_ = (*WhileStatement).statementNode
+	_ = (*ReturnStatement).statementNode
+	_ = (*BreakStatement).statementNode
+	_ = (*ContinueStatement).statementNode
+	_ = (*PassStatement).statementNode
+	_ = (*BoolLiteral).expressionNode
+	_ = (*IntLiteral).expressionNode
+	_ = (*StringLiteral).expressionNode
+	_ = (*NoneLiteral).expressionNode
+	_ = (*FStringExpression).expressionNode
+	_ = (*ListLiteral).expressionNode
+	_ = (*DictLiteral).expressionNode
+	_ = (*TupleLiteral).expressionNode
+	_ = (*IdentifierExpression).expressionNode
+	_ = (*UnaryExpression).expressionNode
+	_ = (*BinaryExpression).expressionNode
+	_ = (*CallExpression).expressionNode
+	_ = (*AttributeExpression).expressionNode
+	_ = (*SliceExpression).expressionNode
+	_ = (*NamedType).typeAnnotationNode
+	_ = (*ListType).typeAnnotationNode
+	_ = (*DictType).typeAnnotationNode
+	_ = (*TupleType).typeAnnotationNode
+	_ = (*NullableType).typeAnnotationNode
+)

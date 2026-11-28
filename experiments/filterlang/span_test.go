@@ -20,213 +20,106 @@ import (
 	"github.com/gke-labs/gateway-api-reference-implementation/experiments/filterlang"
 )
 
-func TestPositionValidityAndString(t *testing.T) {
+func makeSpan(startLine, startColumn, endLine, endColumn int) filterlang.Span {
+	return filterlang.Span{
+		Start: filterlang.Position{Line: startLine, Column: startColumn},
+		End:   filterlang.Position{Line: endLine, Column: endColumn},
+	}
+}
+
+func TestPosition(t *testing.T) {
 	cases := []struct {
-		name      string
 		position  filterlang.Position
 		wantValid bool
 		wantText  string
 	}{
-		{
-			name:      "origin",
-			position:  filterlang.Position{Line: 1, Column: 1},
-			wantValid: true,
-			wantText:  "1:1",
-		},
-		{
-			name:      "later line and column",
-			position:  filterlang.Position{Line: 3, Column: 67},
-			wantValid: true,
-			wantText:  "3:67",
-		},
-		{
-			name:      "zero position",
-			position:  filterlang.Position{},
-			wantValid: false,
-			wantText:  "<invalid>",
-		},
-		{
-			name:      "zero line",
-			position:  filterlang.Position{Line: 0, Column: 1},
-			wantValid: false,
-			wantText:  "<invalid>",
-		},
-		{
-			name:      "zero column",
-			position:  filterlang.Position{Line: 1, Column: 0},
-			wantValid: false,
-			wantText:  "<invalid>",
-		},
-		{
-			name:      "negative coordinates",
-			position:  filterlang.Position{Line: -1, Column: 4},
-			wantValid: false,
-			wantText:  "<invalid>",
-		},
+		{filterlang.Position{Line: 1, Column: 1}, true, "1:1"},
+		{filterlang.Position{Line: 3, Column: 67}, true, "3:67"},
+		{filterlang.Position{}, false, "<invalid>"},
+		{filterlang.Position{Line: 0, Column: 1}, false, "<invalid>"},
+		{filterlang.Position{Line: 1, Column: 0}, false, "<invalid>"},
+		{filterlang.Position{Line: -1, Column: 4}, false, "<invalid>"},
 	}
 
 	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			if got := testCase.position.IsValid(); got != testCase.wantValid {
-				t.Errorf("IsValid() = %v, want %v", got, testCase.wantValid)
-			}
-			if got := testCase.position.String(); got != testCase.wantText {
-				t.Errorf("String() = %q, want %q", got, testCase.wantText)
-			}
-		})
+		if got := testCase.position.IsValid(); got != testCase.wantValid {
+			t.Errorf("%+v.IsValid() = %v, want %v", testCase.position, got, testCase.wantValid)
+		}
+		if got := testCase.position.String(); got != testCase.wantText {
+			t.Errorf("%+v.String() = %q, want %q", testCase.position, got, testCase.wantText)
+		}
 	}
 }
 
-func TestSpanFormatting(t *testing.T) {
+func TestSpanString(t *testing.T) {
 	cases := []struct {
-		name      string
 		span      filterlang.Span
 		wantValid bool
 		wantText  string
 	}{
-		{
-			name: "empty span",
-			span: filterlang.Span{
-				Start: filterlang.Position{Line: 3, Column: 67},
-				End:   filterlang.Position{Line: 3, Column: 67},
-			},
-			wantValid: true,
-			wantText:  "3:67",
-		},
-		{
-			name: "single line span",
-			span: filterlang.Span{
-				Start: filterlang.Position{Line: 3, Column: 67},
-				End:   filterlang.Position{Line: 3, Column: 73},
-			},
-			wantValid: true,
-			wantText:  "3:67-73",
-		},
-		{
-			name: "multi line span",
-			span: filterlang.Span{
-				Start: filterlang.Position{Line: 3, Column: 5},
-				End:   filterlang.Position{Line: 5, Column: 12},
-			},
-			wantValid: true,
-			wantText:  "3:5-5:12",
-		},
-		{
-			name:      "zero span",
-			span:      filterlang.Span{},
-			wantValid: false,
-			wantText:  "<invalid>",
-		},
-		{
-			name: "reversed columns on same line",
-			span: filterlang.Span{
-				Start: filterlang.Position{Line: 3, Column: 10},
-				End:   filterlang.Position{Line: 3, Column: 5},
-			},
-			wantValid: false,
-			wantText:  "<invalid>",
-		},
-		{
-			name: "reversed lines",
-			span: filterlang.Span{
-				Start: filterlang.Position{Line: 5, Column: 1},
-				End:   filterlang.Position{Line: 3, Column: 10},
-			},
-			wantValid: false,
-			wantText:  "<invalid>",
-		},
+		{makeSpan(3, 67, 3, 67), true, "3:67"},
+		{makeSpan(3, 67, 3, 73), true, "3:67-73"},
+		{makeSpan(3, 5, 5, 12), true, "3:5-5:12"},
+		{filterlang.Span{}, false, "<invalid>"},
+		{makeSpan(3, 10, 3, 5), false, "<invalid>"},
+		{makeSpan(5, 1, 3, 10), false, "<invalid>"},
 	}
 
 	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			if got := testCase.span.IsValid(); got != testCase.wantValid {
-				t.Errorf("IsValid() = %v, want %v", got, testCase.wantValid)
-			}
-			if got := testCase.span.String(); got != testCase.wantText {
-				t.Errorf("String() = %q, want %q", got, testCase.wantText)
-			}
-		})
+		if got := testCase.span.IsValid(); got != testCase.wantValid {
+			t.Errorf("%+v.IsValid() = %v, want %v", testCase.span, got, testCase.wantValid)
+		}
+		if got := testCase.span.String(); got != testCase.wantText {
+			t.Errorf("%+v.String() = %q, want %q", testCase.span, got, testCase.wantText)
+		}
 	}
 }
 
 func TestSpanFormatLocation(t *testing.T) {
-	validSpan := filterlang.Span{
-		Start: filterlang.Position{Line: 3, Column: 67},
-		End:   filterlang.Position{Line: 3, Column: 73},
-	}
+	validSpan := makeSpan(3, 67, 3, 73)
+	reversedSpan := makeSpan(3, 10, 3, 5)
 
 	cases := []struct {
-		name   string
 		span   filterlang.Span
 		source string
 		want   string
 	}{
-		{
-			name:   "with route identifier",
-			span:   validSpan,
-			source: "HTTPRoute/default/go-k8s-io",
-			want:   "HTTPRoute/default/go-k8s-io:3:67",
-		},
-		{
-			name:   "without source identifier",
-			span:   validSpan,
-			source: "",
-			want:   "3:67",
-		},
-		{
-			name:   "invalid span with source identifier",
-			span:   filterlang.Span{},
-			source: "script.fl",
-			want:   "script.fl",
-		},
-		{
-			name:   "invalid span without source identifier",
-			span:   filterlang.Span{},
-			source: "",
-			want:   "<invalid>",
-		},
+		{validSpan, "HTTPRoute/default/go-k8s-io", "HTTPRoute/default/go-k8s-io:3:67"},
+		{validSpan, "", "3:67"},
+		{filterlang.Span{}, "script.fl", "script.fl"},
+		{filterlang.Span{}, "", "<invalid>"},
+		{reversedSpan, "script.fl", "script.fl"},
+		{reversedSpan, "", "<invalid>"},
 	}
 
 	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			if got := testCase.span.FormatLocation(testCase.source); got != testCase.want {
-				t.Errorf("FormatLocation(%q) = %q, want %q", testCase.source, got, testCase.want)
-			}
-		})
+		if got := testCase.span.FormatLocation(testCase.source); got != testCase.want {
+			t.Errorf("%+v.FormatLocation(%q) = %q, want %q", testCase.span, testCase.source, got, testCase.want)
+		}
 	}
 }
 
 func TestSpanMerge(t *testing.T) {
-	first := filterlang.Span{
-		Start: filterlang.Position{Line: 2, Column: 5},
-		End:   filterlang.Position{Line: 2, Column: 10},
-	}
-	second := filterlang.Span{
-		Start: filterlang.Position{Line: 4, Column: 1},
-		End:   filterlang.Position{Line: 4, Column: 8},
-	}
-	nested := filterlang.Span{
-		Start: filterlang.Position{Line: 2, Column: 6},
-		End:   filterlang.Position{Line: 2, Column: 8},
-	}
+	first := makeSpan(2, 5, 2, 10)
+	second := makeSpan(4, 1, 4, 8)
+	nested := makeSpan(2, 6, 2, 8)
 	invalid := filterlang.Span{}
+	combined := filterlang.Span{Start: first.Start, End: second.End}
 
-	wantCombined := filterlang.Span{Start: first.Start, End: second.End}
+	cases := []struct {
+		left, right, want filterlang.Span
+	}{
+		{first, second, combined},
+		{second, first, combined},
+		{first, nested, first},
+		{invalid, first, first},
+		{first, invalid, first},
+	}
 
-	if got := first.Merge(second); got != wantCombined {
-		t.Errorf("first.Merge(second) = %v, want %v", got, wantCombined)
-	}
-	if got := second.Merge(first); got != wantCombined {
-		t.Errorf("second.Merge(first) = %v, want %v", got, wantCombined)
-	}
-	if got := first.Merge(nested); got != first {
-		t.Errorf("first.Merge(nested) = %v, want %v", got, first)
-	}
-	if got := invalid.Merge(first); got != first {
-		t.Errorf("invalid.Merge(first) = %v, want %v", got, first)
-	}
-	if got := first.Merge(invalid); got != first {
-		t.Errorf("first.Merge(invalid) = %v, want %v", got, first)
+	for _, testCase := range cases {
+		if got := testCase.left.Merge(testCase.right); got != testCase.want {
+			t.Errorf("%v.Merge(%v) = %v, want %v", testCase.left, testCase.right, got, testCase.want)
+		}
 	}
 	if got := invalid.Merge(invalid); got.IsValid() {
 		t.Errorf("invalid.Merge(invalid) = %v, want invalid span", got)

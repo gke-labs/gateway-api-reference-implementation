@@ -96,12 +96,6 @@ func (k TokenKind) String() string {
 	return string(k)
 }
 
-// IsKeyword reports whether k is a reserved filterlang keyword.
-func (k TokenKind) IsKeyword() bool {
-	_, ok := keywords[string(k)]
-	return ok
-}
-
 // LookupKeyword maps a reserved keyword string to its TokenKind.
 // It returns TokenInvalid and false when identifier is not a keyword.
 func LookupKeyword(identifier string) (TokenKind, bool) {
