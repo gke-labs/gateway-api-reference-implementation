@@ -1,23 +1,23 @@
-# Design: localgateway Split into Controller, Data Plane, and DNS
+# Design: localgateway Controller, Data Plane, and DNS
 
 ## Summary
 
-This document specifies the split of `localgateway` from an all-in-one host-network pod into three decoupled components:
+`localgateway` separates control, traffic forwarding, and mDNS publishing into three decoupled components:
 
-1. **Controller**: Reconciles Gateway API resources and Secrets, provisions per-Gateway data planes, and compiles data-plane configurations. It runs as a standard in-cluster Deployment without host networking and never exposes ports outside the cluster.
+1. **Controller**: Reconciles Gateway API resources and Secrets, provisions per-Gateway host-port data planes, compiles data-plane configurations, and publishes DNS records to the `localgateway-dns` Secret. It runs as a standard in-cluster Deployment without host networking and exposes no ports outside the cluster.
 2. **Gateway data plane**: Serves client traffic on the LAN using the reference implementation's standard per-Gateway data-plane pod (`--dataplane-mode`). It receives and holds only its own Gateway's configuration.
-3. **DNS**: Runs a standalone mDNS responder daemon with host networking as a data plane. It answers multicast queries for single-label `.local` domains on the LAN, reading only the `localgateway-dns` Secret and watching no Gateways. Its Role names only this one object; because the component runs with host networking, it gets the smallest permission that works.
+3. **DNS**: Runs `localgateway-dns`, a standalone mDNS responder with host networking. It answers multicast queries for single-label `.local` domains on the LAN, reading only the `localgateway-dns` Secret and watching no Gateways. Its Role names only this one object so the host-network pod gets the smallest permission that works.
 
 **The Core Rule**: No Secret-reading process listens on the host network.
 
 ## 1. LAN Exposure: Host Ports vs. Host Networking
 
-The data plane exposes HTTP (port 80) and HTTPS (port 443) to clients on the local network:
+The data plane exposes listener ports, such as HTTP on port 80 and HTTPS on port 443 when enabled, to clients on the local network:
 
 - **Host ports (`hostPort`)**: The pod runs in the standard pod network namespace (`hostNetwork: false`). The Deployment maps host ports 80 and 443 to unprivileged container ports (8080 and 8443). The node's CNI portmap plugin forwards incoming LAN traffic directly to the container ports. The container runs as an unprivileged user without `NET_BIND_SERVICE` or root privileges, and the host network stack remains isolated from the proxy process.
 - **Host networking (`hostNetwork: true`)**: The pod runs directly in the host network namespace. The proxy process binds directly to host interfaces on ports 80 and 443. Because ports 80 and 443 are privileged (< 1024), the container requires `securityContext.capabilities.add: [NET_BIND_SERVICE]` (and `allowPrivilegeEscalation: true`) or UID 0. Host networking grants the container access to all host network interfaces. Because the data plane holds TLS certificates and private keys, host networking places a key-holding process directly onto the host network.
 
-The trade-offs and recommendation follow. Host networking avoids CNI portmap overhead and works without CNI port-forwarding support, but grants host network access to the container, requires elevated capabilities, and compromises the network boundary around private keys. Host ports require CNI portmap support, but preserve network namespace isolation, require no container capabilities, and uphold credential isolation. The choice between host ports and host networking is the maintainer's; the recommendation is host ports.
+`localgateway` uses host ports (`hostPort`). Host networking avoids CNI portmap overhead, but it grants host network access to the container, requires elevated capabilities, and places TLS credentials on the host network. Host ports require CNI portmap support, preserve network namespace isolation, need no container capabilities, and uphold credential isolation.
 
 ## 2. Several Gateways on One Node
 
@@ -27,19 +27,18 @@ Per-Gateway data-plane pods cannot bind conflicting host ports on a single node:
 - **An address per Gateway**: Each Gateway binds a distinct secondary IP address on the host network. This requires automated LAN IP allocation and host interface configuration rarely available in homelab environments.
 - **Documented limit**: Document a limit of one Gateway per node for standard ports. Multi-node clusters distribute Gateways across nodes using pod anti-affinity.
 
-The trade-offs and recommendation follow. An address per Gateway allows multiple Gateways per node on ports 80 and 443, but adds IP management complexity. One Gateway per port enforces first-come, first-served allocation natively via kube-scheduler, while a documented limit clarifies operational boundaries. The choice is the maintainer's; the recommendation is one Gateway per port with a documented limit of one standard Gateway per node. When a second Gateway cannot schedule due to port collisions, the controller reports `Programmed=False` with reason `AddressNotAssigned` while the pod has no node (planned: `AddressNotUsable` once inspecting the pod's `PodScheduled` condition is implemented).
+`localgateway` uses one Gateway per port and documents a limit of one standard Gateway per node. An address per Gateway adds LAN IP management complexity, whereas one Gateway per port relies on `kube-scheduler` for first-come, first-served allocation. When a second Gateway cannot schedule because of a host-port collision, the controller reports `Programmed=False` with reason `AddressNotAssigned` while the pod has no node. Issue #1388 tracks inspecting the pod's `PodScheduled` condition to report `AddressNotUsable`.
 
 ## 3. Component RBAC and Secret Isolation
 
 Each component receives scoped RBAC:
 
 - **Controller**:
-  - `gateway.networking.k8s.io`: `gateways`, `gatewayclasses`, `httproutes`, `referencegrants` (`get`, `list`, `watch`, `update`, `patch`).
-  - `gateway.networking.k8s.io`: `gateways/status`, `gatewayclasses/status`, `httproutes/status` (`update`, `patch`).
-  - `core`: `secrets` (`get`, `list`, `watch` to read referenced TLS certificates).
-  - `core`: `services`, `namespaces`, `nodes` (`get`, `list`, `watch`).
+  - `gateway.networking.k8s.io`: Gateway API resources (`get`, `list`, `watch`, `update`, `patch`) and their `/status` subresources (`update`, `patch`).
+  - `core`: `secrets`, `services`, `namespaces` (`get`, `list`, `watch`), plus a namespace-scoped Role granting `get`, `create`, `patch`, `delete` on the `localgateway-dns` Secret.
+  - `core`: `pods` (`get`, `list`), `nodes` (`get`), and `apps`: `replicasets` (`get`) for uncached data-plane pod and node lookups.
   - `core`: `configmaps` (`get`, `list`, `watch`, `create`, `patch` to distribute the trust bundle into Gateway namespaces).
-  - `core`: `serviceaccounts` (`create`, `update`, `patch`, `delete` for per-Gateway data planes).
+  - `core`: `serviceaccounts` (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete` for per-Gateway data planes).
   - `apps`: `deployments` (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete`).
   - `authentication.k8s.io`: `tokenreviews` (`create` to authenticate data planes).
   - `coordination.k8s.io`: `leases` (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete`).
@@ -61,7 +60,7 @@ The data plane has no access to Secrets or Gateway API objects in the Kubernetes
 
 ## 5. Addresses and Readiness: HostPortAddressProvider
 
-The architecture decouples host-port data-plane provisioning from the reference implementation's default provisioner (`pkg/provisioning/singlepod`). A dedicated address provider, `HostPortAddressProvider`, lives in the `localgateway` module and manages host-port data planes.
+The architecture decouples host-port data-plane provisioning from the reference implementation's default provisioner (`pkg/provisioning/singlepod`). A dedicated address provider, `HostPortAddressProvider`, lives in `localgateway/pkg/hostport` and manages host-port data planes.
 
 ### 5.1 Architecture and the Seam
 
@@ -74,31 +73,18 @@ The architecture decouples host-port data-plane provisioning from the reference 
 
 To support this without embedding host-port knowledge inside `singlepod`, `singlepod` exposes two general-purpose extension hooks:
 
-1. **`WithNoService()`**: Instructs `singlepod` to bypass the creation and reconciliation of `corev1.Service`. Nothing other than a mode switch between providers on an existing Gateway needs Service deletion. Because the project is pre-1.0 and carries no migration code, `WithNoService()` only skips Service creation and reconciliation.
-2. **`WithDeploymentMutator(fn func(deploy *appsv1ac.DeploymentApplyConfiguration, gw *gatewayv1.Gateway, effectiveListeners []*state.EffectiveListener) error)`**: Invoked immediately before `singlepod` applies the Deployment apply configuration. The hook allows the caller to mutate container ports, pod template specs, and deployment strategies before server-side apply.
+1. **`WithNoService()`**: Instructs `singlepod` to skip creating and reconciling a `corev1.Service`.
+2. **`WithDeploymentMutator(fn func(deploy *appsv1ac.DeploymentApplyConfiguration, gw *gatewayv1.Gateway, effectiveListeners []*state.EffectiveListener) error)`**: Invoked immediately before `singlepod` applies the Deployment apply configuration. The hook lets the caller mutate container ports, pod template specs, and deployment strategies before server-side apply.
 
-`HostPortAddressProvider` implements `controller.AddressProvider`, `controller.AddressTypeProvider`, and `controller.AddressWatcher`. When reconciling a Gateway:
-1. It validates listener ports (rejecting listener configurations that exceed port limits before modifying infrastructure).
-2. It delegates underlying resource provisioning (ServiceAccount, trust bundle ConfigMap, Deployment apply) to the wrapped `singlepod.AddressProvider` configured with `WithNoService()` and the mutator hook.
-3. It performs uncached queries against the API server to locate the scheduled data-plane pod and its Node.
-4. It computes the Gateway's addresses from the Node's `NodeInternalIP`s and reports readiness based on pod scheduling and Deployment availability.
+`HostPortAddressProvider` implements `controller.AddressProvider`, `controller.AddressTypeProvider`, and `controller.AddressWatcher`. `SupportedAddressTypes()` returns `nil`, so the controller rejects requested `spec.addresses` with `UnsupportedAddress`. Its `MutateDeployment` hook sets the Deployment strategy to `RollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1` to prevent port-collision deadlocks during rollouts on single-node clusters. The hook also sets `HostPort` on the container ports that `singlepod` creates: `http` maps to the HTTP listener port, `https` and `http3` map to the HTTPS or TLS listener port, and TCP or UDP ports map directly.
 
-### 5.2 What Moves: Mapping the Eight `useHostPorts` Branches
+When reconciling a Gateway, `HostPortAddressProvider`:
+1. Validates listener ports, rejecting configurations that exceed port limits before modifying infrastructure.
+2. Delegates underlying resource provisioning (ServiceAccount, trust bundle ConfigMap, Deployment apply) to the wrapped `singlepod.AddressProvider` configured with `WithNoService()` and `MutateDeployment`.
+3. Performs uncached queries against the API server to locate scheduled data-plane pods and their Nodes.
+4. Computes the Gateway's addresses from the Nodes' `NodeInternalIP` addresses and reports readiness based on pod scheduling and Deployment availability.
 
-All eight `useHostPorts` branches on `main` move out of `pkg/provisioning/singlepod` into `localgateway`:
-
-| Branch on `main` | Original Location in `singlepod/address_provider.go` | Original Behavior | Destination in `localgateway` / `singlepod` |
-|---|---|---|---|
-| **1. Configuration Option and Struct Field** | `WithHostPorts` option and `AddressProvider` struct definition | Enabled host-port mode on `singlepod.AddressProvider`. | **Removed** from `singlepod`. Replaced by generic options `WithNoService()` and `WithDeploymentMutator()`. `HostPortAddressProvider` lives in `localgateway`. |
-| **2. Listener Port Validation** | `AddressProvider.GatewayAddresses` | Enforced at most one HTTP and at most one HTTPS/TLS port, returning `AddressNotUsable`. | **Moves to `HostPortAddressProvider.GatewayAddresses`**. Validates listeners before calling `singlepod`. Rejects multiple HTTP or HTTPS listeners with `Ready=False`, reason `AddressNotUsable`, and message `"host ports allow one HTTP and one HTTPS port"`. |
-| **3. Container Port Mapping** | `AddressProvider.GatewayAddresses` | Mapped listeners to container ports (8080 HTTP, 8443 HTTPS/TLS, direct TCP/UDP) with `HostPort: int32(port)`, added HTTP/3 UDP host port, and skipped reserved ports. | **Moves to `HostPortAddressProvider` Deployment mutator hook**. Injects container ports with `HostPort` set to the listener port, maps container ports to unprivileged proxy ports, configures HTTP/3 UDP, and skips reserved ports via `state.IsReservedDataPlanePort`. |
-| **4. Rolling Update Strategy** | `AddressProvider.GatewayAddresses` | Set `RollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1` to prevent port collision deadlocks during rollouts on single-node clusters. | **Moves to `HostPortAddressProvider` Deployment mutator hook**. Mutates `deploy.Spec.Strategy` to `RollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1`. |
-| **5. Service Deletion on Switch** | `AddressProvider.GatewayAddresses` | Deleted existing owned Service if found during reconciliation. | **Removed without replacement**. Nothing other than a mode switch needs Service deletion, and the project carries no migration code. |
-| **6. Skip Service Creation** | `AddressProvider.GatewayAddresses` | Bypassed `corev1.Service` construction and apply. | **Moves to `singlepod` under `WithNoService()`**. When active, `singlepod` skips Service creation. |
-| **7. Readiness and Address Stub** | `AddressProvider.GatewayAddresses` | Returned `nil` addresses and `Ready=False` with reason `AddressNotAssigned`. | **Replaced by `HostPortAddressProvider` address resolution**. Incorporates the node lookup logic from PR #1415: discovers the scheduled pod, queries its Node, extracts internal IPs, and reports `Programmed=True` when the Deployment is ready. |
-| **8. Supported Address Types** | `AddressProvider.SupportedAddressTypes` | Returned `nil` so requested `spec.addresses` were rejected with `UnsupportedAddress`. | **Moves to `HostPortAddressProvider.SupportedAddressTypes()`**. Returns `nil`. `singlepod.SupportedAddressTypes()` returns `[IPAddressType, HostnameAddressType]`. |
-
-### 5.3 The Address Rule
+### 5.2 The Address Rule
 
 The Gateway's addresses are the internal addresses of every node that runs a data-plane pod the Deployment owns, leaving out pods that have failed, completed, or have no node. A terminating pod holds its host port until it exits, so its node stays in the list until the pod is gone.
 
@@ -125,7 +111,7 @@ The Gateway reports addresses and readiness based on the nodes running those pod
   - The Gateway reports **zero addresses** (`addresses: []`).
   - The Gateway sets condition `Programmed=False` with reason `AddressNotAssigned` and message `"Waiting for data-plane deployment to become available"` (or `"Waiting for node address to be assigned to host-port Gateway"` if the Deployment is ready).
 
-### 5.4 Update Triggers, Node Lookups, and RBAC Isolation
+### 5.3 Update Triggers, Node Lookups, and RBAC Isolation
 
 #### What Triggers an Update
 
@@ -158,9 +144,9 @@ Permissions are scoped to the component that needs them:
   - `core`: `nodes` (`get`)
   - `apps`: `deployments` (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete`)
   - `core`: `serviceaccounts`, `configmaps` (per-Gateway data-plane provisioning)
-- **`gari-controller`** (`k8s/controller.yaml`): The default reference implementation controller provisions standard LoadBalancer Services. It requires **no** access to `pods`, `replicasets`, or `nodes`. With host ports removed from `singlepod`, the default ClusterRole remains free of Pod and Node permissions.
+- **`gari-controller`** (`k8s/controller.yaml`): The default reference implementation controller provisions standard LoadBalancer Services. Its ClusterRole holds no permissions for `pods`, `replicasets`, or `nodes`.
 
-### 5.5 Port Conflicts Between Gateways
+### 5.4 Port Conflicts Between Gateways
 
 Host ports are node-scoped resources. Port conflicts occur in two scenarios:
 
@@ -170,10 +156,9 @@ The data-plane container runs an unprivileged proxy process that listens on a si
 
 Therefore, `HostPortAddressProvider` limits each Gateway to at most one HTTP port and at most one HTTPS port. If a Gateway configures more than one HTTP listener (such as ports 80 and 8080) or more than one HTTPS listener (such as ports 443 and 8443):
 
-- `HostPortAddressProvider` rejects this before calling `singlepod`.
-- It reports condition `Programmed=False` with reason `AddressNotUsable` and message `"host ports allow one HTTP and one HTTPS port"`.
-- It reports listener condition `Conflicted=True` with reason `PortUnavailable` on the conflicting listeners.
-- No Deployment is created for the invalid configuration.
+- `HostPortAddressProvider` rejects the configuration before calling `singlepod`.
+- It reports Gateway condition `Programmed=False` with reason `AddressNotUsable` and message `"host ports allow one HTTP and one HTTPS port"`.
+- It creates no Deployment for the invalid configuration.
 
 #### Inter-Gateway Node Port Collision
 
@@ -183,60 +168,4 @@ Two Gateways request the same host port (e.g., both request port 80 or port 443)
 - **Single-node cluster (or all nodes occupied)**:
   - The first Gateway schedules successfully, binds the host port, and reports `Programmed=True` with the node's LAN IP.
   - The second Gateway's pod cannot schedule because the requested host port is held by the first Gateway's pod.
-  - While the second Gateway's pod has no node (`Spec.NodeName == ""`), `HostPortAddressProvider` reports `Programmed=False` with reason `AddressNotAssigned` and zero addresses.
-  - **Planned**: To specifically indicate port exhaustion, the provider can inspect the pod's `PodScheduled` condition. When `PodScheduled` is False with reason `Unschedulable` and the condition message mentions a host-port conflict, the provider will report `Programmed=False` with reason `AddressNotUsable` on the Gateway and listener condition `Conflicted=True` with reason `PortUnavailable`. Until that condition check is implemented, the second Gateway reports `Programmed=False` with reason `AddressNotAssigned` because `Spec.NodeName` is empty.
-
-### 5.6 Order of Work and Fate of PR #1415
-
-Implementation proceeds in small, sequential steps with one idea each:
-
-- **Step 1: Generic Extension Hooks in `singlepod` (Planned)**:
-  - Add `WithNoService()` option to `singlepod.AddressProvider` to skip Service creation.
-  - Add `WithDeploymentMutator()` option to `singlepod.AddressProvider` to allow callers to mutate `appsv1ac.DeploymentApplyConfiguration` before server-side apply.
-  - Add unit tests in `pkg/provisioning/singlepod` verifying that `WithNoService()` and `WithDeploymentMutator()` function without host-port logic inside `singlepod`.
-- **Step 2: HostPortAddressProvider with Port Mapping and Rollout Strategy (Planned)**:
-  - Create `HostPortAddressProvider` in `localgateway/pkg/address/` wrapping `singlepod.AddressProvider`.
-  - Configure `singlepod` with `WithNoService()` and the Deployment mutator hook.
-  - In the mutator hook, configure container ports with `HostPort` (mapping to container ports 8080/8443, HTTP/3 UDP, skipping reserved ports) and set `deploy.Spec.Strategy` to `RollingUpdate` with `maxSurge: 0` and `maxUnavailable: 1`.
-  - Implement `SupportedAddressTypes() nil` and watch registration for Deployments.
-  - Add unit tests in `localgateway` verifying Deployment generation and strategy without Service creation.
-- **Step 3: The Address Rule and Node Discovery (Planned)**:
-  - Implement address resolution in `HostPortAddressProvider` using uncached `client.Reader` (porting logic from PR #1415).
-  - List candidate pods matching Gateway labels, verify ReplicaSet owner references to the Deployment, and select the active pod (non-failed, non-terminating, scheduled, newest).
-  - Read the assigned Node by name, extract `NodeInternalIP` addresses, sort and deduplicate them.
-  - Report node internal IPs with `Programmed=True` when the Deployment is ready, `Programmed=False` with reason `Pending` when replicas are unavailable, and zero addresses with `Programmed=False` and reason `AddressNotAssigned` when unscheduled.
-  - Add unit tests for pod selection, node address lookup, and node rescheduling.
-- **Step 4: Listener Port Limits (Planned)**:
-  - Validate listeners in `HostPortAddressProvider` before reconciliation, enforcing the limit of at most one HTTP port and at most one HTTPS port.
-  - When exceeded, report `Programmed=False` with reason `AddressNotUsable` on the Gateway and listener condition `Conflicted=True` with reason `PortUnavailable`, applying no Deployment.
-  - Add unit tests verifying rejection of multiple HTTP or HTTPS listeners.
-- **Step 5: Update `localgateway` RBAC and Wiring (Planned)**:
-  - Update `localgateway/k8s/controller.yaml` to grant `localgateway-controller` read access to `pods` (`get`, `list`), `replicasets` (`get`), and `nodes` (`get`).
-  - Wire `HostPortAddressProvider` into `localgateway/cmd/localgateway/main.go`.
-- **Step 6: Clean Up `pkg/provisioning/singlepod` (Planned)**:
-  - Remove `WithHostPorts()`, the `useHostPorts bool` field, and all remaining `if p.useHostPorts` branches from `pkg/provisioning/singlepod/address_provider.go`.
-  - Remove host-port specific test cases from `pkg/provisioning/singlepod/address_provider_test.go`.
-
-#### Fate of Pull Request #1415
-
-- Pull request #1415 ("singlepod: with host ports, the Gateway's address follows the data-plane pod's node") is **closed without merging** (superseded).
-- The node-lookup, pod-selection, and unit-test logic from PR #1415 is not discarded; it is ported into `localgateway/pkg/address/` in Step 3.
-- The RBAC additions in PR #1415 that granted `pods`, `nodes`, and `replicasets` permissions to `gari-controller` in `k8s/controller.yaml` are abandoned, so `gari-controller` does not receive permissions it does not use.
-
-### 5.7 Open Questions for the Maintainer
-
-1. **Package Placement within `localgateway`**: Should `HostPortAddressProvider` reside in `localgateway/pkg/address/` (replacing the old in-process address provider currently scheduled for removal) or in a dedicated subpackage such as `localgateway/pkg/hostport/`?
-2. **Mutator Hook Granularity in `singlepod`**: Does the maintainer prefer a single `WithDeploymentMutator(func(*appsv1ac.DeploymentApplyConfiguration, *gatewayv1.Gateway, []*state.EffectiveListener) error)` covering container ports and deployment strategy, or two narrower hooks: `WithPodTemplateMutator(...)` and `WithDeploymentStrategy(...)`?
-3. **Pod-to-Deployment Verification**: PR #1415 performs an uncached `reader.Get` on the ReplicaSet to trace owner references from Pod -> ReplicaSet -> Deployment UID. Should `HostPortAddressProvider` retain this check, or is matching Gateway labels (`LabelGatewayName` and `LabelAppName`) sufficient given that data-plane pods run under a dedicated per-Gateway ServiceAccount?
-4. **Fallback for Nodes without `NodeInternalIP`**: If a cluster node provides only `NodeExternalIP` (e.g., bare-metal or single-interface edge nodes without an internal IP distinction), should `HostPortAddressProvider` fall back to `NodeExternalIP` or require `NodeInternalIP` only?
-5. **Default Multi-Node Pod Anti-Affinity**: In multi-node clusters, should `HostPortAddressProvider` inject a soft or hard `podAntiAffinity` (matching `LabelAppName`) into the Deployment pod template to encourage Kubernetes to schedule Gateways onto distinct nodes automatically, or should node placement be left entirely to cluster administrators via annotations?
-
-## 6. What Is Removed
-
-Splitting the architecture removes the following items:
-
-- The in-process proxy running inside the controller manager.
-- The monolithic `localgateway` Deployment running with `hostNetwork: true`.
-- The in-process address provider (`localgateway/pkg/address/address_provider.go`) that assumed co-located proxies and reported ready without data-plane health verification.
-- In-process mDNS wiring hooks in the controller (`WirePublisher`, `OnGatewaysUpdate`, and `GatewayStatusHook` coupling in `localgateway/cmd/localgateway/main.go`).
-- The `WithHostPorts` option, `useHostPorts` field, and all host-port branches in `pkg/provisioning/singlepod` (moved to `localgateway/pkg/address.HostPortAddressProvider`).
+  - While the second Gateway's pod has no node (`Spec.NodeName == ""`), `HostPortAddressProvider` reports `Programmed=False` with reason `AddressNotAssigned` and zero addresses. Issue #1388 tracks inspecting the pod's `PodScheduled` condition to report `AddressNotUsable` and `PortUnavailable`.
