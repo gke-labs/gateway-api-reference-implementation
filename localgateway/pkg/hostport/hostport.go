@@ -46,6 +46,11 @@ var (
 	_ controller.AddressWatcher      = (*HostPortAddressProvider)(nil)
 )
 
+// schedulerHostPortConflictFragment is the reason fragment that kube-scheduler's
+// NodePorts filter includes in a PodScheduled=False Unschedulable message when no
+// node has the requested host ports free.
+const schedulerHostPortConflictFragment = "didn't have free ports for the requested pod ports"
+
 // HostPortAddressProvider manages host-port data planes for localgateway.
 // It wraps singlepod.AddressProvider to configure host-port container mappings,
 // zero-surge rolling updates, and no Service creation.
@@ -139,14 +144,41 @@ func (provider *HostPortAddressProvider) GatewayAddresses(ctx context.Context, g
 
 	deploymentAvailable := deployment.Status.AvailableReplicas > 0 || deployment.Status.ReadyReplicas > 0
 
-	// 2. Find all data-plane pods owned by the Deployment.
-	pods, err := provider.dataplanePods(ctx, gateway, &deployment)
+	// 2. Find all active data-plane pods owned by the Deployment.
+	ownedPods, err := provider.dataplanePods(ctx, gateway, &deployment)
 	if err != nil {
 		return nil, err
 	}
 
-	// With no such pod, the Gateway has no address and reason AddressNotAssigned.
-	if len(pods) == 0 {
+	var scheduledPods []corev1.Pod
+	var unscheduledPods []corev1.Pod
+	for index := range ownedPods {
+		pod := ownedPods[index]
+		if pod.Spec.NodeName != "" {
+			scheduledPods = append(scheduledPods, pod)
+		} else if pod.DeletionTimestamp == nil {
+			unscheduledPods = append(unscheduledPods, pod)
+		}
+	}
+
+	// With no scheduled pod, report a host-port scheduling conflict when the
+	// scheduler marks an owned pod unschedulable for lack of free ports.
+	// Otherwise report AddressNotAssigned.
+	if len(scheduledPods) == 0 {
+		if conflictMessage, ok := findHostPortConflict(unscheduledPods); ok {
+			// Beyond the Gateway API specification: the specification defines
+			// AddressNotUsable for addresses requested in spec.addresses and leaves
+			// host-port scheduling conflicts between Gateways unspecified. This
+			// provider reports a PodScheduled=False host-port conflict as
+			// Programmed=False with reason AddressNotUsable so users see the
+			// scheduler conflict instead of a generic waiting message.
+			return nil, &state.ConditionError{
+				Type:    string(gatewayv1.GatewayConditionProgrammed),
+				Reason:  string(gatewayv1.GatewayReasonAddressNotUsable),
+				Message: fmt.Sprintf("Host port conflict prevented scheduling the data-plane pod: %s", conflictMessage),
+			}
+		}
+
 		message := "Waiting for data-plane deployment to become available"
 		if deploymentAvailable {
 			message = "Waiting for node address to be assigned to host-port Gateway"
@@ -161,8 +193,8 @@ func (provider *HostPortAddressProvider) GatewayAddresses(ctx context.Context, g
 	// 3. Collect unique node names to read each node once.
 	seenNodes := make(map[string]bool)
 	var nodeNames []string
-	for index := range pods {
-		nodeName := pods[index].Spec.NodeName
+	for index := range scheduledPods {
+		nodeName := scheduledPods[index].Spec.NodeName
 		if !seenNodes[nodeName] {
 			seenNodes[nodeName] = true
 			nodeNames = append(nodeNames, nodeName)
@@ -230,9 +262,11 @@ func (provider *HostPortAddressProvider) GatewayAddresses(ctx context.Context, g
 	return addresses, nil
 }
 
-// dataplanePods finds all data-plane pods owned by the Gateway's Deployment that have an assigned node,
-// leaving out pods that have failed or completed. Terminating pods are kept because a terminating pod
-// continues to hold its host port until it exits.
+// dataplanePods returns all active data-plane pods owned by the Gateway's Deployment,
+// leaving out pods that have failed or completed. It includes both scheduled and
+// unscheduled pods so callers can collect node addresses from scheduled pods and
+// inspect scheduling conditions on unscheduled pods. Terminating scheduled pods stay
+// in the result because they hold their host ports until they exit.
 func (provider *HostPortAddressProvider) dataplanePods(ctx context.Context, gateway *gatewayv1.Gateway, deployment *appsv1.Deployment) ([]corev1.Pod, error) {
 	var podList corev1.PodList
 	if err := provider.reader.List(ctx, &podList, client.InNamespace(gateway.Namespace), client.MatchingLabels{
@@ -248,9 +282,6 @@ func (provider *HostPortAddressProvider) dataplanePods(ctx context.Context, gate
 		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 			continue
 		}
-		if pod.Spec.NodeName == "" {
-			continue
-		}
 		belongs, err := podBelongsToDeployment(ctx, provider.reader, pod, deployment)
 		if err != nil {
 			return nil, err
@@ -262,6 +293,49 @@ func (provider *HostPortAddressProvider) dataplanePods(ctx context.Context, gate
 	}
 
 	return validPods, nil
+}
+
+// findHostPortConflict inspects unscheduled pods in deterministic name order and
+// returns the first scheduler message that reports a host-port conflict.
+func findHostPortConflict(pods []corev1.Pod) (string, bool) {
+	var winningPodName string
+	var winningMessage string
+	found := false
+
+	for index := range pods {
+		pod := &pods[index]
+		message, ok := hostPortConflictMessage(pod)
+		if !ok {
+			continue
+		}
+		if !found || pod.Name < winningPodName {
+			winningPodName = pod.Name
+			winningMessage = message
+			found = true
+		}
+	}
+
+	return winningMessage, found
+}
+
+// hostPortConflictMessage returns the scheduler condition message when pod has a
+// PodScheduled=False condition with reason Unschedulable caused by a host-port conflict.
+func hostPortConflictMessage(pod *corev1.Pod) (string, bool) {
+	for index := range pod.Status.Conditions {
+		condition := &pod.Status.Conditions[index]
+		if condition.Type != corev1.PodScheduled {
+			continue
+		}
+		if condition.Status != corev1.ConditionFalse || condition.Reason != corev1.PodReasonUnschedulable {
+			return "", false
+		}
+		message := strings.TrimSpace(condition.Message)
+		if strings.Contains(strings.ToLower(message), schedulerHostPortConflictFragment) {
+			return message, true
+		}
+		return "", false
+	}
+	return "", false
 }
 
 // podBelongsToDeployment checks whether pod belongs to the given Deployment through owner references

@@ -27,7 +27,7 @@ Per-Gateway data-plane pods cannot bind conflicting host ports on a single node:
 - **An address per Gateway**: Each Gateway binds a distinct secondary IP address on the host network. This requires automated LAN IP allocation and host interface configuration rarely available in homelab environments.
 - **Documented limit**: Document a limit of one Gateway per node for standard ports. Multi-node clusters distribute Gateways across nodes using pod anti-affinity.
 
-`localgateway` uses one Gateway per port and documents a limit of one standard Gateway per node. An address per Gateway adds LAN IP management complexity, whereas one Gateway per port relies on `kube-scheduler` for first-come, first-served allocation. When a second Gateway cannot schedule because of a host-port collision, the controller reports `Programmed=False` with reason `AddressNotAssigned` while the pod has no node. Issue #1388 tracks inspecting the pod's `PodScheduled` condition to report `AddressNotUsable`.
+`localgateway` uses one Gateway per port and documents a limit of one standard Gateway per node. An address per Gateway adds LAN IP management complexity, whereas one Gateway per port relies on `kube-scheduler` for first-come, first-served allocation. When a second Gateway cannot schedule because of a host-port collision, `HostPortAddressProvider` inspects the owned pod's `PodScheduled=False` condition and reports `Programmed=False` with reason `AddressNotUsable` and the scheduler's conflict message.
 
 ## 3. Component RBAC and Secret Isolation
 
@@ -168,4 +168,4 @@ Two Gateways request the same host port (e.g., both request port 80 or port 443)
 - **Single-node cluster (or all nodes occupied)**:
   - The first Gateway schedules successfully, binds the host port, and reports `Programmed=True` with the node's LAN IP.
   - The second Gateway's pod cannot schedule because the requested host port is held by the first Gateway's pod.
-  - While the second Gateway's pod has no node (`Spec.NodeName == ""`), `HostPortAddressProvider` reports `Programmed=False` with reason `AddressNotAssigned` and zero addresses. Issue #1388 tracks inspecting the pod's `PodScheduled` condition to report `AddressNotUsable` and `PortUnavailable`.
+  - When the scheduler marks the second Gateway's owned pod `PodScheduled=False` with reason `Unschedulable` and a host-port conflict message, `HostPortAddressProvider` reports `Programmed=False` with reason `AddressNotUsable` and zero addresses. Before the scheduler sets that condition, or for other unschedulable reasons, `HostPortAddressProvider` reports `Programmed=False` with reason `AddressNotAssigned`.
