@@ -16,8 +16,6 @@ FROM docker.io/library/golang:1.27.4 AS builder
 ARG TARGETOS
 ARG TARGETARCH
 
-RUN apt-get update && apt-get install -y --no-install-recommends libcap2-bin && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /app
 COPY go.mod go.sum ./
 COPY certserver/api/go.mod certserver/api/go.sum ./certserver/api/
@@ -28,8 +26,7 @@ COPY . .
 WORKDIR /app/localgateway
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o localgateway cmd/localgateway/main.go \
-    && setcap cap_net_bind_service=+ep localgateway
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -o localgateway cmd/localgateway/main.go
 
 FROM gcr.io/distroless/static-debian12
 WORKDIR /
