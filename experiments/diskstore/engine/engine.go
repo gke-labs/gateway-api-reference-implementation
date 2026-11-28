@@ -294,6 +294,7 @@ type Engine struct {
 	emptyPages        *emptyPageTracker
 	nextLogicalPage   uint64
 	activeSlottedPage uint64
+	lastAppliedLSN    atomic.Uint64
 
 	failMu    sync.RWMutex
 	failedCh  chan struct{}
@@ -1059,6 +1060,7 @@ func Open(opts ...Option) (_ *Engine, err error) {
 		})
 		s.bp.LoadPageDescs(recoveryRes.PageDescs)
 		s.cp = NewCheckpointer(s.bp, heapFile, wal, s.metaFile, activePageIndex, pageCounter)
+		s.cp.recoveryStartLSN.Store(recoveryStartLSN)
 
 		// Replay WAL records from redo start LSN through write path apply functions.
 		if recoveryRes.RedoStartLSN <= recoveryRes.MaxLSN {
@@ -1067,6 +1069,7 @@ func Open(opts ...Option) (_ *Engine, err error) {
 				return nil, errors.Join(fmt.Errorf("WAL replay failed: %w", err), closeErr)
 			}
 		}
+		s.recordAppliedLSN(max(recoveryRes.MaxLSN, recoveryStartLSN))
 
 		// Track empty logical pages recovered from disk only after WAL replay completes,
 		// so replayed historical mutations never reuse an empty page whose durable copy
@@ -1342,6 +1345,31 @@ func (s *Engine) WALBytesWritten() int64 {
 	return s.wal.BytesWritten()
 }
 
+func (s *Engine) recordAppliedLSN(lsn uint64) {
+	for {
+		current := s.lastAppliedLSN.Load()
+		if lsn <= current {
+			return
+		}
+		if s.lastAppliedLSN.CompareAndSwap(current, lsn) {
+			return
+		}
+	}
+}
+
+// Position returns the highest LSN applied to the engine in memory.
+func (s *Engine) Position() uint64 {
+	return s.lastAppliedLSN.Load()
+}
+
+// RecoveryPosition returns the latest durable recovery start LSN recorded in meta.db.
+func (s *Engine) RecoveryPosition() uint64 {
+	if s.cp == nil {
+		return 0
+	}
+	return s.cp.RecoveryStartLSN()
+}
+
 // CompressionCodec returns the engine's configured compression algorithm.
 func (s *Engine) CompressionCodec() CompressionCodec {
 	return s.compressionCodec
@@ -1526,6 +1554,7 @@ func (s *Engine) applyPutLocked(qKey string, payload []byte, lsn uint64, isOvers
 			}
 		}
 		s.keyMu.Unlock()
+		s.recordAppliedLSN(lsn)
 		return nil
 	}
 
@@ -1585,6 +1614,7 @@ func (s *Engine) applyPutLocked(qKey string, payload []byte, lsn uint64, isOvers
 		GlobalMetrics.OversizeObjectsCount.Add(-1)
 	}
 	s.keyMu.Unlock()
+	s.recordAppliedLSN(lsn)
 
 	return nil
 }
@@ -1821,8 +1851,13 @@ func (s *Engine) Get(tableName, key string) ([]byte, bool, error) {
 		if matched {
 			return val, true, nil
 		}
-		if err != nil && s.isFailed() {
-			return nil, false, err
+		if err != nil {
+			if s.isFailed() {
+				return nil, false, s.failErr()
+			}
+			if errors.Is(err, ErrNotDurable) {
+				return nil, false, err
+			}
 		}
 
 		// Optimistic read mismatched or failed to pin. Check if a concurrent writer modified the index.
@@ -1865,7 +1900,7 @@ func (s *Engine) getLocked(tableName, key string) ([]byte, bool, error) {
 
 	val, matched, err := s.readIndexEntry(key, qKey, entry)
 	if err != nil {
-		if errors.Is(err, ErrCorruptStore) {
+		if errors.Is(err, ErrCorruptStore) || (errors.Is(err, ErrNotDurable) && !s.isFailed()) {
 			return nil, false, err
 		}
 		s.setFailed(err)
@@ -2030,6 +2065,7 @@ func (s *Engine) applyDeleteLocked(qKey string, lsn uint64) error {
 	entry, exists := s.keyIndex[qKey]
 	if !exists {
 		s.keyMu.Unlock()
+		s.recordAppliedLSN(lsn)
 		return nil
 	}
 	delete(s.keyIndex, qKey)
@@ -2056,6 +2092,7 @@ func (s *Engine) applyDeleteLocked(qKey string, lsn uint64) error {
 		}
 	}
 
+	s.recordAppliedLSN(lsn)
 	return nil
 }
 
@@ -2212,6 +2249,9 @@ func (s *Engine) Checkpoint() error {
 	}
 
 	if err := s.cp.Checkpoint(); err != nil {
+		if errors.Is(err, ErrNotDurable) && !s.isFailed() {
+			return err
+		}
 		s.setFailed(err)
 		return s.failErr()
 	}

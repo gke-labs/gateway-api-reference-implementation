@@ -64,11 +64,13 @@ type PageDesc struct {
 	// tracks durability across completed heap fsyncs, DirtyLSN reflects in-memory
 	// dirty state since the last write.
 	//
-	// If a flush fails, MarkDirty may already have moved DirtyLSN past changes
-	// that the failed flush did not write, so RedoLSN can then be too high. That
-	// is acceptable only because a failed flush puts the engine in its failed
-	// state, no checkpoint runs after it, and the store is erased or refused on
-	// the next open.
+	// If a flush fails with a fatal error, MarkDirty may already have moved
+	// DirtyLSN past changes that the failed flush did not write, so RedoLSN can
+	// then be too high. That is acceptable because a fatal flush failure puts the
+	// engine in its failed state, no checkpoint runs after it, and the store is
+	// erased or refused on the next open. When SyncThrough returns ErrNotDurable,
+	// flushBlockRunUnlocked writes nothing to disk and restores DirtyLSN from
+	// flushingFirstLSN before releasing the page.
 	DirtyLSN uint64
 
 	// RedoLSN is the earliest LSN whose effect on this page is not yet confirmed
@@ -320,7 +322,9 @@ func (bp *BlockPool) sweepIdleDirtyPages() {
 	bp.mu.Unlock()
 
 	if err != nil {
-		bp.fail(fmt.Errorf("background idle sweep failed: %w", err))
+		if !errors.Is(err, ErrNotDurable) {
+			bp.fail(fmt.Errorf("background idle sweep failed: %w", err))
+		}
 		return
 	}
 }
@@ -836,7 +840,11 @@ func (bp *BlockPool) flushBlockRunUnlocked(chunk []*PageDesc) error {
 	// Re-acquire pool mutex
 	bp.mu.Lock()
 
+	notDurable := errors.Is(syncErr, ErrNotDurable)
 	for _, desc := range chunk {
+		if notDurable && desc.flushingFirstLSN > 0 && (desc.DirtyLSN == 0 || desc.DirtyLSN > desc.flushingFirstLSN) {
+			desc.DirtyLSN = desc.flushingFirstLSN
+		}
 		desc.InFlight = false
 		desc.flushingLSN = 0
 		desc.flushingFirstLSN = 0
@@ -856,7 +864,7 @@ func (bp *BlockPool) flushBlockRunUnlocked(chunk []*PageDesc) error {
 		if len(freeErrs) > 0 {
 			flushErr = errors.Join(flushErr, fmt.Errorf("failed to free batch blocks on flush failure: %w", errors.Join(freeErrs...)))
 		}
-		if bp.onFailure != nil {
+		if (!notDurable || len(freeErrs) > 0) && bp.onFailure != nil {
 			bp.onFailure(flushErr)
 		}
 		return flushErr

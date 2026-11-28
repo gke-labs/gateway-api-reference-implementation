@@ -14,7 +14,14 @@
 
 package engine
 
-import "io"
+import (
+	"errors"
+	"io"
+)
+
+// ErrNotDurable reports that Log.SyncThrough reached an LSN that is not yet
+// durable and cannot block until it becomes durable.
+var ErrNotDurable = errors.New("log position is not yet durable")
 
 // LogPosition identifies the start of a log record within a segment.
 type LogPosition struct {
