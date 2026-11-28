@@ -134,14 +134,6 @@ func WithDataplaneImage(image string) Option {
 	}
 }
 
-// WithHostPorts enables host-port mapping on the data-plane Deployment without
-// creating a LoadBalancer Service for traffic.
-func WithHostPorts() Option {
-	return func(p *AddressProvider) {
-		p.useHostPorts = true
-	}
-}
-
 // WithNoService configures the AddressProvider to create and reconcile no
 // Service for the Gateway, leaving any existing Service in place without
 // deleting it. It is intended for callers that expose data-plane pods through
@@ -208,9 +200,6 @@ type AddressProvider struct {
 	apiReader      client.Reader
 	dataplaneImage string
 	enableH2C      bool
-	// useHostPorts indicates whether the data-plane Deployment maps listener ports
-	// to host ports directly instead of provisioning a LoadBalancer Service.
-	useHostPorts bool
 	// noService indicates whether the provider skips creating and reconciling a
 	// Service for the Gateway.
 	noService bool
@@ -580,104 +569,41 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 	}
 	sort.Ints(sortedPorts)
 
-	if p.useHostPorts {
-		var httpPorts, httpsPorts int
-		for _, protocol := range uniquePorts {
-			if protocol == gatewayv1.HTTPProtocolType {
-				httpPorts++
-			} else if protocol == gatewayv1.HTTPSProtocolType || protocol == gatewayv1.TLSProtocolType {
-				httpsPorts++
-			}
-		}
-		if httpPorts > 1 || httpsPorts > 1 {
-			return nil, &state.ConditionError{
-				Type:    string(gatewayv1.GatewayConditionProgrammed),
-				Reason:  string(gatewayv1.GatewayReasonAddressNotUsable),
-				Message: "host ports allow one HTTP and one HTTPS port",
-			}
-		}
+	containerPorts := []*corev1ac.ContainerPortApplyConfiguration{
+		corev1ac.ContainerPort().
+			WithName(HTTPPortName).
+			WithContainerPort(DataPlaneHTTPPort).
+			WithProtocol(corev1.ProtocolTCP),
+		corev1ac.ContainerPort().
+			WithName(HTTPSPortName).
+			WithContainerPort(DataPlaneHTTPSPort).
+			WithProtocol(corev1.ProtocolTCP),
+		corev1ac.ContainerPort().
+			WithName(HTTP3PortName).
+			WithContainerPort(DataPlaneHTTPSPort).
+			WithProtocol(corev1.ProtocolUDP),
 	}
-
-	var containerPorts []*corev1ac.ContainerPortApplyConfiguration
-	if p.useHostPorts {
-		for _, portInt := range sortedPorts {
-			port := gatewayv1.PortNumber(portInt)
-			protocol := uniquePorts[port]
-			if protocol == gatewayv1.TCPProtocolType && state.IsReservedDataPlanePort(port) {
-				continue
-			}
-			name := fmt.Sprintf("%s-%d", strings.ToLower(string(protocol)), port)
-			containerPort := int32(port)
-			if protocol == gatewayv1.HTTPProtocolType {
-				containerPort = DataPlaneHTTPPort
-				if port == 80 {
-					name = HTTPPortName
-				}
-			} else if protocol == gatewayv1.HTTPSProtocolType || protocol == gatewayv1.TLSProtocolType {
-				containerPort = DataPlaneHTTPSPort
-				if port == 443 && protocol == gatewayv1.HTTPSProtocolType {
-					name = HTTPSPortName
-				}
-			}
-			containerPorts = append(containerPorts,
-				corev1ac.ContainerPort().WithName(name).WithContainerPort(containerPort).WithHostPort(int32(port)).WithProtocol(corev1.ProtocolTCP),
-			)
-			if protocol == gatewayv1.HTTPSProtocolType {
-				http3Name := fmt.Sprintf("http3-%d", port)
-				if port == 443 {
-					http3Name = HTTP3PortName
-				}
-				containerPorts = append(containerPorts,
-					corev1ac.ContainerPort().WithName(http3Name).WithContainerPort(DataPlaneHTTPSPort).WithHostPort(int32(port)).WithProtocol(corev1.ProtocolUDP),
-				)
-			}
+	for _, portInt := range tcpPorts {
+		if state.IsReservedDataPlanePort(gatewayv1.PortNumber(portInt)) {
+			continue
 		}
-		for _, portInt := range udpPorts {
-			port := gatewayv1.PortNumber(portInt)
-			if state.IsReservedDataPlanePort(port) {
-				continue
-			}
-			containerPorts = append(containerPorts,
-				corev1ac.ContainerPort().WithName(fmt.Sprintf("udp-%d", portInt)).WithContainerPort(int32(portInt)).WithHostPort(int32(portInt)).WithProtocol(corev1.ProtocolUDP),
-			)
+		containerPorts = append(containerPorts,
+			corev1ac.ContainerPort().
+				WithName(fmt.Sprintf("tcp-%d", portInt)).
+				WithContainerPort(int32(portInt)).
+				WithProtocol(corev1.ProtocolTCP),
+		)
+	}
+	for _, portInt := range udpPorts {
+		if state.IsReservedDataPlanePort(gatewayv1.PortNumber(portInt)) {
+			continue
 		}
-	} else {
-		containerPorts = []*corev1ac.ContainerPortApplyConfiguration{
+		containerPorts = append(containerPorts,
 			corev1ac.ContainerPort().
-				WithName(HTTPPortName).
-				WithContainerPort(DataPlaneHTTPPort).
-				WithProtocol(corev1.ProtocolTCP),
-			corev1ac.ContainerPort().
-				WithName(HTTPSPortName).
-				WithContainerPort(DataPlaneHTTPSPort).
-				WithProtocol(corev1.ProtocolTCP),
-			corev1ac.ContainerPort().
-				WithName(HTTP3PortName).
-				WithContainerPort(DataPlaneHTTPSPort).
+				WithName(fmt.Sprintf("udp-%d", portInt)).
+				WithContainerPort(int32(portInt)).
 				WithProtocol(corev1.ProtocolUDP),
-		}
-		for _, portInt := range tcpPorts {
-			if state.IsReservedDataPlanePort(gatewayv1.PortNumber(portInt)) {
-				continue
-			}
-			containerPorts = append(containerPorts,
-				corev1ac.ContainerPort().
-					WithName(fmt.Sprintf("tcp-%d", portInt)).
-					WithContainerPort(int32(portInt)).
-					WithProtocol(corev1.ProtocolTCP),
-			)
-		}
-		for _, portInt := range udpPorts {
-			if state.IsReservedDataPlanePort(gatewayv1.PortNumber(portInt)) {
-				continue
-			}
-			containerPorts = append(containerPorts,
-				corev1ac.ContainerPort().
-					WithName(fmt.Sprintf("udp-%d", portInt)).
-					WithContainerPort(int32(portInt)).
-					WithProtocol(corev1.ProtocolUDP),
-			)
-		}
+		)
 	}
 
 	containerApply := corev1ac.Container().
@@ -771,21 +697,6 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 			}),
 		).
 		WithTemplate(podTemplate)
-	if p.useHostPorts {
-		// Use RollingUpdate with maxSurge: 0 and maxUnavailable: 1 when host ports are on.
-		// On a one-node cluster, a new pod cannot bind the host port while the old pod
-		// holds it, so zero surge ensures the old pod terminates before the new pod is
-		// scheduled. Keeping the RollingUpdate strategy type avoids API server validation
-		// errors when switching an existing Deployment whose defaulted rollingUpdate
-		// parameters cannot coexist with strategy type Recreate.
-		deploySpec.WithStrategy(appsv1ac.DeploymentStrategy().
-			WithType(appsv1.RollingUpdateDeploymentStrategyType).
-			WithRollingUpdate(appsv1ac.RollingUpdateDeployment().
-				WithMaxSurge(intstr.FromInt32(0)).
-				WithMaxUnavailable(intstr.FromInt32(1)),
-			),
-		)
-	}
 
 	deployApply := appsv1ac.Deployment(name, gwNamespace).
 		WithOwnerReferences(ownerRef).
@@ -814,11 +725,6 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 			if !isOwnedByGateway(&existingSvc, gw) {
 				return nil, &controller.OwnershipConflictError{
 					Message: fmt.Sprintf("conflict: existing Service %s/%s is not owned by Gateway %s", gwNamespace, name, gw.Name),
-				}
-			}
-			if p.useHostPorts {
-				if deleteErr := p.client.Delete(ctx, &existingSvc); deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
-					return nil, fmt.Errorf("failed to delete Service for Gateway %s/%s: %w", gwNamespace, gw.Name, deleteErr)
 				}
 			}
 		} else if !apierrors.IsNotFound(err) {
@@ -879,7 +785,7 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 			)
 		}
 
-		if !p.useHostPorts && len(svcPorts) > 0 {
+		if len(svcPorts) > 0 {
 			svcSpec := corev1ac.ServiceSpec().
 				WithType(params.ServiceType).
 				WithSelector(map[string]string{
@@ -925,18 +831,6 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 	} else {
 		if existingDeploy.Status.AvailableReplicas > 0 || existingDeploy.Status.ReadyReplicas > 0 {
 			deployReady = true
-		}
-	}
-
-	if p.useHostPorts {
-		message := "Waiting for data-plane deployment to become available"
-		if deployReady {
-			message = "Waiting for node address to be assigned to host-port Gateway"
-		}
-		return nil, &state.ConditionError{
-			Type:    string(gatewayv1.GatewayConditionProgrammed),
-			Reason:  string(gatewayv1.GatewayReasonAddressNotAssigned),
-			Message: message,
 		}
 	}
 
@@ -1075,9 +969,6 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 
 // SupportedAddressTypes returns the address types supported by singlepod.
 func (p *AddressProvider) SupportedAddressTypes() []gatewayv1.AddressType {
-	if p.useHostPorts {
-		return nil
-	}
 	return []gatewayv1.AddressType{gatewayv1.IPAddressType, gatewayv1.HostnameAddressType}
 }
 
