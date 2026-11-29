@@ -32,7 +32,7 @@ import (
 	"time"
 	"unsafe"
 
-	"golang.org/x/crypto/xts"
+	"github.com/gke-labs/gateway-api-reference-implementation/experiments/diskstore/xts"
 )
 
 const (

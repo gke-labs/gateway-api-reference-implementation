@@ -22,7 +22,7 @@ import (
 	"sort"
 	"strings"
 
-	"golang.org/x/crypto/xts"
+	"github.com/gke-labs/gateway-api-reference-implementation/experiments/diskstore/xts"
 )
 
 // ErrDamagedBlock is returned by Open after a clean close when a written block fails its check.
