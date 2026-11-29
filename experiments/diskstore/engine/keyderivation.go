@@ -15,7 +15,6 @@
 package engine
 
 import (
-	"crypto/aes"
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/rand"
@@ -25,7 +24,7 @@ import (
 	"math"
 	"strconv"
 
-	"golang.org/x/crypto/xts"
+	"github.com/gke-labs/gateway-api-reference-implementation/experiments/diskstore/xts"
 )
 
 const (
@@ -112,7 +111,7 @@ func newHeapCipher(key EncryptionKey, dbID [16]byte) (*xts.Cipher, error) {
 	if err != nil {
 		return nil, err
 	}
-	return xts.NewCipher(aes.NewCipher, heapKey)
+	return xts.NewCipher(heapKey)
 }
 
 // newWALSegmentCipher creates an AES-256-XTS cipher for a WAL segment starting at startLSN using the derived WAL key.
@@ -124,7 +123,7 @@ func newWALSegmentCipher(key EncryptionKey, dbID [16]byte, startLSN uint64) (*xt
 	if err != nil {
 		return nil, err
 	}
-	return xts.NewCipher(aes.NewCipher, walKey)
+	return xts.NewCipher(walKey)
 }
 
 // newOversizeCipher creates an AES-256-XTS cipher for an oversize value file using the derived oversize key.
@@ -133,7 +132,7 @@ func newOversizeCipher(key EncryptionKey, dbID [16]byte, filename string) (*xts.
 	if err != nil {
 		return nil, err
 	}
-	return xts.NewCipher(aes.NewCipher, oversizeKey)
+	return xts.NewCipher(oversizeKey)
 }
 
 // paddedOversizeSize returns length rounded up to a 4 KiB (BlockSize) boundary.

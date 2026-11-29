@@ -35,7 +35,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/gateway-api-reference-implementation/experiments/diskstore/scoped"
-	"golang.org/x/crypto/xts"
+	"github.com/gke-labs/gateway-api-reference-implementation/experiments/diskstore/xts"
 )
 
 // cleanMarkerFilename is the name of the marker file that Engine.Close creates after syncing

@@ -441,3 +441,42 @@ Measures 4 KiB AES-256 block cipher throughput for `experiments/diskstore/xts` (
 - Pipelining 8 AES blocks per loop iteration in `xts_amd64.s` reaches 5,852 MB/s for encryption and 5,849 MB/s for decryption on 4 KiB blocks, about 16x the throughput of `golang.org/x/crypto/xts` (359–362 MB/s) and within 11% of Go's standard library 8-way AES-NI `AES256_CTR` (6,534 MB/s).
 - Building with `-tags purego` disables assembly in both `experiments/diskstore/xts` and Go's standard library `crypto/aes`, so both run software AES (~185–187 MB/s for `DiskstoreXTS` and ~144 MB/s for `golang.org/x/crypto/xts`). On the same machine before adding `xts_amd64.s` (commit `f53b4bf`), the Go XTS loop calling standard library AES-NI single-block `crypto/aes` measured 7,229 ns/op (566.58 MB/s) for encrypt and 7,204 ns/op (568.57 MB/s) for decrypt.
 
+---
+
+## 9. Switching the Engine from `golang.org/x/crypto/xts` to `experiments/diskstore/xts` (`TestDiskStore_Versus_BBolt_MeasurementSuite`)
+
+This section compares DiskStore write throughput and recovery time with block-level AES-256-XTS encryption enabled before and after switching `experiments/diskstore/engine` from `golang.org/x/crypto/xts` to `experiments/diskstore/xts` (with the amd64 AES-NI assembly path active).
+
+### Environment & Methodology
+
+- **Date:** 2026-11-29
+- **Machine:** AMD EPYC 9B14 (60 vCPUs, 235 GiB RAM, Linux 6.12.110+ x86_64)
+- **Go Version:** `go1.27.4 linux/amd64`
+- **Runs:** 3 runs before the change and 3 runs after the change. The table reports the median across the 3 runs.
+- **Command:**
+  ```bash
+  BENCHMARK_ENCRYPTION=on GOTOOLCHAIN=auto go test -v -count=1 -run=^TestDiskStore_Versus_BBolt_MeasurementSuite$ ./experiments/diskstore/kubecache
+  ```
+
+### Write Throughput and Recovery Time: Encryption ON (Median of 3 Runs)
+
+| Corpus | Storage Engine | Write Throughput Before | Write Throughput After | Throughput Delta | Recovery Before | Recovery After | Recovery Delta |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Configuration Text (JSON)** (2,500 objs) | DiskStore (None) | 4,775 op/s | 6,376 op/s | +34% | 216 ms | 79 ms | -63% |
+| | DiskStore (zstd) | 6,615 op/s | 6,828 op/s | +3% | 53 ms | 23 ms | -57% |
+| | DiskStore (None, 64 MB pool) | 5,223 op/s | 6,506 op/s | +25% | 224 ms | 94 ms | -58% |
+| **TLS Material (x509 PEM)** (2,500 objs) | DiskStore (None) | 3,757 op/s | 4,567 op/s | +22% | 225 ms | 83 ms | -63% |
+| | DiskStore (zstd) | 4,471 op/s | 4,682 op/s | +5% | 78 ms | 32 ms | -59% |
+| | DiskStore (None, 64 MB pool) | 3,941 op/s | 4,461 op/s | +13% | 228 ms | 138 ms | -39% |
+| **Random Incompressible Bytes** (2,500 objs) | DiskStore (None) | 8,469 op/s | 14,074 op/s | +66% | 217 ms | 82 ms | -62% |
+| | DiskStore (zstd) | 8,126 op/s | 12,700 op/s | +56% | 212 ms | 79 ms | -63% |
+| | DiskStore (None, 64 MB pool) | 9,037 op/s | 14,902 op/s | +65% | 227 ms | 95 ms | -58% |
+| **Mixed Realistic Corpus** (10,000 objs) | DiskStore (None) | 4,625 op/s | 5,956 op/s | +29% | 760 ms | 262 ms | -66% |
+| | DiskStore (zstd) | 4,988 op/s | 5,533 op/s | +11% | 502 ms | 232 ms | -54% |
+| | DiskStore (None, 64 MB pool) | 3,948 op/s | 4,710 op/s | +19% | 726 ms | 311 ms | -57% |
+
+### Observations
+
+- Switching to `experiments/diskstore/xts` with the amd64 AES-NI assembly path cuts encrypted `Open` recovery time by 39%–66% across all twelve configurations, bringing encrypted recovery close to unencrypted recovery times.
+- Write throughput increases by 13%–66% on uncompressed and incompressible workloads, where XTS encryption previously accounted for a large share of write CPU time.
+- On compressed JSON and PEM workloads, zstd shrinks the encrypted byte volume, so serialization and compression dominate write time and throughput improves by 3%–5%.
