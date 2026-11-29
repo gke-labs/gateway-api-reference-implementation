@@ -16,6 +16,7 @@ package engine
 
 import (
 	"errors"
+	"fmt"
 	"io"
 )
 
@@ -136,17 +137,22 @@ func (l *externalLog) AppendRecord(*Record) (uint64, error) {
 }
 
 func (l *externalLog) SyncThrough(lsn uint64) error {
-	if lsn == 0 || l.durableLSN() >= lsn {
+	if lsn == 0 {
+		return nil
+	}
+	durable := l.durableLSN()
+	if durable >= lsn {
 		return nil
 	}
 	if l.waitDurable == nil {
-		return ErrNotDurable
+		return fmt.Errorf("%w: requested LSN %d exceeds durable LSN %d", ErrNotDurable, lsn, durable)
 	}
 	if err := l.waitDurable(lsn); err != nil {
 		return err
 	}
-	if l.durableLSN() < lsn {
-		return ErrNotDurable
+	durable = l.durableLSN()
+	if durable < lsn {
+		return fmt.Errorf("%w: requested LSN %d exceeds durable LSN %d after wait", ErrNotDurable, lsn, durable)
 	}
 	return nil
 }

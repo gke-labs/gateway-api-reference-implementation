@@ -43,8 +43,8 @@ func assertNoWALFiles(t *testing.T, dir string) {
 
 func openExternalStore(t *testing.T, dir string, config ExternalLogConfig, extra ...Option) *Engine {
 	t.Helper()
-	opts := append([]Option{WithDir(dir), WithCreate(), WithCompressionCodec(CodecNone), WithExternalLog(config)}, extra...)
-	store, err := Open(opts...)
+	options := append([]Option{WithDir(dir), WithCreate(), WithCompressionCodec(CodecNone), WithExternalLog(config)}, extra...)
+	store, err := Open(options...)
 	if err != nil {
 		t.Fatalf("Open external: %v", err)
 	}
@@ -118,6 +118,9 @@ func TestExternalLog_ModeAndMonotonicLSN(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	if _, err := Open(WithDir(dir), WithExternalLog(ExternalLogConfig{DurableLSN: func() uint64 { return 100 }})); err == nil {
+		t.Fatalf("reopening existing store with WithExternalLog succeeded, want error")
+	}
 	assertNoWALFiles(t, dir)
 }
 
@@ -156,8 +159,26 @@ func TestExternalLog_WriteAheadDurability(t *testing.T) {
 		if store.RecoveryPosition() != 3 {
 			t.Fatalf("RecoveryPosition = %d, want 3", store.RecoveryPosition())
 		}
+
+		// Evict clean k1 by filling the 2-block pool with two newer dirty pages while durable stays at 3.
+		if err := store.ApplyPut("t", "k4", v2, 4); err != nil {
+			t.Fatalf("ApplyPut k4: %v", err)
+		}
+		if err := store.ApplyPut("t", "k5", v3, 5); err != nil {
+			t.Fatalf("ApplyPut k5: %v", err)
+		}
+		if err := store.ApplyDelete("t", "k1", 6); !errors.Is(err, ErrNotDurable) {
+			t.Fatalf("ApplyDelete k1 under pool pressure = %v, want ErrNotDurable", err)
+		}
+		if store.Position() != 5 || store.Err() != nil {
+			t.Fatalf("after ErrNotDurable ApplyDelete: Position=%d Err=%v, want 5/nil", store.Position(), store.Err())
+		}
+		durable.Store(6)
 		if got, found, err := store.Get("t", "k1"); err != nil || !found || !bytes.Equal(got, v1) {
-			t.Fatalf("Get k1 = (found=%v, len=%d, err=%v)", found, len(got), err)
+			t.Fatalf("Get k1 after ErrNotDurable ApplyDelete = (found=%v, len=%d, err=%v)", found, len(got), err)
+		}
+		if err := store.ApplyDelete("t", "k1", 6); err != nil {
+			t.Fatalf("retry ApplyDelete k1: %v", err)
 		}
 		if err := store.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
@@ -207,6 +228,25 @@ func TestExternalLog_WriteAheadDurability(t *testing.T) {
 			t.Fatalf("Close: %v", err)
 		}
 		assertNoWALFiles(t, dir)
+	})
+
+	t.Run("wait-error", func(t *testing.T) {
+		waitErr := errors.New("external wait canceled")
+		store := openExternalStore(t, t.TempDir(), ExternalLogConfig{
+			DurableLSN:  func() uint64 { return 0 },
+			WaitDurable: func(uint64) error { return waitErr },
+		}, WithNumPoolBlocks(2))
+		t.Cleanup(func() {
+			if err := store.Close(); err != nil && !errors.Is(err, waitErr) {
+				t.Errorf("Close: %v", err)
+			}
+		})
+		if err := store.ApplyPut("t", "k1", v1, 1); err != nil {
+			t.Fatalf("ApplyPut k1: %v", err)
+		}
+		if err := store.Checkpoint(); !errors.Is(err, waitErr) {
+			t.Fatalf("Checkpoint = %v, want %v", err, waitErr)
+		}
 	})
 }
 

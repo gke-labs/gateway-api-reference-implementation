@@ -62,10 +62,10 @@ var (
 	// ErrWALSegmentSizeTooSmall indicates that the configured WAL segment size is less than WALBlockSize.
 	ErrWALSegmentSizeTooSmall = errors.New("WAL segment size is too small")
 
-	// ErrExternalLogMode reports that Put, Delete, or Sync was called on an engine opened in external-log mode.
+	// ErrExternalLogMode reports that the caller invoked Put, Delete, or Sync on an engine in external-log mode.
 	ErrExternalLogMode = errors.New("operation not supported in external-log mode")
 
-	// ErrLocalWALMode reports that ApplyPut or ApplyDelete was called on an engine opened in local-WAL mode.
+	// ErrLocalWALMode reports that the caller invoked ApplyPut or ApplyDelete on an engine in local-WAL mode.
 	ErrLocalWALMode = errors.New("operation not supported in local-WAL mode")
 
 	// ErrNonMonotonicLSN reports that ApplyPut or ApplyDelete received an LSN that is zero or not greater than the last applied LSN.
@@ -870,6 +870,10 @@ func Open(opts ...Option) (_ *Engine, err error) {
 		return nil, fmt.Errorf("database does not exist: %w", os.ErrNotExist)
 	}
 
+	if !isNewStore && options.ExternalLog != nil {
+		return nil, errors.New("reopening an existing store in external-log mode is not supported")
+	}
+
 	if options.Create || wiped {
 		if err := options.FS.MkdirAll(dir, StoreDirMode); err != nil {
 			return nil, fmt.Errorf("failed to create store dir: %w", err)
@@ -1035,10 +1039,6 @@ func Open(opts ...Option) (_ *Engine, err error) {
 		})
 		s.cp = NewCheckpointer(s.bp, heapFile, s.wal, s.metaFile, 0, 1)
 	} else {
-		if options.ExternalLog != nil {
-			closeErr := heapFile.Close()
-			return nil, errors.Join(errors.New("reopening an existing store in external-log mode is not supported"), closeErr)
-		}
 		// Existing store: perform crash recovery scan and WAL redo replay
 		recoveryRes, err := Recover(options.FS, heapFile, dir, walDir, dbID, RecoveryOptions{
 			Quarantine:       options.Quarantine,
