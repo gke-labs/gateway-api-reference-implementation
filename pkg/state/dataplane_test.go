@@ -38,6 +38,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
@@ -1405,4 +1406,340 @@ func TestDataplaneConfigPathRegexRoundTrip(t *testing.T) {
 	if unmatchedRule, _ := MatchRoute(restored.Routes, nonMatchingRequest); unmatchedRule != nil {
 		t.Errorf("expected non-matching path to return nil after round-trip, got %+v", unmatchedRule)
 	}
+}
+
+func TestDataplaneConfig_ExtensionRefRoundTripAndCertDeduplication(t *testing.T) {
+	const controllerName = "example.io/controller"
+	vanityGK := schema.GroupKind{Group: "redirect.k8s.io", Kind: "VanityRedirect"}
+	authGK := schema.GroupKind{Group: "auth.k8s.io", Kind: "TokenCheck"}
+	plainGK := schema.GroupKind{Group: "redirect.k8s.io", Kind: "PlainFilter"}
+
+	vanityServiceKey := types.NamespacedName{Namespace: "redirect-system", Name: "vanity-extproc"}
+	authServiceKey := types.NamespacedName{Namespace: "auth-system", Name: "auth-extproc"}
+	plainServiceKey := types.NamespacedName{Namespace: "redirect-system", Name: "plain-extproc"}
+	backendServiceKey := types.NamespacedName{Namespace: "default", Name: "app-backend"}
+
+	clientCertSecret := generatePEMSecret(t, "gw-client-cert", "default", "gw-client.example.com")
+	vanityCAPEM, _ := generateTestCertPEM(t, "vanity.redirect-system.svc")
+	authCAPEM, _ := generateTestCertPEM(t, "auth.auth-system.svc")
+	backendCAPEM, _ := generateTestCertPEM(t, "app.default.svc")
+
+	gateway := makeExtProcTestGateway("default", "gw-extproc", &gatewayv1.SecretObjectReference{
+		Name: "gw-client-cert",
+	})
+	ruleName := gatewayv1.SectionName("vanity-rule")
+	route := &gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "extproc-route"},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{
+				ParentRefs: []gatewayv1.ParentReference{{Name: "gw-extproc"}},
+			},
+			Rules: []gatewayv1.HTTPRouteRule{
+				{
+					Name: &ruleName,
+					Filters: []gatewayv1.HTTPRouteFilter{
+						{
+							Type: gatewayv1.HTTPRouteFilterExtensionRef,
+							ExtensionRef: &gatewayv1.LocalObjectReference{
+								Group: "redirect.k8s.io",
+								Kind:  "VanityRedirect",
+								Name:  "vanity-config",
+							},
+						},
+						{
+							Type: gatewayv1.HTTPRouteFilterExtensionRef,
+							ExtensionRef: &gatewayv1.LocalObjectReference{
+								Group: "auth.k8s.io",
+								Kind:  "TokenCheck",
+								Name:  "auth-config",
+							},
+						},
+						{
+							Type: gatewayv1.HTTPRouteFilterExtensionRef,
+							ExtensionRef: &gatewayv1.LocalObjectReference{
+								Group: "redirect.k8s.io",
+								Kind:  "PlainFilter",
+								Name:  "plain-config",
+							},
+						},
+					},
+					BackendRefs: []gatewayv1.HTTPBackendRef{
+						{
+							BackendRef: gatewayv1.BackendRef{
+								BackendObjectReference: gatewayv1.BackendObjectReference{
+									Name: "app-backend",
+									Port: Ptr(gatewayv1.PortNumber(8443)),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	outputs := ComputeOutputs(ModelInputs{
+		Gateways:       []*gatewayv1.Gateway{gateway},
+		GatewayClasses: []*gatewayv1.GatewayClass{makeExtProcTestGatewayClass()},
+		HTTPRoutes:     []*gatewayv1.HTTPRoute{route},
+		Services: map[types.NamespacedName]*corev1.Service{
+			vanityServiceKey: {
+				ObjectMeta: metav1.ObjectMeta{Namespace: vanityServiceKey.Namespace, Name: vanityServiceKey.Name},
+				Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "grpc", Port: 9443}}},
+			},
+			authServiceKey: {
+				ObjectMeta: metav1.ObjectMeta{Namespace: authServiceKey.Namespace, Name: authServiceKey.Name},
+				Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "grpc", Port: 9444}}},
+			},
+			plainServiceKey: {
+				ObjectMeta: metav1.ObjectMeta{Namespace: plainServiceKey.Namespace, Name: plainServiceKey.Name},
+				Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "grpc", Port: 9001}}},
+			},
+			backendServiceKey: {
+				ObjectMeta: metav1.ObjectMeta{Namespace: backendServiceKey.Namespace, Name: backendServiceKey.Name},
+				Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "https", Port: 8443}}},
+			},
+		},
+		BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "redirect-system", Name: "vanity-tls"},
+				Spec: gatewayv1.BackendTLSPolicySpec{
+					TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{
+						{LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Kind: "Service", Name: "vanity-extproc"}},
+					},
+					Validation: gatewayv1.BackendTLSPolicyValidation{
+						Hostname:          "vanity.redirect-system.svc",
+						CACertificateRefs: []gatewayv1.LocalObjectReference{{Kind: "ConfigMap", Name: "vanity-ca"}},
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "auth-system", Name: "auth-tls"},
+				Spec: gatewayv1.BackendTLSPolicySpec{
+					TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{
+						{LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Kind: "Service", Name: "auth-extproc"}},
+					},
+					Validation: gatewayv1.BackendTLSPolicyValidation{
+						Hostname:          "auth.auth-system.svc",
+						CACertificateRefs: []gatewayv1.LocalObjectReference{{Kind: "ConfigMap", Name: "auth-ca"}},
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "backend-tls"},
+				Spec: gatewayv1.BackendTLSPolicySpec{
+					TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{
+						{LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Kind: "Service", Name: "app-backend"}},
+					},
+					Validation: gatewayv1.BackendTLSPolicyValidation{
+						Hostname:          "app.default.svc",
+						CACertificateRefs: []gatewayv1.LocalObjectReference{{Kind: "ConfigMap", Name: "backend-ca"}},
+					},
+				},
+			},
+		},
+		ConfigMaps: map[types.NamespacedName]*corev1.ConfigMap{
+			{Namespace: "redirect-system", Name: "vanity-ca"}: {
+				ObjectMeta: metav1.ObjectMeta{Namespace: "redirect-system", Name: "vanity-ca"},
+				Data:       map[string]string{"ca.crt": string(vanityCAPEM)},
+			},
+			{Namespace: "auth-system", Name: "auth-ca"}: {
+				ObjectMeta: metav1.ObjectMeta{Namespace: "auth-system", Name: "auth-ca"},
+				Data:       map[string]string{"ca.crt": string(authCAPEM)},
+			},
+			{Namespace: "default", Name: "backend-ca"}: {
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "backend-ca"},
+				Data:       map[string]string{"ca.crt": string(backendCAPEM)},
+			},
+		},
+		Secrets: map[types.NamespacedName]*corev1.Secret{
+			{Namespace: "default", Name: "gw-client-cert"}: clientCertSecret,
+		},
+		ExtProcServices: map[schema.GroupKind]string{
+			vanityGK: "redirect-system/vanity-extproc:9443",
+			authGK:   "auth-system/auth-extproc:9444",
+			plainGK:  "redirect-system/plain-extproc:9001",
+		},
+		ControllerName: controllerName,
+	})
+
+	config := outputs.DataplaneConfigs[types.NamespacedName{Namespace: "default", Name: "gw-extproc"}]
+	if config == nil {
+		t.Fatal("expected DataplaneConfig for gw-extproc")
+	}
+	if len(config.Certificates) != 1 {
+		t.Fatalf("expected 1 deduplicated client certificate in Certificates map, got %d", len(config.Certificates))
+	}
+	if _, ok := config.Certificates[config.BackendClientCertID]; !ok {
+		t.Fatalf("expected BackendClientCertID %q in Certificates map", config.BackendClientCertID)
+	}
+
+	data, err := config.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+	if strings.Contains(string(data), "ClientCert\":") {
+		t.Errorf("expected ClientCert key material to be omitted from serialized TLSConfig")
+	}
+
+	restored, err := UnmarshalDataplaneConfig(data)
+	if err != nil {
+		t.Fatalf("UnmarshalDataplaneConfig failed: %v", err)
+	}
+	if len(restored.Routes) != 1 || len(restored.Routes[0].Rules) != 1 || len(restored.Routes[0].Rules[0].ExtensionRefs) != 3 {
+		t.Fatalf("expected 3 ExtensionRefs after round-trip, got %+v", restored.Routes)
+	}
+
+	firstRef := restored.Routes[0].Rules[0].ExtensionRefs[0]
+	if firstRef.Group != "redirect.k8s.io" || firstRef.Kind != "VanityRedirect" ||
+		firstRef.Namespace != "default" || firstRef.Name != "vanity-config" ||
+		firstRef.RouteNamespace != "default" || firstRef.RouteName != "extproc-route" || firstRef.RouteRuleName != "vanity-rule" ||
+		firstRef.ServiceNamespace != "redirect-system" || firstRef.ServiceName != "vanity-extproc" ||
+		firstRef.Host != "vanity-extproc.redirect-system.svc.cluster.local" || firstRef.Port != 9443 {
+		t.Errorf("unexpected first ExtensionRef after round-trip: %+v", firstRef)
+	}
+	if firstRef.TLSConfig == nil || firstRef.TLSConfig.Hostname != "vanity.redirect-system.svc" ||
+		firstRef.TLSConfig.ClientCertID != config.BackendClientCertID || len(firstRef.TLSConfig.CACerts) != 1 {
+		t.Errorf("unexpected first ExtensionRef TLSConfig after round-trip: %+v", firstRef.TLSConfig)
+	}
+
+	updater := &mockProxyUpdater{}
+	if err := ApplyDataplaneConfig(updater, data); err != nil {
+		t.Fatalf("ApplyDataplaneConfig failed: %v", err)
+	}
+
+	appliedRule := updater.routes[0].Rules[0]
+	backendCert := appliedRule.Backends[0].TLSConfig.ClientCert
+	vanityCert := appliedRule.ExtensionRefs[0].TLSConfig.ClientCert
+	authCert := appliedRule.ExtensionRefs[1].TLSConfig.ClientCert
+	if backendCert == nil || vanityCert == nil || authCert == nil {
+		t.Fatalf("expected resolved ClientCert on backend and TLS ExtensionRefs")
+	}
+	if vanityCert != backendCert || authCert != backendCert {
+		t.Errorf("expected TLS ExtensionRefs and backend to share the deduplicated parsed ClientCert pointer")
+	}
+	if appliedRule.ExtensionRefs[2].TLSConfig != nil {
+		t.Errorf("expected plaintext ExtensionRef to keep nil TLSConfig, got %+v", appliedRule.ExtensionRefs[2].TLSConfig)
+	}
+	if len(updater.listeners) != 1 || len(updater.listeners[0].Routes) != 1 || len(updater.listeners[0].Routes[0].Rules[0].ExtensionRefs) != 3 {
+		t.Fatalf("expected listener routes to include ExtensionRefs, got %+v", updater.listeners)
+	}
+	listenerVanityCert := updater.listeners[0].Routes[0].Rules[0].ExtensionRefs[0].TLSConfig.ClientCert
+	if listenerVanityCert != backendCert {
+		t.Errorf("expected listener ExtensionRef to share deduplicated ClientCert pointer")
+	}
+
+	// Verify revision changes when an ExtensionRef target changes.
+	originalRevision, err := config.ComputeRevision()
+	if err != nil {
+		t.Fatalf("ComputeRevision failed: %v", err)
+	}
+	modified := *restored
+	modified.Routes = append([]InternalRoute(nil), restored.Routes...)
+	modified.Routes[0].Rules = append([]InternalRule(nil), restored.Routes[0].Rules...)
+	modified.Routes[0].Rules[0].ExtensionRefs = append([]InternalExtensionRef(nil), restored.Routes[0].Rules[0].ExtensionRefs...)
+	modified.Routes[0].Rules[0].ExtensionRefs[2].Port = 9002
+	updatedRevision, err := modified.ComputeRevision()
+	if err != nil {
+		t.Fatalf("ComputeRevision on modified config failed: %v", err)
+	}
+	if updatedRevision == originalRevision {
+		t.Errorf("expected revision to change when ExtensionRef port changes, both were %s", originalRevision)
+	}
+}
+
+func TestApplyDataplaneConfig_MissingExtensionRefClientCertID(t *testing.T) {
+	updater := &mockProxyUpdater{}
+
+	initialConfig := &DataplaneConfig{
+		GatewayName: types.NamespacedName{Namespace: "default", Name: "gw-1"},
+		Routes: []InternalRoute{
+			{
+				Hostnames: routeHostnamesFromStrings("initial.example.com"),
+				Rules: []InternalRule{
+					{Backends: []InternalBackend{{Host: "initial-backend", Port: 8080}}},
+				},
+			},
+		},
+	}
+	initialData, err := initialConfig.Marshal()
+	if err != nil {
+		t.Fatalf("failed to marshal initial config: %v", err)
+	}
+	if err := ApplyDataplaneConfig(updater, initialData); err != nil {
+		t.Fatalf("failed to apply initial config: %v", err)
+	}
+
+	t.Run("route extensionRef with missing ClientCertID is rejected and previous config persists", func(t *testing.T) {
+		missingConfig := &DataplaneConfig{
+			GatewayName: types.NamespacedName{Namespace: "default", Name: "gw-1"},
+			Routes: []InternalRoute{
+				{
+					Hostnames: routeHostnamesFromStrings("extproc.example.com"),
+					Rules: []InternalRule{
+						{
+							ExtensionRefs: []InternalExtensionRef{
+								{
+									Host: "extproc.redirect-system.svc.cluster.local",
+									Port: 9443,
+									TLSConfig: &InternalTLSConfig{
+										Hostname:     "extproc.redirect-system.svc",
+										ClientCertID: "missing-extproc-cert-id",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			Certificates: map[string]CertificateData{},
+		}
+		missingData, err := missingConfig.Marshal()
+		if err != nil {
+			t.Fatalf("failed to marshal missing config: %v", err)
+		}
+		if err := ApplyDataplaneConfig(updater, missingData); err == nil {
+			t.Fatalf("expected ApplyDataplaneConfig to reject route ExtensionRef with missing ClientCertID")
+		}
+		if len(updater.routes) != 1 || updater.routes[0].Hostnames[0].Hostname != "initial.example.com" {
+			t.Fatalf("expected previously applied config to stay in effect, got routes: %+v", updater.routes)
+		}
+	})
+
+	t.Run("listener extensionRef with missing ClientCertID is rejected", func(t *testing.T) {
+		missingConfig := &DataplaneConfig{
+			GatewayName: types.NamespacedName{Namespace: "default", Name: "gw-1"},
+			Listeners: []InternalListener{
+				{
+					Name: "http",
+					Routes: []InternalRoute{
+						{
+							Rules: []InternalRule{
+								{
+									ExtensionRefs: []InternalExtensionRef{
+										{
+											Host: "extproc.redirect-system.svc.cluster.local",
+											Port: 9443,
+											TLSConfig: &InternalTLSConfig{
+												Hostname:     "extproc.redirect-system.svc",
+												ClientCertID: "missing-listener-extproc-cert-id",
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			Certificates: map[string]CertificateData{},
+		}
+		missingData, err := missingConfig.Marshal()
+		if err != nil {
+			t.Fatalf("failed to marshal missing config: %v", err)
+		}
+		if err := ApplyDataplaneConfig(updater, missingData); err == nil {
+			t.Fatalf("expected ApplyDataplaneConfig to reject listener ExtensionRef with missing ClientCertID")
+		}
+	})
 }

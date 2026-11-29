@@ -41,6 +41,9 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/wrapperspb"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -1258,5 +1261,947 @@ func TestExtProc_EvictUnusedWaitsForInFlightRPC(t *testing.T) {
 	}
 	if got := dials.Load(); got != 2 {
 		t.Errorf("expected 2 dials (initial + post-eviction), got %d", got)
+	}
+}
+
+func startHTTPTestBackend(t *testing.T, handler http.HandlerFunc) (string, int32) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	parsedURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatalf("parsing backend URL %q: %v", server.URL, err)
+	}
+	host, portString, err := net.SplitHostPort(parsedURL.Host)
+	if err != nil {
+		t.Fatalf("splitting backend host/port %q: %v", parsedURL.Host, err)
+	}
+	port, err := strconv.Atoi(portString)
+	if err != nil {
+		t.Fatalf("parsing backend port %q: %v", portString, err)
+	}
+	return host, int32(port)
+}
+
+func TestProxy_ExtProc_PipelineOrder(t *testing.T) {
+	var orderMu sync.Mutex
+	var executionOrder []string
+	recordStage := func(stage string) {
+		orderMu.Lock()
+		executionOrder = append(executionOrder, stage)
+		orderMu.Unlock()
+	}
+
+	var firstAttributes map[string]any
+	var firstSawClientHop bool
+	ext1Host, ext1Port := startFakeExtProcServer(t, func(stream extprocv3.ExternalProcessor_ProcessServer) error {
+		request, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		recordStage("ext1")
+		headers := headerMapFromProto(request.GetRequestHeaders().GetHeaders())
+		_, firstSawClientHop = headers["x-client-hop"]
+		if attributeStruct := request.GetAttributes()[ExtProcAttributesKey]; attributeStruct != nil {
+			firstAttributes = attributeStruct.AsMap()
+		}
+		return stream.Send(&extprocv3.ProcessingResponse{
+			Response: &extprocv3.ProcessingResponse_RequestHeaders{
+				RequestHeaders: &extprocv3.HeadersResponse{
+					Response: &extprocv3.CommonResponse{
+						Status: extprocv3.CommonResponse_CONTINUE,
+						HeaderMutation: &extprocv3.HeaderMutation{
+							SetHeaders: []*corev3.HeaderValueOption{
+								{
+									Header:       &corev3.HeaderValue{Key: "x-from-ext1", RawValue: []byte("one")},
+									AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+								},
+								{
+									Header:       &corev3.HeaderValue{Key: "x-override", RawValue: []byte("from-ext1")},
+									AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+								},
+								{
+									Header:       &corev3.HeaderValue{Key: ":path", RawValue: []byte("/prefix/rewritten?from=ext1")},
+									AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+								},
+								{
+									Header:       &corev3.HeaderValue{Key: ":authority", RawValue: []byte("ext1.internal")},
+									AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	})
+
+	var secondHeaders map[string][]string
+	ext2Host, ext2Port := startFakeExtProcServer(t, func(stream extprocv3.ExternalProcessor_ProcessServer) error {
+		request, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		recordStage("ext2")
+		secondHeaders = headerMapFromProto(request.GetRequestHeaders().GetHeaders())
+		return stream.Send(&extprocv3.ProcessingResponse{
+			Response: &extprocv3.ProcessingResponse_RequestHeaders{
+				RequestHeaders: &extprocv3.HeadersResponse{
+					Response: &extprocv3.CommonResponse{
+						Status: extprocv3.CommonResponse_CONTINUE,
+						HeaderMutation: &extprocv3.HeaderMutation{
+							SetHeaders: []*corev3.HeaderValueOption{
+								{
+									Header:       &corev3.HeaderValue{Key: "x-from-ext2", RawValue: []byte("two")},
+									AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+								},
+							},
+						},
+					},
+				},
+			},
+		})
+	})
+
+	type capturedRequest struct {
+		host          string
+		requestURI    string
+		ext1Header    string
+		ext2Header    string
+		override      string
+		ruleHeader    string
+		backendHeader string
+		forwardedHost string
+	}
+	mirrorReceived := make(chan capturedRequest, 1)
+	mirrorHost, mirrorPort := startHTTPTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		mirrorReceived <- capturedRequest{
+			host:          r.Host,
+			requestURI:    r.URL.RequestURI(),
+			ext1Header:    r.Header.Get("X-From-Ext1"),
+			ext2Header:    r.Header.Get("X-From-Ext2"),
+			override:      r.Header.Get("X-Override"),
+			ruleHeader:    r.Header.Get("X-Rule-Header"),
+			forwardedHost: r.Header.Get("X-Forwarded-Host"),
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	var backendCaptured capturedRequest
+	backendHost, backendPort := startHTTPTestBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		recordStage("backend")
+		backendCaptured = capturedRequest{
+			host:          r.Host,
+			requestURI:    r.URL.RequestURI(),
+			ext1Header:    r.Header.Get("X-From-Ext1"),
+			ext2Header:    r.Header.Get("X-From-Ext2"),
+			override:      r.Header.Get("X-Override"),
+			ruleHeader:    r.Header.Get("X-Rule-Header"),
+			backendHeader: r.Header.Get("X-Backend-Header"),
+			forwardedHost: r.Header.Get("X-Forwarded-Host"),
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	proxyInstance := NewProxy()
+	t.Cleanup(func() {
+		if err := proxyInstance.Close(); err != nil {
+			t.Errorf("closing proxy: %v", err)
+		}
+	})
+
+	proxyInstance.UpdateRoutes([]state.InternalRoute{
+		{
+			Hostnames: []state.RouteHostname{state.NewRouteHostname("original.example.com", "original.example.com")},
+			Rules: []state.InternalRule{
+				{
+					Matches: []state.InternalMatch{
+						{
+							Path: &state.InternalPathMatch{
+								Type:  gatewayv1.PathMatchPathPrefix,
+								Value: "/prefix",
+							},
+						},
+					},
+					CORS: &gatewayv1.HTTPCORSFilter{
+						AllowOrigins: []gatewayv1.CORSOrigin{"https://app.example.com"},
+						AllowMethods: []gatewayv1.HTTPMethodWithWildcard{"GET"},
+					},
+					ExtensionRefs: []state.InternalExtensionRef{
+						{
+							Group:          "ext.example.io",
+							Kind:           "FirstFilter",
+							Namespace:      "default",
+							Name:           "first",
+							RouteNamespace: "default",
+							RouteName:      "pipeline-route",
+							RouteRuleName:  "main-rule",
+							Host:           ext1Host,
+							Port:           ext1Port,
+						},
+						{
+							Group:          "ext.example.io",
+							Kind:           "SecondFilter",
+							Namespace:      "default",
+							Name:           "second",
+							RouteNamespace: "default",
+							RouteName:      "pipeline-route",
+							RouteRuleName:  "main-rule",
+							Host:           ext2Host,
+							Port:           ext2Port,
+						},
+					},
+					Rewrite: &state.InternalRewrite{
+						Path: &state.InternalPathRewrite{
+							Type:  gatewayv1.PrefixMatchHTTPPathModifier,
+							Value: "/api",
+						},
+					},
+					RequestHeaderModifier: &gatewayv1.HTTPHeaderFilter{
+						Set: []gatewayv1.HTTPHeader{
+							{Name: "X-Override", Value: "from-rule"},
+							{Name: "X-Rule-Header", Value: "yes"},
+						},
+					},
+					Mirrors: []state.InternalMirror{
+						{
+							Backend:     state.InternalBackend{Host: mirrorHost, Port: mirrorPort, Weight: 1},
+							Numerator:   1,
+							Denominator: 1,
+						},
+					},
+					Backends: []state.InternalBackend{
+						{
+							Host:   backendHost,
+							Port:   backendPort,
+							Weight: 1,
+							RequestHeaderModifier: &gatewayv1.HTTPHeaderFilter{
+								Set: []gatewayv1.HTTPHeader{{Name: "X-Backend-Header", Value: "backend-only"}},
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+
+	// Stage 1: CORS preflight must answer before ext_proc runs.
+	preflightRequest := httptest.NewRequest(http.MethodOptions, "http://original.example.com/prefix/item", nil)
+	preflightRequest.Header.Set("Origin", "https://app.example.com")
+	preflightRequest.Header.Set("Access-Control-Request-Method", "GET")
+	preflightRecorder := httptest.NewRecorder()
+	proxyInstance.ServeHTTP(preflightRecorder, preflightRequest)
+	if preflightRecorder.Code != http.StatusOK {
+		t.Fatalf("expected 200 for CORS preflight, got %d", preflightRecorder.Code)
+	}
+	if len(executionOrder) != 0 {
+		t.Fatalf("expected CORS preflight to skip ext_proc and backend, got stages %v", executionOrder)
+	}
+
+	// Full request exercising Stages 3 -> 4 -> 5 -> 6 -> 7.
+	request := httptest.NewRequest(http.MethodGet, "http://original.example.com/prefix/initial", nil)
+	request.Header.Set("Connection", "X-Client-Hop")
+	request.Header.Set("X-Client-Hop", "should-be-stripped")
+	recorder := httptest.NewRecorder()
+	proxyInstance.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d (%q)", recorder.Code, recorder.Body.String())
+	}
+
+	wantOrder := []string{"ext1", "ext2", "backend"}
+	if strings.Join(executionOrder, ",") != strings.Join(wantOrder, ",") {
+		t.Errorf("execution order = %v, want %v", executionOrder, wantOrder)
+	}
+	if firstSawClientHop {
+		t.Errorf("expected client Connection header X-Client-Hop to be stripped before ext_proc ran")
+	}
+	if firstAttributes["extension.kind"] != "FirstFilter" || firstAttributes["route.rule_name"] != "main-rule" {
+		t.Errorf("unexpected ext1 attributes: %+v", firstAttributes)
+	}
+	if values := secondHeaders["x-from-ext1"]; len(values) != 1 || values[0] != "one" {
+		t.Errorf("expected ext2 to see X-From-Ext1=one, got %v", values)
+	}
+	if values := secondHeaders[":path"]; len(values) != 1 || values[0] != "/prefix/rewritten?from=ext1" {
+		t.Errorf("expected ext2 to see mutated :path, got %v", values)
+	}
+	if values := secondHeaders[":authority"]; len(values) != 1 || values[0] != "ext1.internal" {
+		t.Errorf("expected ext2 to see mutated :authority, got %v", values)
+	}
+
+	// Verify Stage 5 ran after ext_proc and Stage 7 received all mutations.
+	if backendCaptured.requestURI != "/api/rewritten?from=ext1" {
+		t.Errorf("backend requestURI = %q, want %q", backendCaptured.requestURI, "/api/rewritten?from=ext1")
+	}
+	if backendCaptured.host != "ext1.internal" {
+		t.Errorf("backend host = %q, want %q", backendCaptured.host, "ext1.internal")
+	}
+	if backendCaptured.forwardedHost != "original.example.com" {
+		t.Errorf("backend X-Forwarded-Host = %q, want %q", backendCaptured.forwardedHost, "original.example.com")
+	}
+	if backendCaptured.ext1Header != "one" || backendCaptured.ext2Header != "two" ||
+		backendCaptured.override != "from-rule" || backendCaptured.ruleHeader != "yes" ||
+		backendCaptured.backendHeader != "backend-only" {
+		t.Errorf("unexpected backend headers: %+v", backendCaptured)
+	}
+
+	// Verify Stage 6 mirror received post-ext_proc and post-Stage-5 request.
+	select {
+	case mirrored := <-mirrorReceived:
+		if mirrored.requestURI != "/api/rewritten?from=ext1" || mirrored.host != "ext1.internal" ||
+			mirrored.ext1Header != "one" || mirrored.ext2Header != "two" ||
+			mirrored.override != "from-rule" || mirrored.ruleHeader != "yes" {
+			t.Errorf("unexpected mirrored request: %+v", mirrored)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for mirrored request")
+	}
+}
+
+func TestProxy_ExtProc_ImmediateResponseAndMirrorSuppression(t *testing.T) {
+	var secondExtCalled atomic.Int32
+	var mirrorCalled atomic.Int32
+	var backendCalled atomic.Int32
+
+	ext1Host, ext1Port := startFakeExtProcServer(t, func(stream extprocv3.ExternalProcessor_ProcessServer) error {
+		request, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		headers := headerMapFromProto(request.GetRequestHeaders().GetHeaders())
+		if values := headers[":path"]; len(values) > 0 && values[0] == "/no-content" {
+			return stream.Send(&extprocv3.ProcessingResponse{
+				Response: &extprocv3.ProcessingResponse_ImmediateResponse{
+					ImmediateResponse: &extprocv3.ImmediateResponse{
+						Status: &typev3.HttpStatus{Code: typev3.StatusCode_NoContent},
+						Body:   []byte("must-not-be-sent"),
+					},
+				},
+			})
+		}
+		return stream.Send(&extprocv3.ProcessingResponse{
+			Response: &extprocv3.ProcessingResponse_ImmediateResponse{
+				ImmediateResponse: &extprocv3.ImmediateResponse{
+					Status: &typev3.HttpStatus{Code: typev3.StatusCode_Found},
+					Headers: &extprocv3.HeaderMutation{
+						SetHeaders: []*corev3.HeaderValueOption{
+							{Header: &corev3.HeaderValue{Key: "Location", RawValue: []byte("https://github.com/kubernetes/kubernetes")}},
+							{Header: &corev3.HeaderValue{Key: "X-Ext-Header", RawValue: []byte("kept")}},
+							{Header: &corev3.HeaderValue{Key: "X-Remove-Me", RawValue: []byte("bye")}},
+						},
+					},
+					Body:    []byte("redirecting"),
+					Details: "vanity-redirect",
+				},
+			},
+		})
+	})
+
+	ext2Host, ext2Port := startFakeExtProcServer(t, func(stream extprocv3.ExternalProcessor_ProcessServer) error {
+		secondExtCalled.Add(1)
+		if _, err := stream.Recv(); err != nil {
+			return err
+		}
+		return stream.Send(&extprocv3.ProcessingResponse{
+			Response: &extprocv3.ProcessingResponse_RequestHeaders{
+				RequestHeaders: &extprocv3.HeadersResponse{
+					Response: &extprocv3.CommonResponse{Status: extprocv3.CommonResponse_CONTINUE},
+				},
+			},
+		})
+	})
+
+	mirrorHost, mirrorPort := startHTTPTestBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		mirrorCalled.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	backendHost, backendPort := startHTTPTestBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+		backendCalled.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	proxyInstance := NewProxy()
+	t.Cleanup(func() {
+		if err := proxyInstance.Close(); err != nil {
+			t.Errorf("closing proxy: %v", err)
+		}
+	})
+
+	proxyInstance.UpdateRoutes([]state.InternalRoute{
+		{
+			Hostnames: []state.RouteHostname{state.NewRouteHostname("git.k8s.io", "git.k8s.io")},
+			Rules: []state.InternalRule{
+				{
+					CORS: &gatewayv1.HTTPCORSFilter{
+						AllowOrigins: []gatewayv1.CORSOrigin{"https://app.example.com"},
+					},
+					ResponseHeaderModifier: &gatewayv1.HTTPHeaderFilter{
+						Set:    []gatewayv1.HTTPHeader{{Name: "X-Rule-Resp", Value: "added"}},
+						Remove: []string{"X-Remove-Me"},
+					},
+					ExtensionRefs: []state.InternalExtensionRef{
+						{Host: ext1Host, Port: ext1Port},
+						{Host: ext2Host, Port: ext2Port},
+					},
+					Mirrors: []state.InternalMirror{
+						{
+							Backend:     state.InternalBackend{Host: mirrorHost, Port: mirrorPort, Weight: 1},
+							Numerator:   1,
+							Denominator: 1,
+						},
+					},
+					Backends: []state.InternalBackend{
+						{Host: backendHost, Port: backendPort, Weight: 1},
+					},
+				},
+			},
+		},
+	})
+
+	request := httptest.NewRequest(http.MethodPost, "http://git.k8s.io/kubernetes", strings.NewReader("payload"))
+	request.Header.Set("Origin", "https://app.example.com")
+	recorder := httptest.NewRecorder()
+	proxyInstance.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusFound {
+		t.Fatalf("expected 302 Found, got %d", recorder.Code)
+	}
+	if got := recorder.Header().Get("Location"); got != "https://github.com/kubernetes/kubernetes" {
+		t.Errorf("Location = %q, want %q", got, "https://github.com/kubernetes/kubernetes")
+	}
+	if got := recorder.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
+		t.Errorf("Access-Control-Allow-Origin = %q, want %q", got, "https://app.example.com")
+	}
+	if got := recorder.Header().Get("X-Rule-Resp"); got != "added" {
+		t.Errorf("X-Rule-Resp = %q, want %q", got, "added")
+	}
+	if got := recorder.Header().Get("X-Ext-Header"); got != "kept" {
+		t.Errorf("X-Ext-Header = %q, want %q", got, "kept")
+	}
+	if got := recorder.Header().Get("X-Remove-Me"); got != "" {
+		t.Errorf("expected X-Remove-Me to be removed by ResponseHeaderModifier, got %q", got)
+	}
+	if recorder.Body.String() != "redirecting" {
+		t.Errorf("body = %q, want %q", recorder.Body.String(), "redirecting")
+	}
+
+	// HEAD requests and 204 responses must not write a body.
+	headRequest := httptest.NewRequest(http.MethodHead, "http://git.k8s.io/kubernetes", nil)
+	headRecorder := httptest.NewRecorder()
+	proxyInstance.ServeHTTP(headRecorder, headRequest)
+	if headRecorder.Code != http.StatusFound || headRecorder.Body.Len() != 0 {
+		t.Errorf("HEAD ImmediateResponse: status=%d bodyLen=%d, want 302 and 0", headRecorder.Code, headRecorder.Body.Len())
+	}
+
+	noContentRequest := httptest.NewRequest(http.MethodGet, "http://git.k8s.io/no-content", nil)
+	noContentRecorder := httptest.NewRecorder()
+	proxyInstance.ServeHTTP(noContentRecorder, noContentRequest)
+	if noContentRecorder.Code != http.StatusNoContent || noContentRecorder.Body.Len() != 0 {
+		t.Errorf("204 ImmediateResponse: status=%d bodyLen=%d, want 204 and 0", noContentRecorder.Code, noContentRecorder.Body.Len())
+	}
+
+	if secondExtCalled.Load() != 0 {
+		t.Errorf("expected second ExtensionRef to be skipped on ImmediateResponse, got %d calls", secondExtCalled.Load())
+	}
+	if backendCalled.Load() != 0 {
+		t.Errorf("expected primary backend to be skipped on ImmediateResponse, got %d calls", backendCalled.Load())
+	}
+	// Give any erroneously spawned mirror goroutine a brief moment to settle, then verify zero calls.
+	time.Sleep(50 * time.Millisecond)
+	if mirrorCalled.Load() != 0 {
+		t.Errorf("expected mirroring to be suppressed on ImmediateResponse, got %d calls", mirrorCalled.Load())
+	}
+}
+
+func TestProxy_ExtProc_WithoutBackendRefs(t *testing.T) {
+	extHost, extPort := startFakeExtProcServer(t, func(stream extprocv3.ExternalProcessor_ProcessServer) error {
+		request, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		headers := headerMapFromProto(request.GetRequestHeaders().GetHeaders())
+		if values := headers[":path"]; len(values) > 0 && strings.Contains(values[0], "go-get=1") {
+			return stream.Send(&extprocv3.ProcessingResponse{
+				Response: &extprocv3.ProcessingResponse_ImmediateResponse{
+					ImmediateResponse: &extprocv3.ImmediateResponse{
+						Status: &typev3.HttpStatus{Code: typev3.StatusCode_OK},
+						Headers: &extprocv3.HeaderMutation{
+							SetHeaders: []*corev3.HeaderValueOption{
+								{Header: &corev3.HeaderValue{Key: "Content-Type", RawValue: []byte("text/html; charset=utf-8")}},
+							},
+						},
+						Body: []byte(`<meta name="go-import" content="k8s.io/client-go git https://github.com/kubernetes/client-go">`),
+					},
+				},
+			})
+		}
+		return stream.Send(&extprocv3.ProcessingResponse{
+			Response: &extprocv3.ProcessingResponse_RequestHeaders{
+				RequestHeaders: &extprocv3.HeadersResponse{
+					Response: &extprocv3.CommonResponse{Status: extprocv3.CommonResponse_CONTINUE},
+				},
+			},
+		})
+	})
+
+	proxyInstance := NewProxy()
+	t.Cleanup(func() {
+		if err := proxyInstance.Close(); err != nil {
+			t.Errorf("closing proxy: %v", err)
+		}
+	})
+
+	proxyInstance.UpdateRoutes([]state.InternalRoute{
+		{
+			Hostnames: []state.RouteHostname{state.NewRouteHostname("k8s.io", "k8s.io")},
+			Rules: []state.InternalRule{
+				{
+					CORS: &gatewayv1.HTTPCORSFilter{
+						AllowOrigins: []gatewayv1.CORSOrigin{"https://app.example.com"},
+					},
+					ResponseHeaderModifier: &gatewayv1.HTTPHeaderFilter{
+						Set: []gatewayv1.HTTPHeader{{Name: "X-Rule-Header", Value: "present"}},
+					},
+					ExtensionRefs: []state.InternalExtensionRef{
+						{Host: extHost, Port: extPort},
+					},
+				},
+			},
+		},
+	})
+
+	t.Run("ImmediateResponse succeeds without backendRefs", func(t *testing.T) {
+		request := httptest.NewRequest(http.MethodGet, "http://k8s.io/client-go?go-get=1", nil)
+		recorder := httptest.NewRecorder()
+		proxyInstance.ServeHTTP(recorder, request)
+
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d", recorder.Code)
+		}
+		if got := recorder.Header().Get("Content-Type"); got != "text/html; charset=utf-8" {
+			t.Errorf("Content-Type = %q, want %q", got, "text/html; charset=utf-8")
+		}
+		if !strings.Contains(recorder.Body.String(), "go-import") {
+			t.Errorf("expected go-import HTML body, got %q", recorder.Body.String())
+		}
+	})
+
+	t.Run("CONTINUE without backendRefs returns HTTP 500", func(t *testing.T) {
+		request := httptest.NewRequest(http.MethodGet, "http://k8s.io/client-go", nil)
+		request.Header.Set("Origin", "https://app.example.com")
+		recorder := httptest.NewRecorder()
+		proxyInstance.ServeHTTP(recorder, request)
+
+		if recorder.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 Internal Server Error, got %d", recorder.Code)
+		}
+		if got := recorder.Header().Get("X-Rule-Header"); got != "present" {
+			t.Errorf("expected ResponseHeaderModifier on 500 response, got %q", got)
+		}
+		if got := recorder.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
+			t.Errorf("expected CORS header on 500 response, got %q", got)
+		}
+	})
+}
+
+func TestProxy_ExtProc_FailClosed(t *testing.T) {
+	t.Run("compiled unresolved ExtensionRef returns HTTP 500 without calling backend", func(t *testing.T) {
+		var backendCalled atomic.Int32
+		backendHost, backendPort := startHTTPTestBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+			backendCalled.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		const controllerName = "example.io/controller"
+		portNumber := gatewayv1.PortNumber(backendPort)
+		gateway := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw"},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: "example-class",
+				Listeners: []gatewayv1.Listener{
+					{Name: "http", Protocol: gatewayv1.HTTPProtocolType, Port: 80},
+				},
+			},
+		}
+		gatewayClass := &gatewayv1.GatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "example-class"},
+			Spec:       gatewayv1.GatewayClassSpec{ControllerName: controllerName},
+		}
+		route := &gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "unresolved-ext"},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{
+					ParentRefs: []gatewayv1.ParentReference{{Name: "gw"}},
+				},
+				Rules: []gatewayv1.HTTPRouteRule{
+					{
+						Filters: []gatewayv1.HTTPRouteFilter{
+							{
+								Type: gatewayv1.HTTPRouteFilterExtensionRef,
+								ExtensionRef: &gatewayv1.LocalObjectReference{
+									Group: "missing.example.io",
+									Kind:  "MissingFilter",
+									Name:  "demo",
+								},
+							},
+						},
+						BackendRefs: []gatewayv1.HTTPBackendRef{
+							{
+								BackendRef: gatewayv1.BackendRef{
+									BackendObjectReference: gatewayv1.BackendObjectReference{
+										Name: "app",
+										Port: &portNumber,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		outputs := state.ComputeOutputs(state.ModelInputs{
+			Gateways:       []*gatewayv1.Gateway{gateway},
+			GatewayClasses: []*gatewayv1.GatewayClass{gatewayClass},
+			HTTPRoutes:     []*gatewayv1.HTTPRoute{route},
+			Services: map[types.NamespacedName]*corev1.Service{
+				{Namespace: "default", Name: "app"}: {
+					ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "app"},
+					Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: backendPort}}},
+				},
+			},
+			ControllerName: controllerName,
+		})
+		dataplaneConfig := outputs.DataplaneConfigs[types.NamespacedName{Namespace: "default", Name: "gw"}]
+		if dataplaneConfig == nil {
+			t.Fatal("expected DataplaneConfig for gw")
+		}
+		data, err := dataplaneConfig.Marshal()
+		if err != nil {
+			t.Fatalf("Marshal failed: %v", err)
+		}
+
+		proxyInstance := NewProxy()
+		t.Cleanup(func() {
+			if closeErr := proxyInstance.Close(); closeErr != nil {
+				t.Errorf("closing proxy: %v", closeErr)
+			}
+		})
+		if err := state.ApplyDataplaneConfig(proxyInstance, data); err != nil {
+			t.Fatalf("ApplyDataplaneConfig failed: %v", err)
+		}
+		// Redirect backend address if it were ever dialed; it must not be called.
+		_ = backendHost
+
+		request := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+		recorder := httptest.NewRecorder()
+		proxyInstance.ServeHTTP(recorder, request)
+
+		if recorder.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 for unresolved ExtensionRef, got %d", recorder.Code)
+		}
+		if backendCalled.Load() != 0 {
+			t.Errorf("expected backend not to be called for unresolved ExtensionRef")
+		}
+	})
+
+	t.Run("gRPC error returns 502, suppresses mirroring, and hides internal details by default", func(t *testing.T) {
+		var mirrorCalled atomic.Int32
+		var backendCalled atomic.Int32
+
+		extHost, extPort := startFakeExtProcServer(t, func(stream extprocv3.ExternalProcessor_ProcessServer) error {
+			if _, err := stream.Recv(); err != nil {
+				return err
+			}
+			return status.Error(codes.Unavailable, "secret-internal-backend-down")
+		})
+		mirrorHost, mirrorPort := startHTTPTestBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+			mirrorCalled.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		backendHost, backendPort := startHTTPTestBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+			backendCalled.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		proxyInstance := NewProxy()
+		t.Cleanup(func() {
+			if err := proxyInstance.Close(); err != nil {
+				t.Errorf("closing proxy: %v", err)
+			}
+		})
+		proxyInstance.UpdateRoutes([]state.InternalRoute{
+			{
+				Hostnames: []state.RouteHostname{state.NewRouteHostname("example.com", "example.com")},
+				Rules: []state.InternalRule{
+					{
+						ExtensionRefs: []state.InternalExtensionRef{{Host: extHost, Port: extPort}},
+						Mirrors: []state.InternalMirror{
+							{Backend: state.InternalBackend{Host: mirrorHost, Port: mirrorPort, Weight: 1}, Numerator: 1, Denominator: 1},
+						},
+						Backends: []state.InternalBackend{{Host: backendHost, Port: backendPort, Weight: 1}},
+					},
+				},
+			},
+		})
+
+		request := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+		recorder := httptest.NewRecorder()
+		proxyInstance.ServeHTTP(recorder, request)
+
+		if recorder.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 Bad Gateway, got %d", recorder.Code)
+		}
+		if strings.Contains(recorder.Body.String(), "secret-internal-backend-down") {
+			t.Errorf("internal gRPC error leaked to client when debugErrorResponses is false: %q", recorder.Body.String())
+		}
+
+		// With debug error responses enabled, diagnostic detail is included.
+		proxyInstance.SetDebugErrorResponses(true)
+		debugRecorder := httptest.NewRecorder()
+		proxyInstance.ServeHTTP(debugRecorder, httptest.NewRequest(http.MethodGet, "http://example.com/", nil))
+		if debugRecorder.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 Bad Gateway with debug errors enabled, got %d", debugRecorder.Code)
+		}
+		if !strings.Contains(debugRecorder.Body.String(), "secret-internal-backend-down") {
+			t.Errorf("expected diagnostic error detail when debugErrorResponses is true, got %q", debugRecorder.Body.String())
+		}
+
+		if backendCalled.Load() != 0 {
+			t.Errorf("expected backend not to be called after ext_proc error")
+		}
+		time.Sleep(50 * time.Millisecond)
+		if mirrorCalled.Load() != 0 {
+			t.Errorf("expected mirroring to be suppressed after ext_proc error")
+		}
+	})
+
+	t.Run("rule timeouts.request clamps ext_proc deadline and returns 504", func(t *testing.T) {
+		var backendCalled atomic.Int32
+		extHost, extPort := startFakeExtProcServer(t, func(stream extprocv3.ExternalProcessor_ProcessServer) error {
+			if _, err := stream.Recv(); err != nil {
+				return err
+			}
+			select {
+			case <-stream.Context().Done():
+				return stream.Context().Err()
+			case <-time.After(2 * time.Second):
+				return nil
+			}
+		})
+		backendHost, backendPort := startHTTPTestBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+			backendCalled.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		proxyInstance := NewProxy()
+		proxyInstance.SetExtProcTimeout(2 * time.Second)
+		t.Cleanup(func() {
+			if err := proxyInstance.Close(); err != nil {
+				t.Errorf("closing proxy: %v", err)
+			}
+		})
+		shortTimeout := 60 * time.Millisecond
+		proxyInstance.UpdateRoutes([]state.InternalRoute{
+			{
+				Hostnames: []state.RouteHostname{state.NewRouteHostname("example.com", "example.com")},
+				Rules: []state.InternalRule{
+					{
+						Timeouts:      &state.InternalTimeouts{Request: &shortTimeout},
+						ExtensionRefs: []state.InternalExtensionRef{{Host: extHost, Port: extPort}},
+						Backends:      []state.InternalBackend{{Host: backendHost, Port: backendPort, Weight: 1}},
+					},
+				},
+			},
+		})
+
+		start := time.Now()
+		recorder := httptest.NewRecorder()
+		proxyInstance.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://example.com/", nil))
+		elapsed := time.Since(start)
+
+		if recorder.Code != http.StatusGatewayTimeout {
+			t.Fatalf("expected 504 Gateway Timeout, got %d", recorder.Code)
+		}
+		if elapsed >= time.Second {
+			t.Errorf("expected rule timeouts.request (60ms) to clamp 2s pool timeout, took %v", elapsed)
+		}
+		if backendCalled.Load() != 0 {
+			t.Errorf("expected backend not to be called after ext_proc timeout")
+		}
+	})
+
+	t.Run("invalid ext_proc header mutation fails closed with 500", func(t *testing.T) {
+		var backendCalled atomic.Int32
+		extHost, extPort := startFakeExtProcServer(t, func(stream extprocv3.ExternalProcessor_ProcessServer) error {
+			if _, err := stream.Recv(); err != nil {
+				return err
+			}
+			return stream.Send(&extprocv3.ProcessingResponse{
+				Response: &extprocv3.ProcessingResponse_RequestHeaders{
+					RequestHeaders: &extprocv3.HeadersResponse{
+						Response: &extprocv3.CommonResponse{
+							Status: extprocv3.CommonResponse_CONTINUE,
+							HeaderMutation: &extprocv3.HeaderMutation{
+								SetHeaders: []*corev3.HeaderValueOption{
+									{Header: &corev3.HeaderValue{Key: "Connection", RawValue: []byte("close")}},
+								},
+							},
+						},
+					},
+				},
+			})
+		})
+		backendHost, backendPort := startHTTPTestBackend(t, func(w http.ResponseWriter, _ *http.Request) {
+			backendCalled.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+
+		proxyInstance := NewProxy()
+		t.Cleanup(func() {
+			if err := proxyInstance.Close(); err != nil {
+				t.Errorf("closing proxy: %v", err)
+			}
+		})
+		proxyInstance.UpdateRoutes([]state.InternalRoute{
+			{
+				Hostnames: []state.RouteHostname{state.NewRouteHostname("example.com", "example.com")},
+				Rules: []state.InternalRule{
+					{
+						ExtensionRefs: []state.InternalExtensionRef{{Host: extHost, Port: extPort}},
+						Backends:      []state.InternalBackend{{Host: backendHost, Port: backendPort, Weight: 1}},
+					},
+				},
+			},
+		})
+
+		recorder := httptest.NewRecorder()
+		proxyInstance.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://example.com/", nil))
+		if recorder.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 Internal Server Error for forbidden header mutation, got %d", recorder.Code)
+		}
+		if backendCalled.Load() != 0 {
+			t.Errorf("expected backend not to be called after invalid header mutation")
+		}
+	})
+}
+
+func TestProxy_ExtProc_ReloadEviction(t *testing.T) {
+	continueHandler := func(stream extprocv3.ExternalProcessor_ProcessServer) error {
+		if _, err := stream.Recv(); err != nil {
+			return err
+		}
+		return stream.Send(&extprocv3.ProcessingResponse{
+			Response: &extprocv3.ProcessingResponse_ImmediateResponse{
+				ImmediateResponse: &extprocv3.ImmediateResponse{
+					Status: &typev3.HttpStatus{Code: typev3.StatusCode_OK},
+					Body:   []byte("ok"),
+				},
+			},
+		})
+	}
+
+	hostA, portA := startFakeExtProcServer(t, continueHandler)
+	hostB, portB := startFakeExtProcServer(t, continueHandler)
+	addressA := net.JoinHostPort(hostA, strconv.Itoa(int(portA)))
+	addressB := net.JoinHostPort(hostB, strconv.Itoa(int(portB)))
+
+	var dialsA atomic.Int32
+	var dialsB atomic.Int32
+	connAClosed := make(chan struct{})
+	connBClosed := make(chan struct{})
+
+	proxyInstance := NewProxy()
+	proxyInstance.SetDialFunc(func(network, address string) (net.Conn, error) {
+		rawConnection, err := net.DialTimeout(network, address, time.Second)
+		if err != nil {
+			return nil, err
+		}
+		switch address {
+		case addressA:
+			if dialsA.Add(1) == 1 {
+				return &closeTrackingConnection{Conn: rawConnection, closed: connAClosed}, nil
+			}
+		case addressB:
+			if dialsB.Add(1) == 1 {
+				return &closeTrackingConnection{Conn: rawConnection, closed: connBClosed}, nil
+			}
+		}
+		return rawConnection, nil
+	})
+	t.Cleanup(func() {
+		if err := proxyInstance.Close(); err != nil {
+			t.Errorf("closing proxy: %v", err)
+		}
+	})
+
+	routeFor := func(host string, port int32) state.InternalRoute {
+		return state.InternalRoute{
+			Hostnames: []state.RouteHostname{state.NewRouteHostname("example.com", "example.com")},
+			Rules: []state.InternalRule{
+				{
+					ExtensionRefs: []state.InternalExtensionRef{{Host: host, Port: port}},
+				},
+			},
+		}
+	}
+	listenerFor := func(host string, port int32) state.InternalListener {
+		return state.InternalListener{
+			Name:     "http",
+			Protocol: gatewayv1.HTTPProtocolType,
+			Port:     80,
+			Routes:   []state.InternalRoute{routeFor(host, port)},
+		}
+	}
+
+	// Step 1: Configure target A via UpdateConfig (on listener routes only) and invoke twice.
+	proxyInstance.UpdateConfig([]state.InternalListener{listenerFor(hostA, portA)}, nil)
+	for i := 0; i < 2; i++ {
+		recorder := httptest.NewRecorder()
+		proxyInstance.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://example.com/", nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("request %d to target A failed with status %d", i, recorder.Code)
+		}
+	}
+	if got := dialsA.Load(); got != 1 {
+		t.Fatalf("expected 1 pooled dial to target A, got %d", got)
+	}
+
+	// Step 2: Reload with target A still present on listener routes; connection must stay open.
+	proxyInstance.UpdateConfig([]state.InternalListener{listenerFor(hostA, portA)}, nil)
+	select {
+	case <-connAClosed:
+		t.Fatal("target A connection was closed even though it remained active in listener routes")
+	default:
+	}
+	recorder := httptest.NewRecorder()
+	proxyInstance.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://example.com/", nil))
+	if recorder.Code != http.StatusOK || dialsA.Load() != 1 {
+		t.Fatalf("expected target A connection reuse after reload, status=%d dials=%d", recorder.Code, dialsA.Load())
+	}
+
+	// Step 3: Reload replacing target A with target B; target A connection must be evicted and closed.
+	proxyInstance.UpdateConfig([]state.InternalListener{listenerFor(hostB, portB)}, nil)
+	select {
+	case <-connAClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for evicted target A connection to close on reload")
+	}
+
+	recorder = httptest.NewRecorder()
+	proxyInstance.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "http://example.com/", nil))
+	if recorder.Code != http.StatusOK || dialsB.Load() != 1 {
+		t.Fatalf("expected target B to succeed with 1 dial, status=%d dials=%d", recorder.Code, dialsB.Load())
+	}
+
+	// Step 4: Proxy.Close closes remaining pooled target B connection.
+	if err := proxyInstance.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	select {
+	case <-connBClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for target B connection to close on Proxy.Close")
 	}
 }
