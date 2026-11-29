@@ -30,7 +30,7 @@ import (
 
 func newTypeScriptStyleBuiltins() *filterlang.Builtins {
 	builtins := filterlang.NewBuiltins()
-	elem := &filterlang.TypeVariable{ID: 0}
+	element := &filterlang.TypeVariable{ID: 0}
 
 	builtins.RegisterFunction("encodeURIComponent", filterlang.BuiltinFunction{
 		Signature: &filterlang.Function{
@@ -111,11 +111,11 @@ func newTypeScriptStyleBuiltins() *filterlang.Builtins {
 		Eval: func(budget *filterlang.Budget, receiver filterlang.Value, args []filterlang.Value) (filterlang.Value, error) {
 			runes := []rune(string(receiver.(filterlang.StringValue)))
 			start := max(0, min(int(args[0].(filterlang.IntValue)), len(runes)))
-			out := string(runes[start:])
-			if err := budget.AllocString(len(out)); err != nil {
+			output := string(runes[start:])
+			if err := budget.AllocString(len(output)); err != nil {
 				return nil, err
 			}
-			return filterlang.StringValue(out), nil
+			return filterlang.StringValue(output), nil
 		},
 	})
 	builtins.RegisterMethod("slice", filterlang.BuiltinMethod{
@@ -126,17 +126,17 @@ func newTypeScriptStyleBuiltins() *filterlang.Builtins {
 			runes := []rune(string(receiver.(filterlang.StringValue)))
 			start := max(0, min(int(args[0].(filterlang.IntValue)), len(runes)))
 			end := max(start, min(int(args[1].(filterlang.IntValue)), len(runes)))
-			out := string(runes[start:end])
-			if err := budget.AllocString(len(out)); err != nil {
+			output := string(runes[start:end])
+			if err := budget.AllocString(len(output)); err != nil {
 				return nil, err
 			}
-			return filterlang.StringValue(out), nil
+			return filterlang.StringValue(output), nil
 		},
 	})
 	builtins.RegisterMethod("at", filterlang.BuiltinMethod{
-		Receiver:   &filterlang.List{Element: elem},
+		Receiver:   &filterlang.List{Element: element},
 		Parameters: []filterlang.Type{filterlang.TypeInt},
-		Return:     &filterlang.Nullable{Inner: elem},
+		Return:     &filterlang.Nullable{Inner: element},
 		Eval: func(_ *filterlang.Budget, receiver filterlang.Value, args []filterlang.Value) (filterlang.Value, error) {
 			list := receiver.(*filterlang.ListValue)
 			index := int(args[0].(filterlang.IntValue))
@@ -157,7 +157,7 @@ func newTypeScriptStyleBuiltins() *filterlang.Builtins {
 		},
 	})
 	builtins.RegisterMethod("length", filterlang.BuiltinMethod{
-		Receiver: &filterlang.List{Element: elem},
+		Receiver: &filterlang.List{Element: element},
 		Return:   filterlang.TypeInt,
 		Eval: func(_ *filterlang.Budget, receiver filterlang.Value, _ []filterlang.Value) (filterlang.Value, error) {
 			return filterlang.IntValue(receiver.(*filterlang.ListValue).Len()), nil
@@ -167,7 +167,7 @@ func newTypeScriptStyleBuiltins() *filterlang.Builtins {
 }
 
 func TestCustomBuiltinsCheckAndEval(t *testing.T) {
-	tsBuiltins := newTypeScriptStyleBuiltins()
+	typeScriptBuiltins := newTypeScriptStyleBuiltins()
 
 	// Exercise TypeScript-style functions, unique/arity-overloaded/receiver-overloaded
 	// methods, generic container methods, deferred overloads, and null narrowing.
@@ -205,7 +205,7 @@ def handle(request):
 		t.Fatalf("Parse() unexpected error: %v", err)
 	}
 
-	checkResult, err := filterlang.CheckWithBuiltins(module, tsBuiltins)
+	checkResult, err := filterlang.CheckWithBuiltins(module, typeScriptBuiltins)
 	if err != nil {
 		t.Fatalf("CheckWithBuiltins() unexpected error: %v", err)
 	}
@@ -225,7 +225,7 @@ def handle(request):
 		t.Errorf("first_item type = %q, want %q", got, wantFirstItem)
 	}
 
-	evaluator, err := filterlang.NewEvaluatorWithBuiltins(module, tsBuiltins, nil, filterlang.InitLimits{})
+	evaluator, err := filterlang.NewEvaluatorWithBuiltins(module, typeScriptBuiltins, nil, filterlang.InitLimits{})
 	if err != nil {
 		t.Fatalf("NewEvaluatorWithBuiltins() unexpected error: %v", err)
 	}
@@ -242,7 +242,7 @@ def handle(request):
 		t.Errorf("Call(compute) = %v, want %v", got, want)
 	}
 
-	// Verify list.at negative index miss returns None.
+	// Verify list.at miss returns None.
 	miss, err := evaluator.Call("first_item", []filterlang.Value{filterlang.NewList()}, filterlang.EvalLimits{})
 	if err != nil {
 		t.Fatalf("Call(first_item, []) unexpected error: %v", err)
@@ -262,7 +262,7 @@ def handle(request):
 }
 
 func TestCustomBuiltinsRejectUnregisteredAndInvalidCalls(t *testing.T) {
-	tsBuiltins := newTypeScriptStyleBuiltins()
+	typeScriptBuiltins := newTypeScriptStyleBuiltins()
 
 	checkErrorCases := []struct {
 		name        string
@@ -345,6 +345,23 @@ def handle(request):
 `,
 			wantMessage: `method "slice" expects`,
 		},
+		{
+			name: "wrong receiver checked before arity on registered method",
+			source: `def handle(request):
+    n = 42
+    s = n.startsWith()
+    return allow()
+`,
+			wantMessage: `type int has no method "startsWith"`,
+		},
+		{
+			name: "undefined receiver checked before arity on registered method",
+			source: `def handle(request):
+    s = unknown.startsWith()
+    return allow()
+`,
+			wantMessage: `undefined identifier "unknown"`,
+		},
 	}
 
 	for _, testCase := range checkErrorCases {
@@ -353,7 +370,7 @@ def handle(request):
 			if err != nil {
 				t.Fatalf("Parse() unexpected error: %v", err)
 			}
-			_, err = filterlang.CheckWithBuiltins(module, tsBuiltins)
+			_, err = filterlang.CheckWithBuiltins(module, typeScriptBuiltins)
 			if err == nil {
 				t.Fatalf("CheckWithBuiltins() succeeded, want error containing %q", testCase.wantMessage)
 			}
@@ -363,25 +380,138 @@ def handle(request):
 		})
 	}
 
-	// Verify evaluator also rejects Python built-ins when given a custom registry directly.
+	// Verify evaluator rejects unregistered Python built-ins and mismatched arity
+	// without invoking custom Eval callbacks (which index args[0]/args[1]).
 	evalRejectCases := []struct {
-		name string
-		expr filterlang.Expression
+		name        string
+		expr        filterlang.Expression
+		wantMessage string
 	}{
-		{"unregistered len", callExpr(idExpr("len"), strExpr("abc"))},
-		{"unregistered str.lower", callExpr(attrExpr(strExpr("ABC"), "lower"))},
+		{"unregistered len", callExpr(idExpr("len"), strExpr("abc")), `undefined function "len"`},
+		{"unregistered str.lower", callExpr(attrExpr(strExpr("ABC"), "lower")), `has no method "lower"`},
+		{"mismatched method arity startsWith", callExpr(attrExpr(strExpr("abc"), "startsWith")), "expects 1 arguments, got 0"},
+		{"mismatched method arity slice", callExpr(attrExpr(strExpr("abc"), "slice")), "expects 1 arguments, got 0"},
+		{"mismatched method arity at", callExpr(attrExpr(&filterlang.ListLiteral{}, "at")), "expects 1 arguments, got 0"},
+		{"mismatched function arity encodeURIComponent", callExpr(idExpr("encodeURIComponent")), "expects 1 arguments, got 0"},
 	}
 	for _, testCase := range evalRejectCases {
 		t.Run("eval_"+testCase.name, func(t *testing.T) {
 			module := &filterlang.Module{Declarations: []filterlang.Declaration{
 				fnDecl("main", nil, retStmt(testCase.expr)),
 			}}
-			evaluator, err := filterlang.NewEvaluatorWithBuiltins(module, tsBuiltins, nil, filterlang.InitLimits{})
+			evaluator, err := filterlang.NewEvaluatorWithBuiltins(module, typeScriptBuiltins, nil, filterlang.InitLimits{})
 			if err != nil {
 				t.Fatalf("NewEvaluatorWithBuiltins() unexpected error: %v", err)
 			}
-			if _, err := evaluator.Call("main", nil, filterlang.EvalLimits{}); err == nil {
+			_, err = evaluator.Call("main", nil, filterlang.EvalLimits{})
+			if err == nil {
 				t.Fatalf("Call(main) succeeded for %s, want error", testCase.name)
+			}
+			if !strings.Contains(err.Error(), testCase.wantMessage) {
+				t.Errorf("Call(main) error = %q, want substring %q", err.Error(), testCase.wantMessage)
+			}
+		})
+	}
+}
+
+func TestBuiltinsDefensiveNilSignatures(t *testing.T) {
+	// Filtering nil overloads allows valid overloads to work without panicking.
+	builtins := filterlang.DefaultBuiltins()
+	builtins.RegisterFunction("safe_overloads", filterlang.BuiltinFunction{
+		Overloads: []*filterlang.Function{
+			nil,
+			{Parameters: []filterlang.Type{filterlang.TypeString}, Return: filterlang.TypeInt},
+		},
+	})
+	validModule, err := filterlang.Parse(`def handle(request):
+    n = safe_overloads(request.path)
+    return next()
+`, filterlang.ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse() unexpected error: %v", err)
+	}
+	if _, err := filterlang.CheckWithBuiltins(validModule, builtins); err != nil {
+		t.Fatalf("CheckWithBuiltins() unexpected error with nil overload filtered: %v", err)
+	}
+
+	// Incomplete built-in signatures must produce a TypeError rather than nil types or panics.
+	incompleteCases := []struct {
+		name        string
+		register    func(*filterlang.Builtins)
+		source      string
+		wantMessage string
+	}{
+		{
+			name: "all-nil overloads",
+			register: func(registry *filterlang.Builtins) {
+				registry.RegisterFunction("broken", filterlang.BuiltinFunction{
+					Overloads: []*filterlang.Function{nil},
+				})
+			},
+			source: `def handle(request):
+    x = broken()
+    return next()
+`,
+			wantMessage: `undefined function "broken"`,
+		},
+		{
+			name: "nil function return type",
+			register: func(registry *filterlang.Builtins) {
+				registry.RegisterFunction("broken", filterlang.BuiltinFunction{
+					Signature: &filterlang.Function{Parameters: []filterlang.Type{filterlang.TypeString}},
+				})
+			},
+			source: `def handle(request):
+    x = broken(request.path)
+    return next()
+`,
+			wantMessage: `has nil return type`,
+		},
+		{
+			name: "nil method receiver type",
+			register: func(registry *filterlang.Builtins) {
+				registry.RegisterMethod("broken", filterlang.BuiltinMethod{
+					Return: filterlang.TypeString,
+				})
+			},
+			source: `def handle(request):
+    x = request.path.broken()
+    return next()
+`,
+			wantMessage: `has nil receiver type`,
+		},
+		{
+			name: "nil method return type",
+			register: func(registry *filterlang.Builtins) {
+				registry.RegisterMethod("broken", filterlang.BuiltinMethod{
+					Receiver: filterlang.TypeString,
+				})
+			},
+			source: `def handle(request):
+    x = request.path.broken()
+    return next()
+`,
+			wantMessage: `has nil return type`,
+		},
+	}
+	for _, testCase := range incompleteCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			registry := filterlang.DefaultBuiltins()
+			testCase.register(registry)
+			module, parseErr := filterlang.Parse(testCase.source, filterlang.ParseOptions{})
+			if parseErr != nil {
+				t.Fatalf("Parse() unexpected error: %v", parseErr)
+			}
+			_, checkErr := filterlang.CheckWithBuiltins(module, registry)
+			if checkErr == nil {
+				t.Fatalf("CheckWithBuiltins() succeeded, want TypeError containing %q", testCase.wantMessage)
+			}
+			var typeErr *filterlang.TypeError
+			if !errors.As(checkErr, &typeErr) {
+				t.Fatalf("CheckWithBuiltins() error type = %T, want *filterlang.TypeError", checkErr)
+			}
+			if !strings.Contains(checkErr.Error(), testCase.wantMessage) {
+				t.Errorf("CheckWithBuiltins() error = %q, want substring %q", checkErr.Error(), testCase.wantMessage)
 			}
 		})
 	}
@@ -434,11 +564,11 @@ def handle(request):
 		t.Fatalf("Compile() unexpected error: %v", err)
 	}
 
-	httpReq, err := http.NewRequest(http.MethodGet, "https://example.com/items/widget", nil)
+	httpRequest, err := http.NewRequest(http.MethodGet, "https://example.com/items/widget", nil)
 	if err != nil {
 		t.Fatalf("http.NewRequest() unexpected error: %v", err)
 	}
-	action, err := program.Eval(filterlang.RequestFromHTTP(httpReq), filterlang.EvalLimits{})
+	action, err := program.Eval(filterlang.RequestFromHTTP(httpRequest), filterlang.EvalLimits{})
 	if err != nil {
 		t.Fatalf("Program.Eval() unexpected error: %v", err)
 	}
@@ -450,11 +580,11 @@ def handle(request):
 	// names and define a user function named re_compile without triggering
 	// compile-time regex compilation.
 	defaults := filterlang.DefaultBuiltins()
-	redirectFn, ok := defaults.Function("redirect")
+	redirectFunction, ok := defaults.Function("redirect")
 	if !ok {
 		t.Fatal("DefaultBuiltins().Function(redirect) not found")
 	}
-	nextFn, ok := defaults.Function("next")
+	nextFunction, ok := defaults.Function("next")
 	if !ok {
 		t.Fatal("DefaultBuiltins().Function(next) not found")
 	}
@@ -464,8 +594,8 @@ def handle(request):
 	}
 
 	clean := filterlang.NewBuiltins()
-	clean.RegisterFunction("httpRedirect", redirectFn)
-	clean.RegisterFunction("passThrough", nextFn)
+	clean.RegisterFunction("httpRedirect", redirectFunction)
+	clean.RegisterFunction("passThrough", nextFunction)
 	clean.RegisterMethod("startsWith", startsWithMethods[0])
 
 	cleanSource := `
@@ -481,11 +611,11 @@ def handle(request):
 	if err != nil {
 		t.Fatalf("Compile(clean) unexpected error: %v", err)
 	}
-	cleanReq, err := http.NewRequest(http.MethodGet, "https://example.com/go/docs", nil)
+	cleanRequest, err := http.NewRequest(http.MethodGet, "https://example.com/go/docs", nil)
 	if err != nil {
 		t.Fatalf("http.NewRequest() unexpected error: %v", err)
 	}
-	cleanAction, err := cleanProgram.Eval(filterlang.RequestFromHTTP(cleanReq), filterlang.EvalLimits{})
+	cleanAction, err := cleanProgram.Eval(filterlang.RequestFromHTTP(cleanRequest), filterlang.EvalLimits{})
 	if err != nil {
 		t.Fatalf("cleanProgram.Eval() unexpected error: %v", err)
 	}
@@ -495,7 +625,8 @@ def handle(request):
 }
 
 func TestBuiltinsIsolationAndConcurrency(t *testing.T) {
-	// Mutating DefaultBuiltins() must not leak into default Check/NewEvaluator.
+	// Mutating DefaultBuiltins() or slices returned by Methods/Function must not
+	// leak into defaultBuiltins or stored entries.
 	mutatedDefault := filterlang.DefaultBuiltins()
 	mutatedDefault.RegisterFunction("only_in_mutated", filterlang.BuiltinFunction{
 		Signature: &filterlang.Function{Return: filterlang.TypeInt},
@@ -503,6 +634,39 @@ func TestBuiltinsIsolationAndConcurrency(t *testing.T) {
 			return filterlang.IntValue(7), nil
 		},
 	})
+	startsWithCopy := mutatedDefault.Methods("startswith")
+	startsWithCopy[0].Parameters[0] = filterlang.TypeInt
+	if got := filterlang.DefaultBuiltins().Methods("startswith")[0].Parameters[0]; got != filterlang.TypeString {
+		t.Fatalf("defaultBuiltins startswith parameter mutated to %v, want str", got)
+	}
+	if got := mutatedDefault.Methods("startswith")[0].Parameters[0]; got != filterlang.TypeString {
+		t.Fatalf("mutatedDefault startswith parameter mutated via Methods() return slice to %v, want str", got)
+	}
+	strFunctionCopy, _ := mutatedDefault.Function("str")
+	strFunctionCopy.Signature.Parameters[0] = filterlang.TypeBool
+	if freshStr, _ := filterlang.DefaultBuiltins().Function("str"); freshStr.Signature.Parameters[0] != filterlang.TypeInt {
+		t.Fatalf("defaultBuiltins str parameter mutated to %v, want int", freshStr.Signature.Parameters[0])
+	}
+
+	// Mutating caller-owned Parameters slice after RegisterMethod/RegisterFunction
+	// must not affect stored entries or clones.
+	methodParameters := []filterlang.Type{filterlang.TypeString}
+	functionParameters := []filterlang.Type{filterlang.TypeInt}
+	isolated := filterlang.NewBuiltins()
+	isolated.RegisterMethod("check", filterlang.BuiltinMethod{
+		Receiver: filterlang.TypeString, Parameters: methodParameters, Return: filterlang.TypeBool,
+	})
+	isolated.RegisterFunction("check_fn", filterlang.BuiltinFunction{
+		Signature: &filterlang.Function{Parameters: functionParameters, Return: filterlang.TypeBool},
+	})
+	methodParameters[0] = filterlang.TypeInt
+	functionParameters[0] = filterlang.TypeString
+	if got := isolated.Methods("check")[0].Parameters[0]; got != filterlang.TypeString {
+		t.Fatalf("RegisterMethod aliased caller Parameters slice: got %v, want str", got)
+	}
+	if gotFunction, _ := isolated.Function("check_fn"); gotFunction.Signature.Parameters[0] != filterlang.TypeInt {
+		t.Fatalf("RegisterFunction aliased caller Signature.Parameters slice: got %v, want int", gotFunction.Signature.Parameters[0])
+	}
 
 	module, err := filterlang.Parse(`def handle(request):
     x = only_in_mutated()

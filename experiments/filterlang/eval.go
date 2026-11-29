@@ -792,6 +792,18 @@ func (s *evalState) evalCall(node *CallExpression, locals map[string]Value) (Val
 			return hostFunction(s.budget, args)
 		}
 		if builtin, ok := s.evaluator.builtins.lookupFunction(callee.Name); ok && builtin.Eval != nil {
+			if signatures := builtin.signatures(); len(signatures) > 0 {
+				matchedArity := false
+				for _, signature := range signatures {
+					if len(signature.Parameters) == len(args) {
+						matchedArity = true
+						break
+					}
+				}
+				if !matchedArity {
+					return nil, fmt.Errorf("%s expects %d arguments, got %d", callee.Name, len(signatures[0].Parameters), len(args))
+				}
+			}
 			return builtin.Eval(s.budget, args)
 		}
 		return nil, fmt.Errorf("undefined function %q", callee.Name)
@@ -814,8 +826,13 @@ func (s *evalState) evalMethod(receiver Value, method string, args []Value) (Val
 	if receiver == nil {
 		return nil, fmt.Errorf("type %s has no method %q", valueTypeName(receiver), method)
 	}
-	if entry, ok := s.evaluator.builtins.lookupMethod(receiver.TypeName(), method, len(args)); ok && entry.Eval != nil {
-		return entry.Eval(s.budget, receiver, args)
+	if entry, found, arityMismatch := s.evaluator.builtins.lookupMethod(receiver.TypeName(), method, len(args)); found {
+		if arityMismatch {
+			return nil, fmt.Errorf("%s.%s expects %d arguments, got %d", receiver.TypeName(), method, len(entry.Parameters), len(args))
+		}
+		if entry.Eval != nil {
+			return entry.Eval(s.budget, receiver, args)
+		}
 	}
 	if hostValue, ok := receiver.(HostValue); ok {
 		if hostValue.Object == nil {

@@ -28,8 +28,8 @@ var defaultBuiltins = buildDefaultBuiltins()
 
 func buildDefaultBuiltins() *Builtins {
 	builtins := NewBuiltins()
-	elem, key, val := &TypeVariable{ID: 0}, &TypeVariable{ID: 0}, &TypeVariable{ID: 1}
-	nullableStr := &Nullable{Inner: TypeString}
+	element, key, value := &TypeVariable{ID: 0}, &TypeVariable{ID: 0}, &TypeVariable{ID: 1}
+	nullableString := &Nullable{Inner: TypeString}
 	nullableMatch := &Nullable{Inner: TypeMatch}
 	stringList := &List{Element: TypeString}
 	optionalHeaders := &Nullable{Inner: &Dict{Key: TypeString, Value: TypeString}}
@@ -38,8 +38,8 @@ func buildDefaultBuiltins() *Builtins {
 		"len": {
 			Overloads: []*Function{
 				{Parameters: []Type{TypeString}, Return: TypeInt},
-				{Parameters: []Type{&List{Element: elem}}, Return: TypeInt},
-				{Parameters: []Type{&Dict{Key: key, Value: val}}, Return: TypeInt},
+				{Parameters: []Type{&List{Element: element}}, Return: TypeInt},
+				{Parameters: []Type{&Dict{Key: key, Value: value}}, Return: TypeInt},
 			},
 			Eval: evalLen,
 		},
@@ -65,16 +65,16 @@ func buildDefaultBuiltins() *Builtins {
 	}{
 		{"startswith", BuiltinMethod{Receiver: TypeString, Parameters: []Type{TypeString}, Return: TypeBool, Eval: evalStringStartsWith}},
 		{"endswith", BuiltinMethod{Receiver: TypeString, Parameters: []Type{TypeString}, Return: TypeBool, Eval: evalStringEndsWith}},
-		{"strip_prefix", BuiltinMethod{Receiver: TypeString, Parameters: []Type{TypeString}, Return: nullableStr, Eval: evalStringStripPrefix}},
-		{"strip_suffix", BuiltinMethod{Receiver: TypeString, Parameters: []Type{TypeString}, Return: nullableStr, Eval: evalStringStripSuffix}},
+		{"strip_prefix", BuiltinMethod{Receiver: TypeString, Parameters: []Type{TypeString}, Return: nullableString, Eval: evalStringStripPrefix}},
+		{"strip_suffix", BuiltinMethod{Receiver: TypeString, Parameters: []Type{TypeString}, Return: nullableString, Eval: evalStringStripSuffix}},
 		{"lower", BuiltinMethod{Receiver: TypeString, Return: TypeString, Eval: evalStringLower}},
 		{"split", BuiltinMethod{Receiver: TypeString, Parameters: []Type{TypeString}, Return: stringList, Eval: evalStringSplit}},
-		{"get", BuiltinMethod{Receiver: &List{Element: elem}, Parameters: []Type{TypeInt}, Return: &Nullable{Inner: elem}, Eval: evalListGet}},
-		{"get", BuiltinMethod{Receiver: &Dict{Key: key, Value: val}, Parameters: []Type{key}, Return: &Nullable{Inner: val}, Eval: evalDictGet}},
+		{"get", BuiltinMethod{Receiver: &List{Element: element}, Parameters: []Type{TypeInt}, Return: &Nullable{Inner: element}, Eval: evalListGet}},
+		{"get", BuiltinMethod{Receiver: &Dict{Key: key, Value: value}, Parameters: []Type{key}, Return: &Nullable{Inner: value}, Eval: evalDictGet}},
 		{"match", BuiltinMethod{Receiver: TypeRegex, Parameters: []Type{TypeString}, Return: nullableMatch}},
 		{"match", BuiltinMethod{Receiver: TypePathTemplate, Parameters: []Type{TypeString}, Return: nullableMatch}},
-		{"named", BuiltinMethod{Receiver: TypeMatch, Parameters: []Type{TypeString}, Return: nullableStr}},
-		{"group", BuiltinMethod{Receiver: TypeMatch, Parameters: []Type{TypeInt}, Return: nullableStr}},
+		{"named", BuiltinMethod{Receiver: TypeMatch, Parameters: []Type{TypeString}, Return: nullableString}},
+		{"group", BuiltinMethod{Receiver: TypeMatch, Parameters: []Type{TypeInt}, Return: nullableString}},
 	}
 	for _, entry := range defaultMethods {
 		builtins.RegisterMethod(entry.name, entry.method)
@@ -176,7 +176,7 @@ func evalDictGet(_ *Budget, receiver Value, args []Value) (Value, error) {
 	return None, nil
 }
 
-func stringReceiverAndArg(method string, receiver Value, args []Value) (string, string, error) {
+func stringReceiverAndArgument(method string, receiver Value, args []Value) (string, string, error) {
 	text, ok := receiver.(StringValue)
 	if !ok {
 		return "", "", fmt.Errorf("str.%s expects str receiver, got %s", method, valueTypeName(receiver))
@@ -214,7 +214,7 @@ func evalStringLower(budget *Budget, receiver Value, args []Value) (Value, error
 }
 
 func evalStringStartsWith(_ *Budget, receiver Value, args []Value) (Value, error) {
-	text, prefix, err := stringReceiverAndArg("startswith", receiver, args)
+	text, prefix, err := stringReceiverAndArgument("startswith", receiver, args)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +222,7 @@ func evalStringStartsWith(_ *Budget, receiver Value, args []Value) (Value, error
 }
 
 func evalStringEndsWith(_ *Budget, receiver Value, args []Value) (Value, error) {
-	text, suffix, err := stringReceiverAndArg("endswith", receiver, args)
+	text, suffix, err := stringReceiverAndArgument("endswith", receiver, args)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +230,7 @@ func evalStringEndsWith(_ *Budget, receiver Value, args []Value) (Value, error) 
 }
 
 func evalStringStripPrefix(budget *Budget, receiver Value, args []Value) (Value, error) {
-	text, prefix, err := stringReceiverAndArg("strip_prefix", receiver, args)
+	text, prefix, err := stringReceiverAndArgument("strip_prefix", receiver, args)
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +245,7 @@ func evalStringStripPrefix(budget *Budget, receiver Value, args []Value) (Value,
 }
 
 func evalStringStripSuffix(budget *Budget, receiver Value, args []Value) (Value, error) {
-	text, suffix, err := stringReceiverAndArg("strip_suffix", receiver, args)
+	text, suffix, err := stringReceiverAndArgument("strip_suffix", receiver, args)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +260,7 @@ func evalStringStripSuffix(budget *Budget, receiver Value, args []Value) (Value,
 }
 
 func evalStringSplit(budget *Budget, receiver Value, args []Value) (Value, error) {
-	text, separator, err := stringReceiverAndArg("split", receiver, args)
+	text, separator, err := stringReceiverAndArgument("split", receiver, args)
 	if err != nil {
 		return nil, err
 	}

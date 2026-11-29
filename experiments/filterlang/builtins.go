@@ -84,11 +84,10 @@ func (b *Builtins) Clone() *Builtins {
 		return cloned
 	}
 	for name, function := range b.functions {
-		function.Overloads = slices.Clone(function.Overloads)
-		cloned.functions[name] = function
+		cloned.functions[name] = cloneBuiltinFunction(function)
 	}
 	for name, methods := range b.methods {
-		cloned.methods[name] = slices.Clone(methods)
+		cloned.methods[name] = cloneBuiltinMethods(methods)
 	}
 	return cloned
 }
@@ -98,8 +97,7 @@ func (b *Builtins) RegisterFunction(name string, function BuiltinFunction) {
 	if b.functions == nil {
 		b.functions = make(map[string]BuiltinFunction)
 	}
-	function.Overloads = slices.Clone(function.Overloads)
-	b.functions[name] = function
+	b.functions[name] = cloneBuiltinFunction(function)
 }
 
 // RegisterMethod registers built-in method name for method.Receiver.
@@ -109,6 +107,7 @@ func (b *Builtins) RegisterMethod(name string, method BuiltinMethod) {
 	if b.methods == nil {
 		b.methods = make(map[string][]BuiltinMethod)
 	}
+	method = cloneBuiltinMethod(method)
 	key := receiverTypeKey(method.Receiver)
 	existing := b.methods[name]
 	for i, entry := range existing {
@@ -129,8 +128,7 @@ func (b *Builtins) Function(name string) (BuiltinFunction, bool) {
 	if !ok {
 		return BuiltinFunction{}, false
 	}
-	function.Overloads = slices.Clone(function.Overloads)
-	return function, true
+	return cloneBuiltinFunction(function), true
 }
 
 // Methods returns a copy of the built-in method overloads registered under name.
@@ -138,12 +136,60 @@ func (b *Builtins) Methods(name string) []BuiltinMethod {
 	if b == nil {
 		return nil
 	}
-	return slices.Clone(b.methods[name])
+	return cloneBuiltinMethods(b.methods[name])
+}
+
+func cloneFunction(signature *Function) *Function {
+	if signature == nil {
+		return nil
+	}
+	return &Function{
+		Parameters: slices.Clone(signature.Parameters),
+		Return:     signature.Return,
+	}
+}
+
+func cloneBuiltinFunction(function BuiltinFunction) BuiltinFunction {
+	function.Signature = cloneFunction(function.Signature)
+	if len(function.Overloads) > 0 {
+		overloads := make([]*Function, 0, len(function.Overloads))
+		for _, overload := range function.Overloads {
+			if overload != nil {
+				overloads = append(overloads, cloneFunction(overload))
+			}
+		}
+		function.Overloads = overloads
+	} else {
+		function.Overloads = nil
+	}
+	return function
+}
+
+func cloneBuiltinMethod(method BuiltinMethod) BuiltinMethod {
+	method.Parameters = slices.Clone(method.Parameters)
+	return method
+}
+
+func cloneBuiltinMethods(methods []BuiltinMethod) []BuiltinMethod {
+	if len(methods) == 0 {
+		return nil
+	}
+	cloned := make([]BuiltinMethod, len(methods))
+	for i, method := range methods {
+		cloned[i] = cloneBuiltinMethod(method)
+	}
+	return cloned
 }
 
 func (f BuiltinFunction) signatures() []*Function {
 	if len(f.Overloads) > 0 {
-		return f.Overloads
+		var valid []*Function
+		for _, overload := range f.Overloads {
+			if overload != nil {
+				valid = append(valid, overload)
+			}
+		}
+		return valid
 	}
 	if f.Signature != nil {
 		return []*Function{f.Signature}
@@ -181,24 +227,26 @@ func (b *Builtins) lookupMethods(name string) []BuiltinMethod {
 	return b.methods[name]
 }
 
-func (b *Builtins) lookupMethod(receiverType, name string, argCount int) (BuiltinMethod, bool) {
+func (b *Builtins) lookupMethod(receiverType, name string, argumentCount int) (method BuiltinMethod, found bool, arityMismatch bool) {
 	if b == nil {
-		return BuiltinMethod{}, false
+		return BuiltinMethod{}, false, false
 	}
-	var fallback BuiltinMethod
-	var hasFallback bool
-	for _, method := range b.methods[name] {
-		if receiverTypeKey(method.Receiver) != receiverType {
+	var mismatched BuiltinMethod
+	for _, entry := range b.methods[name] {
+		if receiverTypeKey(entry.Receiver) != receiverType {
 			continue
 		}
-		if len(method.Parameters) == argCount {
-			return method, true
+		if len(entry.Parameters) == argumentCount {
+			return entry, true, false
 		}
-		if !hasFallback {
-			fallback, hasFallback = method, true
+		if !arityMismatch {
+			mismatched, arityMismatch = entry, true
 		}
 	}
-	return fallback, hasFallback
+	if arityMismatch {
+		return mismatched, true, true
+	}
+	return BuiltinMethod{}, false, false
 }
 
 func receiverTypeKey(target Type) string {
@@ -248,8 +296,8 @@ type deferredConstraint struct {
 	name                      string
 	span                      Span
 	target, auxiliary, result Type
-	argTypes                  []Type
-	argSpans                  []Span
+	argumentTypes             []Type
+	argumentSpans             []Span
 	functions                 []*Function
 	methods                   []BuiltinMethod
 }
@@ -357,10 +405,14 @@ func (c *checker) resolveOverloadedFunction(constraint deferredConstraint, targe
 		if key == "" || len(signature.Parameters) == 0 || receiverTypeKey(signature.Parameters[0]) != key {
 			continue
 		}
+		if signature.Return == nil {
+			c.fail(constraint.span, "built-in function %q has nil return type", constraint.name)
+			return false
+		}
 		var replacements map[int]Type
-		for i, argType := range constraint.argTypes {
+		for i, argumentType := range constraint.argumentTypes {
 			expected := instantiateTemplate(c.unifier, signature.Parameters[i], &replacements)
-			c.assign(constraint.argSpans[i], argType, expected, fmt.Sprintf("argument %d to %q", i+1, constraint.name))
+			c.assign(constraint.argumentSpans[i], argumentType, expected, fmt.Sprintf("argument %d to %q", i+1, constraint.name))
 		}
 		returnType := c.unifier.Normalize(instantiateTemplate(c.unifier, signature.Return, &replacements))
 		c.unify(constraint.span, constraint.result, returnType, fmt.Sprintf("%q result", constraint.name))
@@ -376,11 +428,15 @@ func (c *checker) resolveOverloadedMethod(constraint deferredConstraint, target 
 		if key == "" || receiverTypeKey(method.Receiver) != key {
 			continue
 		}
+		if method.Return == nil {
+			c.fail(constraint.span, "built-in method %q has nil return type", constraint.name)
+			return false
+		}
 		var replacements map[int]Type
 		c.assign(constraint.span, target, instantiateTemplate(c.unifier, method.Receiver, &replacements), fmt.Sprintf("method %q receiver", constraint.name))
-		for i, argType := range constraint.argTypes {
+		for i, argumentType := range constraint.argumentTypes {
 			expected := instantiateTemplate(c.unifier, method.Parameters[i], &replacements)
-			c.assign(constraint.argSpans[i], argType, expected, fmt.Sprintf("argument %d to method %q", i+1, constraint.name))
+			c.assign(constraint.argumentSpans[i], argumentType, expected, fmt.Sprintf("argument %d to method %q", i+1, constraint.name))
 		}
 		returnType := c.unifier.Normalize(instantiateTemplate(c.unifier, method.Return, &replacements))
 		c.unify(constraint.span, constraint.result, returnType, fmt.Sprintf("method %q result", constraint.name))

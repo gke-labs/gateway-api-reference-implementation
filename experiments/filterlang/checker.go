@@ -1010,21 +1010,30 @@ func (c *checker) checkBuiltinCall(name string, builtin BuiltinFunction, argumen
 	}
 	if len(matching) == 1 || len(arguments) == 0 {
 		signature := matching[0]
+		if signature.Return == nil {
+			c.fail(span, "built-in function %q has nil return type", name)
+			return nil
+		}
 		var replacements map[int]Type
 		for i, argument := range arguments {
-			c.expect(argument, instantiateTemplate(c.unifier, signature.Parameters[i], &replacements), locals, fmt.Sprintf("argument %d to %q", i+1, name))
+			expected := instantiateTemplate(c.unifier, signature.Parameters[i], &replacements)
+			if expected == nil {
+				c.fail(span, "built-in function %q parameter %d has nil type", name, i+1)
+				return nil
+			}
+			c.expect(argument, expected, locals, fmt.Sprintf("argument %d to %q", i+1, name))
 		}
 		return c.unifier.Normalize(instantiateTemplate(c.unifier, signature.Return, &replacements))
 	}
-	argTypes, argSpans := c.checkArgumentList(arguments, locals)
+	argumentTypes, argumentSpans := c.checkArgumentList(arguments, locals)
 	if c.err != nil {
 		return nil
 	}
 	resultType := c.unifier.FreshVariable()
 	c.deferConstraint(deferredConstraint{
 		kind: overloadFunction, name: name, span: span,
-		target: argTypes[0], result: resultType,
-		argTypes: argTypes, argSpans: argSpans, functions: matching,
+		target: argumentTypes[0], result: resultType,
+		argumentTypes: argumentTypes, argumentSpans: argumentSpans, functions: matching,
 	})
 	return resultType
 }
@@ -1045,15 +1054,49 @@ func (c *checker) checkMethodCall(attribute *AttributeExpression, arguments []Ex
 		}
 	}
 	if len(matching) == 0 {
+		receiverType := c.checkExpression(attribute.Object, locals)
+		if c.err != nil {
+			return nil
+		}
+		normalizedReceiver := c.unifier.Normalize(receiverType)
+		if _, isVariable := normalizedReceiver.(*TypeVariable); !isVariable {
+			key := receiverTypeKey(normalizedReceiver)
+			expectedParameters := -1
+			for _, method := range overloads {
+				if key != "" && receiverTypeKey(method.Receiver) == key {
+					expectedParameters = len(method.Parameters)
+					break
+				}
+			}
+			if expectedParameters < 0 {
+				c.fail(span, "type %s has no method %q", normalizedReceiver, attribute.Attribute)
+				return nil
+			}
+			c.fail(span, "method %q expects %d arguments, got %d", attribute.Attribute, expectedParameters, len(arguments))
+			return nil
+		}
 		c.fail(span, "method %q expects %d arguments, got %d", attribute.Attribute, len(overloads[0].Parameters), len(arguments))
 		return nil
 	}
 	if len(matching) == 1 {
 		method := matching[0]
+		if method.Receiver == nil {
+			c.fail(span, "built-in method %q has nil receiver type", attribute.Attribute)
+			return nil
+		}
+		if method.Return == nil {
+			c.fail(span, "built-in method %q has nil return type", attribute.Attribute)
+			return nil
+		}
 		var replacements map[int]Type
 		c.expect(attribute.Object, instantiateTemplate(c.unifier, method.Receiver, &replacements), locals, fmt.Sprintf("method %q receiver", attribute.Attribute))
 		for i, argument := range arguments {
-			c.expect(argument, instantiateTemplate(c.unifier, method.Parameters[i], &replacements), locals, fmt.Sprintf("argument %d to %q", i+1, attribute.Attribute))
+			expected := instantiateTemplate(c.unifier, method.Parameters[i], &replacements)
+			if expected == nil {
+				c.fail(span, "built-in method %q parameter %d has nil type", attribute.Attribute, i+1)
+				return nil
+			}
+			c.expect(argument, expected, locals, fmt.Sprintf("argument %d to %q", i+1, attribute.Attribute))
 		}
 		return c.unifier.Normalize(instantiateTemplate(c.unifier, method.Return, &replacements))
 	}
@@ -1061,7 +1104,7 @@ func (c *checker) checkMethodCall(attribute *AttributeExpression, arguments []Ex
 	if c.err != nil {
 		return nil
 	}
-	argTypes, argSpans := c.checkArgumentList(arguments, locals)
+	argumentTypes, argumentSpans := c.checkArgumentList(arguments, locals)
 	if c.err != nil {
 		return nil
 	}
@@ -1069,7 +1112,7 @@ func (c *checker) checkMethodCall(attribute *AttributeExpression, arguments []Ex
 	c.deferConstraint(deferredConstraint{
 		kind: overloadMethod, name: attribute.Attribute, span: span,
 		target: receiverType, result: resultType,
-		argTypes: argTypes, argSpans: argSpans, methods: matching,
+		argumentTypes: argumentTypes, argumentSpans: argumentSpans, methods: matching,
 	})
 	return resultType
 }
