@@ -26,8 +26,9 @@ import (
 // per script when CompileOptions.MaxCompiledPatterns is zero or negative.
 const DefaultMaxCompiledPatterns = 256
 
-// CompileOptions configures compile-time resource limits.
-// Zero or negative fields use the corresponding Default* constants.
+// CompileOptions configures compile-time resource limits and built-ins.
+// Zero or negative limit fields use the corresponding Default* constants.
+// When Builtins is nil, Compile uses DefaultBuiltins.
 type CompileOptions struct {
 	MaxSourceBytes      int
 	MaxASTNodes         int
@@ -36,6 +37,7 @@ type CompileOptions struct {
 	MaxInitAllocBytes   int
 	MaxCollectionLen    int
 	MaxStringBytes      int
+	Builtins            *Builtins
 }
 
 // CompileError describes a compile-time failure formatted with source context
@@ -70,14 +72,15 @@ func Compile(sourceName, source string, options CompileOptions) (*Program, error
 	if err != nil {
 		return nil, formatCompileError(sourceName, source, err)
 	}
-	if _, err := Check(module); err != nil {
+	if _, err := CheckWithBuiltins(module, options.Builtins); err != nil {
 		return nil, formatCompileError(sourceName, source, err)
 	}
-	patterns, err := compileModulePatterns(module, sourceName, source, positiveOrDefault(options.MaxCompiledPatterns, DefaultMaxCompiledPatterns))
+	effectiveBuiltins := resolveBuiltins(options.Builtins)
+	patterns, err := compileModulePatterns(module, effectiveBuiltins, sourceName, source, positiveOrDefault(options.MaxCompiledPatterns, DefaultMaxCompiledPatterns))
 	if err != nil {
 		return nil, err
 	}
-	evaluator, err := NewEvaluator(module, buildHostFunctions(patterns), InitLimits{
+	evaluator, err := NewEvaluatorWithBuiltins(module, options.Builtins, buildPatternHostFunctions(patterns, effectiveBuiltins), InitLimits{
 		MaxInitSteps:      options.MaxInitSteps,
 		MaxInitAllocBytes: options.MaxInitAllocBytes,
 		MaxCollectionLen:  options.MaxCollectionLen,
@@ -124,15 +127,16 @@ type compiledPatterns struct {
 }
 
 type patternCompiler struct {
+	builtins           *Builtins
 	sourceName, source string
 	maxPatterns, count int
 	patterns           *compiledPatterns
 	err                error
 }
 
-func compileModulePatterns(module *Module, sourceName, source string, maxPatterns int) (*compiledPatterns, error) {
+func compileModulePatterns(module *Module, builtins *Builtins, sourceName, source string, maxPatterns int) (*compiledPatterns, error) {
 	compiler := &patternCompiler{
-		sourceName: sourceName, source: source, maxPatterns: maxPatterns,
+		builtins: builtins, sourceName: sourceName, source: source, maxPatterns: maxPatterns,
 		patterns: &compiledPatterns{
 			regexes:   make(map[string]*regexObject),
 			templates: make(map[string]*pathTemplateObject),
@@ -201,7 +205,8 @@ func (c *patternCompiler) visitExpressions(expressions ...Expression) {
 			c.visitExpressions(node.Object, node.Start, node.End)
 		case *CallExpression:
 			if callee, ok := node.Callee.(*IdentifierExpression); ok &&
-				(callee.Name == "re_compile" || callee.Name == "path_template") {
+				(callee.Name == "re_compile" || callee.Name == "path_template") &&
+				isPatternBuiltin(c.builtins, callee.Name) {
 				c.compilePatternCall(callee.Name, node)
 				continue
 			}

@@ -85,6 +85,7 @@ type functionState struct {
 // mutating unifier state or dereferencing partial types.
 type checker struct {
 	unifier       *Unifier
+	builtins      *Builtins
 	err           error
 	constants     map[string]Type
 	constantNodes []Expression
@@ -97,17 +98,24 @@ type checker struct {
 	current       *functionState
 }
 
-// Check type-checks module using SCC topological inference, deferred overload
-// resolution, exhaustive return checking, and handle entry-point validation.
+// Check type-checks module using DefaultBuiltins, SCC topological inference,
+// deferred overload resolution, exhaustive return checking, and handle
+// entry-point validation.
 func Check(module *Module) (*CheckResult, error) {
+	return CheckWithBuiltins(module, nil)
+}
+
+// CheckWithBuiltins type-checks module against builtins.
+// When builtins is nil, it uses DefaultBuiltins.
+func CheckWithBuiltins(module *Module, builtins *Builtins) (*CheckResult, error) {
 	if module == nil {
 		return nil, &TypeError{Message: "module is nil"}
 	}
 	c := &checker{
-		unifier: NewUnifier(), constants: make(map[string]Type),
-		declarations: make(map[string]*FunctionDeclaration), sccFunctions: make(map[string]*Function),
-		functions: make(map[string]*Scheme), expressions: make(map[Expression]Type),
-		functionNodes: make(map[string][]Expression),
+		unifier: NewUnifier(), builtins: resolveBuiltins(builtins),
+		constants: make(map[string]Type), declarations: make(map[string]*FunctionDeclaration),
+		sccFunctions: make(map[string]*Function), functions: make(map[string]*Scheme),
+		expressions: make(map[Expression]Type), functionNodes: make(map[string][]Expression),
 	}
 	c.checkModule(module)
 	if c.err != nil {
@@ -248,7 +256,7 @@ func (c *checker) checkResolvedNodes(nodes []Expression, allowed map[int]bool) {
 }
 
 func (c *checker) registerTopLevel(name string, span Span, seen map[string]bool) {
-	if isBuiltinName(name) {
+	if c.builtins.hasFunction(name) {
 		c.fail(span, "cannot redefine built-in %q", name)
 	} else if seen[name] {
 		c.fail(span, "duplicate top-level declaration %q", name)
@@ -491,7 +499,7 @@ func (c *checker) bindLocal(name string, valueExpression Expression, valueType, 
 			c.fail(span, "cannot reassign top-level constant %q", name)
 			return
 		}
-		if _, isFunction := c.declarations[name]; isFunction || isBuiltinName(name) {
+		if _, isFunction := c.declarations[name]; isFunction || c.builtins.hasFunction(name) {
 			c.fail(span, "cannot reassign top-level function %q", name)
 			return
 		}
@@ -826,7 +834,7 @@ func (c *checker) inferExpression(expression Expression, locals map[string]local
 		if constantType, ok := c.constants[node.Name]; ok {
 			return constantType
 		}
-		if _, isFunction := c.declarations[node.Name]; isFunction || isBuiltinName(node.Name) {
+		if _, isFunction := c.declarations[node.Name]; isFunction || c.builtins.hasFunction(node.Name) {
 			c.fail(node.Span, "function %q cannot be used as a value", node.Name)
 			return nil
 		}
@@ -958,34 +966,12 @@ func (c *checker) checkCall(node *CallExpression, locals map[string]localSlot) T
 		c.fail(node.Span, "cannot call non-function %q", identifier.Name)
 		return nil
 	}
-	switch identifier.Name {
-	case "len":
-		if len(node.Arguments) != 1 {
-			c.fail(node.Span, "'len' expects 1 argument, got %d", len(node.Arguments))
-			return nil
-		}
-		c.deferConstraint(deferredConstraint{kind: overloadLen, span: node.Span, target: c.checkExpression(node.Arguments[0], locals)})
-		return TypeInt
-	case "re_compile", "path_template":
-		if len(node.Arguments) != 1 {
-			c.fail(node.Span, "%q expects 1 argument, got %d", identifier.Name, len(node.Arguments))
-			return nil
-		}
-		if _, ok := node.Arguments[0].(*StringLiteral); !ok {
-			c.fail(node.Arguments[0].SourceSpan(), "%q requires a string literal argument", identifier.Name)
-			return nil
-		}
-		c.checkExpression(node.Arguments[0], locals)
-		if identifier.Name == "re_compile" {
-			return TypeRegex
-		}
-		return TypePathTemplate
+	if builtin, ok := c.builtins.lookupFunction(identifier.Name); ok {
+		return c.checkBuiltinCall(identifier.Name, builtin, node.Arguments, node.Span, locals)
 	}
 
 	var signature *Function
-	if builtin, ok := builtinFunctions[identifier.Name]; ok {
-		signature = builtin
-	} else if sccFunction, ok := c.sccFunctions[identifier.Name]; ok {
+	if sccFunction, ok := c.sccFunctions[identifier.Name]; ok {
 		signature = sccFunction
 	} else if scheme, ok := c.functions[identifier.Name]; ok {
 		signature = c.unifier.Instantiate(scheme).(*Function)
@@ -996,36 +982,108 @@ func (c *checker) checkCall(node *CallExpression, locals map[string]localSlot) T
 	return c.checkArguments(identifier.Name, signature.Parameters, signature.Return, node.Arguments, node.Span, locals)
 }
 
+func (c *checker) checkBuiltinCall(name string, builtin BuiltinFunction, arguments []Expression, span Span, locals map[string]localSlot) Type {
+	allSignatures := builtin.signatures()
+	if len(allSignatures) == 0 {
+		c.fail(span, "undefined function %q", name)
+		return nil
+	}
+	var matching []*Function
+	for _, signature := range allSignatures {
+		if len(signature.Parameters) == len(arguments) {
+			matching = append(matching, signature)
+		}
+	}
+	if len(matching) == 0 {
+		c.fail(span, "%q expects %d arguments, got %d", name, len(allSignatures[0].Parameters), len(arguments))
+		return nil
+	}
+	if builtin.RequireStringLiteral {
+		if len(arguments) == 0 {
+			c.fail(span, "%q requires a string literal argument", name)
+			return nil
+		}
+		if _, ok := arguments[0].(*StringLiteral); !ok {
+			c.fail(arguments[0].SourceSpan(), "%q requires a string literal argument", name)
+			return nil
+		}
+	}
+	if len(matching) == 1 || len(arguments) == 0 {
+		signature := matching[0]
+		var replacements map[int]Type
+		for i, argument := range arguments {
+			c.expect(argument, instantiateTemplate(c.unifier, signature.Parameters[i], &replacements), locals, fmt.Sprintf("argument %d to %q", i+1, name))
+		}
+		return c.unifier.Normalize(instantiateTemplate(c.unifier, signature.Return, &replacements))
+	}
+	argTypes, argSpans := c.checkArgumentList(arguments, locals)
+	if c.err != nil {
+		return nil
+	}
+	resultType := c.unifier.FreshVariable()
+	c.deferConstraint(deferredConstraint{
+		kind: overloadFunction, name: name, span: span,
+		target: argTypes[0], result: resultType,
+		argTypes: argTypes, argSpans: argSpans, functions: matching,
+	})
+	return resultType
+}
+
 func (c *checker) checkMethodCall(attribute *AttributeExpression, arguments []Expression, span Span, locals map[string]localSlot) Type {
-	if method, ok := uniqueMethods[attribute.Attribute]; ok {
-		c.expect(attribute.Object, method.receiver, locals, fmt.Sprintf("method %q receiver", attribute.Attribute))
-		return c.checkArguments(attribute.Attribute, method.parameters, method.returnType, arguments, span, locals)
+	overloads := c.builtins.lookupMethods(attribute.Attribute)
+	if len(overloads) == 0 {
+		receiverType := c.checkExpression(attribute.Object, locals)
+		if c.err == nil {
+			c.fail(span, "type %s has no method %q", c.unifier.Normalize(receiverType), attribute.Attribute)
+		}
+		return nil
+	}
+	var matching []BuiltinMethod
+	for _, method := range overloads {
+		if len(method.Parameters) == len(arguments) {
+			matching = append(matching, method)
+		}
+	}
+	if len(matching) == 0 {
+		c.fail(span, "method %q expects %d arguments, got %d", attribute.Attribute, len(overloads[0].Parameters), len(arguments))
+		return nil
+	}
+	if len(matching) == 1 {
+		method := matching[0]
+		var replacements map[int]Type
+		c.expect(attribute.Object, instantiateTemplate(c.unifier, method.Receiver, &replacements), locals, fmt.Sprintf("method %q receiver", attribute.Attribute))
+		for i, argument := range arguments {
+			c.expect(argument, instantiateTemplate(c.unifier, method.Parameters[i], &replacements), locals, fmt.Sprintf("argument %d to %q", i+1, attribute.Attribute))
+		}
+		return c.unifier.Normalize(instantiateTemplate(c.unifier, method.Return, &replacements))
 	}
 	receiverType := c.checkExpression(attribute.Object, locals)
 	if c.err != nil {
 		return nil
 	}
-	switch attribute.Attribute {
-	case "get":
-		if len(arguments) != 1 {
-			c.fail(span, "method 'get' expects 1 argument, got %d", len(arguments))
-			return nil
-		}
-		resultType := c.unifier.FreshVariable()
-		c.deferConstraint(deferredConstraint{kind: overloadGet, span: span, target: receiverType, auxiliary: c.checkExpression(arguments[0], locals), result: resultType})
-		return resultType
-	case "match":
-		if len(arguments) != 1 {
-			c.fail(span, "method 'match' expects 1 argument, got %d", len(arguments))
-			return nil
-		}
-		c.expect(arguments[0], TypeString, locals, "method 'match' argument")
-		c.deferConstraint(deferredConstraint{kind: overloadMatch, span: span, target: receiverType})
-		return c.unifier.MakeNullable(TypeMatch)
-	default:
-		c.fail(span, "type %s has no method %q", c.unifier.Normalize(receiverType), attribute.Attribute)
+	argTypes, argSpans := c.checkArgumentList(arguments, locals)
+	if c.err != nil {
 		return nil
 	}
+	resultType := c.unifier.FreshVariable()
+	c.deferConstraint(deferredConstraint{
+		kind: overloadMethod, name: attribute.Attribute, span: span,
+		target: receiverType, result: resultType,
+		argTypes: argTypes, argSpans: argSpans, methods: matching,
+	})
+	return resultType
+}
+
+func (c *checker) checkArgumentList(arguments []Expression, locals map[string]localSlot) ([]Type, []Span) {
+	types := make([]Type, len(arguments))
+	spans := make([]Span, len(arguments))
+	for i, argument := range arguments {
+		types[i] = c.checkExpression(argument, locals)
+		if argument != nil {
+			spans[i] = argument.SourceSpan()
+		}
+	}
+	return types, spans
 }
 
 func (c *checker) checkArguments(name string, parameters []Type, returnType Type, arguments []Expression, span Span, locals map[string]localSlot) Type {

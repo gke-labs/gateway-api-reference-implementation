@@ -14,24 +14,244 @@
 
 package filterlang
 
+import (
+	"fmt"
+	"slices"
+)
+
+// MethodFunction implements a built-in method invoked by the evaluator on receiver.
+type MethodFunction func(budget *Budget, receiver Value, args []Value) (Value, error)
+
+// BuiltinFunction defines a top-level built-in function's static type
+// signature and optional runtime implementation.
+//
+// Set Signature for a single-signature function or Overloads for a function
+// overloaded on its first argument or arity. TypeVariable values inside
+// Signature or Overloads act as per-call generic type parameters. When
+// RequireStringLiteral is true, the checker requires the first argument to be
+// a string literal.
+type BuiltinFunction struct {
+	Signature            *Function
+	Overloads            []*Function
+	RequireStringLiteral bool
+	Eval                 HostFunction
+}
+
+// BuiltinMethod defines a built-in method on a receiver type, pairing its
+// static signature with an optional runtime implementation.
+//
+// TypeVariable values inside Receiver, Parameters, and Return act as per-call
+// generic type parameters. When Eval is nil, the evaluator delegates to
+// HostObject.CallMethod for HostValue receivers.
+type BuiltinMethod struct {
+	Receiver   Type
+	Parameters []Type
+	Return     Type
+	Eval       MethodFunction
+}
+
+// Builtins maps built-in function and method names to their static signatures
+// and runtime implementations.
+//
+// Invariants:
+//   - CheckWithBuiltins and NewEvaluatorWithBuiltins treat a nil Builtins as
+//     DefaultBuiltins and never mutate caller-provided registries.
+//   - NewEvaluatorWithBuiltins clones a non-nil Builtins before returning so
+//     later caller mutations cannot race with concurrent Eval calls.
+type Builtins struct {
+	functions map[string]BuiltinFunction
+	methods   map[string][]BuiltinMethod
+}
+
+// NewBuiltins returns an empty built-in registry.
+func NewBuiltins() *Builtins {
+	return &Builtins{
+		functions: make(map[string]BuiltinFunction),
+		methods:   make(map[string][]BuiltinMethod),
+	}
+}
+
+// DefaultBuiltins returns a mutable copy of the default built-in registry.
+func DefaultBuiltins() *Builtins {
+	return defaultBuiltins.Clone()
+}
+
+// Clone returns a copy of b whose function and method maps can be modified
+// independently of b.
+func (b *Builtins) Clone() *Builtins {
+	cloned := NewBuiltins()
+	if b == nil {
+		return cloned
+	}
+	for name, function := range b.functions {
+		function.Overloads = slices.Clone(function.Overloads)
+		cloned.functions[name] = function
+	}
+	for name, methods := range b.methods {
+		cloned.methods[name] = slices.Clone(methods)
+	}
+	return cloned
+}
+
+// RegisterFunction registers or replaces top-level built-in function name.
+func (b *Builtins) RegisterFunction(name string, function BuiltinFunction) {
+	if b.functions == nil {
+		b.functions = make(map[string]BuiltinFunction)
+	}
+	function.Overloads = slices.Clone(function.Overloads)
+	b.functions[name] = function
+}
+
+// RegisterMethod registers built-in method name for method.Receiver.
+// Re-registering the same name, receiver type, and parameter count replaces
+// the previous entry.
+func (b *Builtins) RegisterMethod(name string, method BuiltinMethod) {
+	if b.methods == nil {
+		b.methods = make(map[string][]BuiltinMethod)
+	}
+	key := receiverTypeKey(method.Receiver)
+	existing := b.methods[name]
+	for i, entry := range existing {
+		if key != "" && receiverTypeKey(entry.Receiver) == key && len(entry.Parameters) == len(method.Parameters) {
+			existing[i] = method
+			return
+		}
+	}
+	b.methods[name] = append(existing, method)
+}
+
+// Function returns the built-in function registered under name.
+func (b *Builtins) Function(name string) (BuiltinFunction, bool) {
+	if b == nil {
+		return BuiltinFunction{}, false
+	}
+	function, ok := b.functions[name]
+	if !ok {
+		return BuiltinFunction{}, false
+	}
+	function.Overloads = slices.Clone(function.Overloads)
+	return function, true
+}
+
+// Methods returns a copy of the built-in method overloads registered under name.
+func (b *Builtins) Methods(name string) []BuiltinMethod {
+	if b == nil {
+		return nil
+	}
+	return slices.Clone(b.methods[name])
+}
+
+func (f BuiltinFunction) signatures() []*Function {
+	if len(f.Overloads) > 0 {
+		return f.Overloads
+	}
+	if f.Signature != nil {
+		return []*Function{f.Signature}
+	}
+	return nil
+}
+
+func resolveBuiltins(builtins *Builtins) *Builtins {
+	if builtins == nil {
+		return defaultBuiltins
+	}
+	return builtins
+}
+
+func (b *Builtins) hasFunction(name string) bool {
+	if b == nil {
+		return false
+	}
+	_, ok := b.functions[name]
+	return ok
+}
+
+func (b *Builtins) lookupFunction(name string) (BuiltinFunction, bool) {
+	if b == nil {
+		return BuiltinFunction{}, false
+	}
+	function, ok := b.functions[name]
+	return function, ok
+}
+
+func (b *Builtins) lookupMethods(name string) []BuiltinMethod {
+	if b == nil {
+		return nil
+	}
+	return b.methods[name]
+}
+
+func (b *Builtins) lookupMethod(receiverType, name string, argCount int) (BuiltinMethod, bool) {
+	if b == nil {
+		return BuiltinMethod{}, false
+	}
+	var fallback BuiltinMethod
+	var hasFallback bool
+	for _, method := range b.methods[name] {
+		if receiverTypeKey(method.Receiver) != receiverType {
+			continue
+		}
+		if len(method.Parameters) == argCount {
+			return method, true
+		}
+		if !hasFallback {
+			fallback, hasFallback = method, true
+		}
+	}
+	return fallback, hasFallback
+}
+
+func receiverTypeKey(target Type) string {
+	switch value := target.(type) {
+	case BasicType:
+		return string(value)
+	case *List:
+		return "list"
+	case *Dict:
+		return "dict"
+	case *Tuple:
+		return "tuple"
+	default:
+		return ""
+	}
+}
+
+func instantiateTemplate(unifier *Unifier, target Type, replacements *map[int]Type) Type {
+	return mapType(target, func(variable *TypeVariable) Type {
+		if *replacements == nil {
+			*replacements = make(map[int]Type)
+		}
+		if fresh, exists := (*replacements)[variable.ID]; exists {
+			return fresh
+		}
+		fresh := unifier.FreshVariable()
+		(*replacements)[variable.ID] = fresh
+		return fresh
+	}, flattenNullable)
+}
+
 type overloadKind int
 
 const (
-	overloadLen overloadKind = iota
-	overloadAdd
+	overloadAdd overloadKind = iota
 	overloadOrder
 	overloadEqual
 	overloadIn
 	overloadSlice
-	overloadGet
-	overloadMatch
 	overloadDictKey
+	overloadFunction
+	overloadMethod
 )
 
 type deferredConstraint struct {
 	kind                      overloadKind
+	name                      string
 	span                      Span
 	target, auxiliary, result Type
+	argTypes                  []Type
+	argSpans                  []Span
+	functions                 []*Function
+	methods                   []BuiltinMethod
 }
 
 var basicTypeNames = map[string]BasicType{
@@ -40,44 +260,10 @@ var basicTypeNames = map[string]BasicType{
 	"Match": TypeMatch, "Action": TypeAction,
 }
 
-var builtinFunctions = map[string]*Function{
-	"url_query_escape":    {Parameters: []Type{TypeString}, Return: TypeString},
-	"url_path_escape":     {Parameters: []Type{TypeString}, Return: TypeString},
-	"url_segments_escape": {Parameters: []Type{TypeString}, Return: TypeString},
-	"html_escape":         {Parameters: []Type{TypeString}, Return: TypeString},
-	"str":                 {Parameters: []Type{TypeInt}, Return: TypeString},
-	"range":               {Parameters: []Type{TypeInt}, Return: &List{Element: TypeInt}},
-	"redirect":            {Parameters: []Type{TypeInt, TypeString}, Return: TypeAction},
-	"respond":             {Parameters: []Type{TypeInt, TypeString, &Nullable{Inner: &Dict{Key: TypeString, Value: TypeString}}}, Return: TypeAction},
-	"next":                {Return: TypeAction},
-}
-
 var requestFields = map[string]Type{
 	"method": TypeString, "scheme": TypeString, "host": TypeString,
 	"path": TypeString, "raw_query": TypeString,
 	"query": &Dict{Key: TypeString, Value: TypeString}, "headers": &Dict{Key: TypeString, Value: TypeString},
-}
-
-type methodSignature struct {
-	receiver   Type
-	parameters []Type
-	returnType Type
-}
-
-var uniqueMethods = map[string]methodSignature{
-	"startswith":   {receiver: TypeString, parameters: []Type{TypeString}, returnType: TypeBool},
-	"endswith":     {receiver: TypeString, parameters: []Type{TypeString}, returnType: TypeBool},
-	"strip_prefix": {receiver: TypeString, parameters: []Type{TypeString}, returnType: &Nullable{Inner: TypeString}},
-	"strip_suffix": {receiver: TypeString, parameters: []Type{TypeString}, returnType: &Nullable{Inner: TypeString}},
-	"lower":        {receiver: TypeString, returnType: TypeString},
-	"split":        {receiver: TypeString, parameters: []Type{TypeString}, returnType: &List{Element: TypeString}},
-	"named":        {receiver: TypeMatch, parameters: []Type{TypeString}, returnType: &Nullable{Inner: TypeString}},
-	"group":        {receiver: TypeMatch, parameters: []Type{TypeInt}, returnType: &Nullable{Inner: TypeString}},
-}
-
-func isBuiltinName(name string) bool {
-	_, ok := builtinFunctions[name]
-	return ok || name == "len" || name == "re_compile" || name == "path_template"
 }
 
 func (c *checker) deferConstraint(constraint deferredConstraint) {
@@ -116,13 +302,7 @@ func (c *checker) resolveConstraint(constraint deferredConstraint) bool {
 		return false
 	}
 	_, isList := target.(*List)
-	_, isDict := target.(*Dict)
 	switch constraint.kind {
-	case overloadLen:
-		if isList || isDict || target == TypeString {
-			return true
-		}
-		c.fail(constraint.span, "'len' requires str, list, or dict, got %s", target)
 	case overloadAdd:
 		if isList || target == TypeInt || target == TypeString {
 			return true
@@ -156,33 +336,57 @@ func (c *checker) resolveConstraint(constraint deferredConstraint) bool {
 			return true
 		}
 		c.fail(constraint.span, "slicing requires str or list, got %s", target)
-	case overloadGet:
-		var expectedKey, elementType Type
-		switch container := target.(type) {
-		case *List:
-			expectedKey, elementType = TypeInt, container.Element
-		case *Dict:
-			expectedKey, elementType = container.Key, container.Value
-		default:
-			c.fail(constraint.span, "method 'get' requires list or dict, got %s", target)
-			return false
-		}
-		c.assign(constraint.span, constraint.auxiliary, expectedKey, "method 'get' key mismatch")
-		c.unify(constraint.span, constraint.result, c.unifier.MakeNullable(elementType), "method 'get' result")
-		return c.err == nil
-	case overloadMatch:
-		if target == TypeRegex || target == TypePathTemplate {
-			return true
-		}
-		c.fail(constraint.span, "method 'match' requires Regex or PathTemplate, got %s", target)
 	case overloadDictKey:
 		if target == TypeString || target == TypeInt {
 			return true
 		}
 		c.fail(constraint.span, "dict key type must be str or int, got %s", target)
+	case overloadFunction:
+		return c.resolveOverloadedFunction(constraint, target)
+	case overloadMethod:
+		return c.resolveOverloadedMethod(constraint, target)
 	default:
 		c.fail(constraint.span, "unknown overload constraint")
 	}
+	return false
+}
+
+func (c *checker) resolveOverloadedFunction(constraint deferredConstraint, target Type) bool {
+	key := receiverTypeKey(target)
+	for _, signature := range constraint.functions {
+		if key == "" || len(signature.Parameters) == 0 || receiverTypeKey(signature.Parameters[0]) != key {
+			continue
+		}
+		var replacements map[int]Type
+		for i, argType := range constraint.argTypes {
+			expected := instantiateTemplate(c.unifier, signature.Parameters[i], &replacements)
+			c.assign(constraint.argSpans[i], argType, expected, fmt.Sprintf("argument %d to %q", i+1, constraint.name))
+		}
+		returnType := c.unifier.Normalize(instantiateTemplate(c.unifier, signature.Return, &replacements))
+		c.unify(constraint.span, constraint.result, returnType, fmt.Sprintf("%q result", constraint.name))
+		return c.err == nil
+	}
+	c.fail(constraint.span, "%q does not support %s", constraint.name, target)
+	return false
+}
+
+func (c *checker) resolveOverloadedMethod(constraint deferredConstraint, target Type) bool {
+	key := receiverTypeKey(target)
+	for _, method := range constraint.methods {
+		if key == "" || receiverTypeKey(method.Receiver) != key {
+			continue
+		}
+		var replacements map[int]Type
+		c.assign(constraint.span, target, instantiateTemplate(c.unifier, method.Receiver, &replacements), fmt.Sprintf("method %q receiver", constraint.name))
+		for i, argType := range constraint.argTypes {
+			expected := instantiateTemplate(c.unifier, method.Parameters[i], &replacements)
+			c.assign(constraint.argSpans[i], argType, expected, fmt.Sprintf("argument %d to method %q", i+1, constraint.name))
+		}
+		returnType := c.unifier.Normalize(instantiateTemplate(c.unifier, method.Return, &replacements))
+		c.unify(constraint.span, constraint.result, returnType, fmt.Sprintf("method %q result", constraint.name))
+		return c.err == nil
+	}
+	c.fail(constraint.span, "type %s has no method %q", target, constraint.name)
 	return false
 }
 

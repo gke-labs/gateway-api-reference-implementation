@@ -17,7 +17,6 @@ package filterlang
 import (
 	"errors"
 	"fmt"
-	"html"
 	"maps"
 	"net"
 	"net/http"
@@ -246,18 +245,20 @@ func (a *actionObject) toAction() Action {
 	return cloned
 }
 
-func buildHostFunctions(patterns *compiledPatterns) map[string]HostFunction {
-	return map[string]HostFunction{
-		"url_query_escape":    makeEscapeFunction("url_query_escape", url.QueryEscape),
-		"url_path_escape":     makeEscapeFunction("url_path_escape", url.PathEscape),
-		"url_segments_escape": makeEscapeFunction("url_segments_escape", escapeURLSegments),
-		"html_escape":         makeEscapeFunction("html_escape", html.EscapeString),
-		"redirect":            evalRedirect,
-		"respond":             evalRespond,
-		"next":                evalNext,
-		"re_compile":          makePatternLookup("re_compile", patterns.regexes),
-		"path_template":       makePatternLookup("path_template", patterns.templates),
+func buildPatternHostFunctions(patterns *compiledPatterns, builtins *Builtins) map[string]HostFunction {
+	hostFunctions := make(map[string]HostFunction, 2)
+	if isPatternBuiltin(builtins, "re_compile") {
+		hostFunctions["re_compile"] = makePatternLookup("re_compile", patterns.regexes)
 	}
+	if isPatternBuiltin(builtins, "path_template") {
+		hostFunctions["path_template"] = makePatternLookup("path_template", patterns.templates)
+	}
+	return hostFunctions
+}
+
+func isPatternBuiltin(builtins *Builtins, name string) bool {
+	function, ok := builtins.lookupFunction(name)
+	return ok && function.RequireStringLiteral && function.Eval == nil
 }
 
 func makePatternLookup[T HostObject](name string, table map[string]T) HostFunction {
