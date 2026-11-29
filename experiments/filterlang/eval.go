@@ -29,24 +29,38 @@ type HostFunction func(budget *Budget, args []Value) (Value, error)
 
 // Evaluator executes a compiled filterlang Module with immutable constants.
 //
-// Invariant: after NewEvaluator returns, constants, functions, and hostFunctions
-// are read-only, so concurrent Call invocations need no locks.
+// Invariant: after NewEvaluator or NewEvaluatorWithBuiltins returns, constants,
+// functions, hostFunctions, and builtins are read-only, so concurrent Call
+// invocations need no locks.
 type Evaluator struct {
 	constants     map[string]Value
 	functions     map[string]*FunctionDeclaration
 	hostFunctions map[string]HostFunction
+	builtins      *Builtins
 }
 
-// NewEvaluator registers functions from module and evaluates top-level
-// constants in declaration order under limits.
+// NewEvaluator registers functions from module using DefaultBuiltins and
+// evaluates top-level constants in declaration order under limits.
 func NewEvaluator(module *Module, hostFunctions map[string]HostFunction, limits InitLimits) (*Evaluator, error) {
+	return NewEvaluatorWithBuiltins(module, nil, hostFunctions, limits)
+}
+
+// NewEvaluatorWithBuiltins registers functions from module using builtins and
+// evaluates top-level constants in declaration order under limits.
+// When builtins is nil, it uses DefaultBuiltins.
+func NewEvaluatorWithBuiltins(module *Module, builtins *Builtins, hostFunctions map[string]HostFunction, limits InitLimits) (*Evaluator, error) {
 	if module == nil {
 		return nil, errors.New("module must not be nil")
+	}
+	resolvedBuiltins := defaultBuiltins
+	if builtins != nil {
+		resolvedBuiltins = builtins.Clone()
 	}
 	evaluator := &Evaluator{
 		constants:     make(map[string]Value),
 		functions:     make(map[string]*FunctionDeclaration),
 		hostFunctions: maps.Clone(hostFunctions),
+		builtins:      resolvedBuiltins,
 	}
 	for _, declaration := range module.Declarations {
 		if function, ok := declaration.(*FunctionDeclaration); ok {
@@ -777,7 +791,22 @@ func (s *evalState) evalCall(node *CallExpression, locals map[string]Value) (Val
 		if hostFunction, ok := s.evaluator.hostFunctions[callee.Name]; ok {
 			return hostFunction(s.budget, args)
 		}
-		return s.evalBuiltin(callee.Name, args)
+		if builtin, ok := s.evaluator.builtins.lookupFunction(callee.Name); ok && builtin.Eval != nil {
+			if signatures := builtin.signatures(); len(signatures) > 0 {
+				matchedArity := false
+				for _, signature := range signatures {
+					if len(signature.Parameters) == len(args) {
+						matchedArity = true
+						break
+					}
+				}
+				if !matchedArity {
+					return nil, fmt.Errorf("%s expects %d arguments, got %d", callee.Name, len(signatures[0].Parameters), len(args))
+				}
+			}
+			return builtin.Eval(s.budget, args)
+		}
+		return nil, fmt.Errorf("undefined function %q", callee.Name)
 	case *AttributeExpression:
 		receiver, err := s.evalExpression(callee.Object, locals)
 		if err != nil {
@@ -791,6 +820,34 @@ func (s *evalState) evalCall(node *CallExpression, locals map[string]Value) (Val
 	default:
 		return nil, errors.New("expression is not callable")
 	}
+}
+
+func (s *evalState) evalMethod(receiver Value, method string, args []Value) (Value, error) {
+	if receiver == nil {
+		return nil, fmt.Errorf("type %s has no method %q", valueTypeName(receiver), method)
+	}
+	if entry, found, arityMismatch := s.evaluator.builtins.lookupMethod(receiver.TypeName(), method, len(args)); found {
+		if arityMismatch {
+			return nil, fmt.Errorf("%s.%s expects %d arguments, got %d", receiver.TypeName(), method, len(entry.Parameters), len(args))
+		}
+		if entry.Eval != nil {
+			return entry.Eval(s.budget, receiver, args)
+		}
+	}
+	if hostValue, ok := receiver.(HostValue); ok {
+		if hostValue.Object == nil {
+			return nil, fmt.Errorf("host has no method %q", method)
+		}
+		result, found, err := hostValue.Object.CallMethod(s.budget, method, args)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, fmt.Errorf("type %s has no method %q", hostValue.TypeName(), method)
+		}
+		return result, nil
+	}
+	return nil, fmt.Errorf("type %s has no method %q", valueTypeName(receiver), method)
 }
 
 func (s *evalState) evalArguments(expressions []Expression, locals map[string]Value) ([]Value, error) {

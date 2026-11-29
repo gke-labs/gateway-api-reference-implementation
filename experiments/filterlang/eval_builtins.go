@@ -17,173 +17,257 @@ package filterlang
 import (
 	"errors"
 	"fmt"
+	"html"
+	"net/url"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
-func (s *evalState) evalBuiltin(name string, args []Value) (Value, error) {
-	if name != "len" && name != "str" && name != "range" {
-		return nil, fmt.Errorf("undefined function %q", name)
+var defaultBuiltins = buildDefaultBuiltins()
+
+func buildDefaultBuiltins() *Builtins {
+	builtins := NewBuiltins()
+	element, key, value := &TypeVariable{ID: 0}, &TypeVariable{ID: 0}, &TypeVariable{ID: 1}
+	nullableString := &Nullable{Inner: TypeString}
+	nullableMatch := &Nullable{Inner: TypeMatch}
+	stringList := &List{Element: TypeString}
+	optionalHeaders := &Nullable{Inner: &Dict{Key: TypeString, Value: TypeString}}
+
+	defaultFunctions := map[string]BuiltinFunction{
+		"len": {
+			Overloads: []*Function{
+				{Parameters: []Type{TypeString}, Return: TypeInt},
+				{Parameters: []Type{&List{Element: element}}, Return: TypeInt},
+				{Parameters: []Type{&Dict{Key: key, Value: value}}, Return: TypeInt},
+			},
+			Eval: evalLen,
+		},
+		"str":                 {Signature: &Function{Parameters: []Type{TypeInt}, Return: TypeString}, Eval: evalStr},
+		"range":               {Signature: &Function{Parameters: []Type{TypeInt}, Return: &List{Element: TypeInt}}, Eval: evalRange},
+		"url_query_escape":    {Signature: &Function{Parameters: []Type{TypeString}, Return: TypeString}, Eval: makeEscapeFunction("url_query_escape", url.QueryEscape)},
+		"url_path_escape":     {Signature: &Function{Parameters: []Type{TypeString}, Return: TypeString}, Eval: makeEscapeFunction("url_path_escape", url.PathEscape)},
+		"url_segments_escape": {Signature: &Function{Parameters: []Type{TypeString}, Return: TypeString}, Eval: makeEscapeFunction("url_segments_escape", escapeURLSegments)},
+		"html_escape":         {Signature: &Function{Parameters: []Type{TypeString}, Return: TypeString}, Eval: makeEscapeFunction("html_escape", html.EscapeString)},
+		"redirect":            {Signature: &Function{Parameters: []Type{TypeInt, TypeString}, Return: TypeAction}, Eval: evalRedirect},
+		"respond":             {Signature: &Function{Parameters: []Type{TypeInt, TypeString, optionalHeaders}, Return: TypeAction}, Eval: evalRespond},
+		"next":                {Signature: &Function{Return: TypeAction}, Eval: evalNext},
+		"re_compile":          {Signature: &Function{Parameters: []Type{TypeString}, Return: TypeRegex}, RequireStringLiteral: true},
+		"path_template":       {Signature: &Function{Parameters: []Type{TypeString}, Return: TypePathTemplate}, RequireStringLiteral: true},
 	}
-	if len(args) != 1 {
-		return nil, fmt.Errorf("%s expects 1 argument, got %d", name, len(args))
+	for name, function := range defaultFunctions {
+		builtins.RegisterFunction(name, function)
 	}
-	switch name {
-	case "len":
-		switch target := args[0].(type) {
-		case StringValue:
-			return IntValue(utf8.RuneCountInString(string(target))), nil
-		case *ListValue:
-			return IntValue(len(target.elements)), nil
-		case *DictValue:
-			return IntValue(len(target.items)), nil
-		default:
-			return nil, fmt.Errorf("len does not support %s", valueTypeName(args[0]))
-		}
-	case "str":
-		number, ok := args[0].(IntValue)
-		if !ok {
-			return nil, fmt.Errorf("str expects int, got %s", valueTypeName(args[0]))
-		}
-		formatted := strconv.FormatInt(int64(number), 10)
-		if err := s.budget.AllocString(len(formatted)); err != nil {
-			return nil, err
-		}
-		return StringValue(formatted), nil
-	default:
-		stop, ok := args[0].(IntValue)
-		if !ok {
-			return nil, fmt.Errorf("range expects int, got %s", valueTypeName(args[0]))
-		}
-		if stop <= 0 {
-			if err := s.budget.AllocList(0); err != nil {
-				return nil, err
-			}
-			return &ListValue{}, nil
-		}
-		if int64(stop) > int64(s.budget.maxRangeLen) {
-			return nil, fmt.Errorf("%w: range length %d exceeds limit of %d", ErrBudgetExceeded, stop, s.budget.maxRangeLen)
-		}
-		count := int(stop)
-		if err := s.budget.AllocList(count); err != nil {
-			return nil, err
-		}
-		elements := make([]Value, count)
-		for i := range count {
-			elements[i] = IntValue(i)
-		}
-		return &ListValue{elements: elements}, nil
+
+	defaultMethods := []struct {
+		name   string
+		method BuiltinMethod
+	}{
+		{"startswith", BuiltinMethod{Receiver: TypeString, Parameters: []Type{TypeString}, Return: TypeBool, Eval: evalStringStartsWith}},
+		{"endswith", BuiltinMethod{Receiver: TypeString, Parameters: []Type{TypeString}, Return: TypeBool, Eval: evalStringEndsWith}},
+		{"strip_prefix", BuiltinMethod{Receiver: TypeString, Parameters: []Type{TypeString}, Return: nullableString, Eval: evalStringStripPrefix}},
+		{"strip_suffix", BuiltinMethod{Receiver: TypeString, Parameters: []Type{TypeString}, Return: nullableString, Eval: evalStringStripSuffix}},
+		{"lower", BuiltinMethod{Receiver: TypeString, Return: TypeString, Eval: evalStringLower}},
+		{"split", BuiltinMethod{Receiver: TypeString, Parameters: []Type{TypeString}, Return: stringList, Eval: evalStringSplit}},
+		{"get", BuiltinMethod{Receiver: &List{Element: element}, Parameters: []Type{TypeInt}, Return: &Nullable{Inner: element}, Eval: evalListGet}},
+		{"get", BuiltinMethod{Receiver: &Dict{Key: key, Value: value}, Parameters: []Type{key}, Return: &Nullable{Inner: value}, Eval: evalDictGet}},
+		{"match", BuiltinMethod{Receiver: TypeRegex, Parameters: []Type{TypeString}, Return: nullableMatch}},
+		{"match", BuiltinMethod{Receiver: TypePathTemplate, Parameters: []Type{TypeString}, Return: nullableMatch}},
+		{"named", BuiltinMethod{Receiver: TypeMatch, Parameters: []Type{TypeString}, Return: nullableString}},
+		{"group", BuiltinMethod{Receiver: TypeMatch, Parameters: []Type{TypeInt}, Return: nullableString}},
 	}
+	for _, entry := range defaultMethods {
+		builtins.RegisterMethod(entry.name, entry.method)
+	}
+	return builtins
 }
 
-func (s *evalState) evalMethod(receiver Value, method string, args []Value) (Value, error) {
-	switch target := receiver.(type) {
+func evalLen(_ *Budget, args []Value) (Value, error) {
+	if len(args) != 1 {
+		return nil, fmt.Errorf("len expects 1 argument, got %d", len(args))
+	}
+	switch target := args[0].(type) {
 	case StringValue:
-		return s.evalStringMethod(string(target), method, args)
+		return IntValue(utf8.RuneCountInString(string(target))), nil
 	case *ListValue:
-		if method != "get" || len(args) != 1 {
-			return nil, fmt.Errorf("invalid call list.%s with %d arguments", method, len(args))
-		}
-		index, ok := args[0].(IntValue)
-		if !ok {
-			return nil, fmt.Errorf("list.get expects int, got %s", valueTypeName(args[0]))
-		}
-		if index < 0 || int64(index) >= int64(len(target.elements)) {
-			return None, nil
-		}
-		return target.elements[index], nil
+		return IntValue(len(target.elements)), nil
 	case *DictValue:
-		if method != "get" || len(args) != 1 {
-			return nil, fmt.Errorf("invalid call dict.%s with %d arguments", method, len(args))
-		}
-		if !isDictKey(args[0]) {
-			return nil, fmt.Errorf("dict key must be str or int, got %s", valueTypeName(args[0]))
-		}
-		if value, found := target.Get(args[0]); found {
-			return value, nil
-		}
-		return None, nil
-	case HostValue:
-		if target.Object == nil {
-			return nil, fmt.Errorf("host has no method %q", method)
-		}
-		result, found, err := target.Object.CallMethod(s.budget, method, args)
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			return nil, fmt.Errorf("type %s has no method %q", target.TypeName(), method)
-		}
-		return result, nil
+		return IntValue(len(target.items)), nil
 	default:
-		return nil, fmt.Errorf("type %s has no method %q", valueTypeName(receiver), method)
+		return nil, fmt.Errorf("len does not support %s", valueTypeName(args[0]))
 	}
 }
 
-func (s *evalState) evalStringMethod(text, method string, args []Value) (Value, error) {
-	if method == "lower" {
-		if len(args) != 0 {
-			return nil, fmt.Errorf("str.lower expects 0 arguments, got %d", len(args))
-		}
-		if err := s.budget.CheckStringBytes(len(text)); err != nil {
+func evalStr(budget *Budget, args []Value) (Value, error) {
+	if len(args) != 1 {
+		return nil, fmt.Errorf("str expects 1 argument, got %d", len(args))
+	}
+	number, ok := args[0].(IntValue)
+	if !ok {
+		return nil, fmt.Errorf("str expects int, got %s", valueTypeName(args[0]))
+	}
+	formatted := strconv.FormatInt(int64(number), 10)
+	if err := budget.AllocString(len(formatted)); err != nil {
+		return nil, err
+	}
+	return StringValue(formatted), nil
+}
+
+func evalRange(budget *Budget, args []Value) (Value, error) {
+	if len(args) != 1 {
+		return nil, fmt.Errorf("range expects 1 argument, got %d", len(args))
+	}
+	stop, ok := args[0].(IntValue)
+	if !ok {
+		return nil, fmt.Errorf("range expects int, got %s", valueTypeName(args[0]))
+	}
+	if stop <= 0 {
+		if err := budget.AllocList(0); err != nil {
 			return nil, err
 		}
-		if err := s.budget.ChargeScanBytes(len(text)); err != nil {
-			return nil, err
-		}
-		if len(text) > s.budget.maxAllocBytes-s.budget.allocBytesUsed {
-			return nil, fmt.Errorf("%w: allocation limit of %d bytes exceeded", ErrBudgetExceeded, s.budget.maxAllocBytes)
-		}
-		lowered := strings.ToLower(text)
-		if err := s.budget.AllocString(len(lowered)); err != nil {
-			return nil, err
-		}
-		return StringValue(lowered), nil
+		return &ListValue{}, nil
+	}
+	if int64(stop) > int64(budget.maxRangeLen) {
+		return nil, fmt.Errorf("%w: range length %d exceeds limit of %d", ErrBudgetExceeded, stop, budget.maxRangeLen)
+	}
+	count := int(stop)
+	if err := budget.AllocList(count); err != nil {
+		return nil, err
+	}
+	elements := make([]Value, count)
+	for i := range count {
+		elements[i] = IntValue(i)
+	}
+	return &ListValue{elements: elements}, nil
+}
+
+func evalListGet(_ *Budget, receiver Value, args []Value) (Value, error) {
+	target, ok := receiver.(*ListValue)
+	if !ok {
+		return nil, fmt.Errorf("list.get expects list receiver, got %s", valueTypeName(receiver))
 	}
 	if len(args) != 1 {
-		return nil, fmt.Errorf("str.%s expects 1 argument, got %d", method, len(args))
+		return nil, fmt.Errorf("invalid call list.get with %d arguments", len(args))
 	}
-	argument, ok := args[0].(StringValue)
+	index, ok := args[0].(IntValue)
 	if !ok {
-		return nil, fmt.Errorf("str.%s expects str, got %s", method, valueTypeName(args[0]))
+		return nil, fmt.Errorf("list.get expects int, got %s", valueTypeName(args[0]))
 	}
-	operand := string(argument)
-	switch method {
-	case "startswith":
-		return BoolValue(strings.HasPrefix(text, operand)), nil
-	case "endswith":
-		return BoolValue(strings.HasSuffix(text, operand)), nil
-	case "strip_prefix":
-		after, found := strings.CutPrefix(text, operand)
-		if !found {
-			return None, nil
-		}
-		if err := s.budget.AllocString(len(after)); err != nil {
-			return nil, err
-		}
-		return StringValue(after), nil
-	case "strip_suffix":
-		before, found := strings.CutSuffix(text, operand)
-		if !found {
-			return None, nil
-		}
-		if err := s.budget.AllocString(len(before)); err != nil {
-			return nil, err
-		}
-		return StringValue(before), nil
-	case "split":
-		return s.evalStringSplit(text, operand)
-	default:
-		return nil, fmt.Errorf("str has no method %q", method)
+	if index < 0 || int64(index) >= int64(len(target.elements)) {
+		return None, nil
 	}
+	return target.elements[index], nil
 }
 
-func (s *evalState) evalStringSplit(text, separator string) (Value, error) {
+func evalDictGet(_ *Budget, receiver Value, args []Value) (Value, error) {
+	target, ok := receiver.(*DictValue)
+	if !ok {
+		return nil, fmt.Errorf("dict.get expects dict receiver, got %s", valueTypeName(receiver))
+	}
+	if len(args) != 1 {
+		return nil, fmt.Errorf("invalid call dict.get with %d arguments", len(args))
+	}
+	if !isDictKey(args[0]) {
+		return nil, fmt.Errorf("dict key must be str or int, got %s", valueTypeName(args[0]))
+	}
+	if value, found := target.Get(args[0]); found {
+		return value, nil
+	}
+	return None, nil
+}
+
+func stringReceiverAndArgument(method string, receiver Value, args []Value) (string, string, error) {
+	text, ok := receiver.(StringValue)
+	if !ok {
+		return "", "", fmt.Errorf("str.%s expects str receiver, got %s", method, valueTypeName(receiver))
+	}
+	operand, err := singleStringArgument("str."+method, args)
+	if err != nil {
+		return "", "", err
+	}
+	return string(text), operand, nil
+}
+
+func evalStringLower(budget *Budget, receiver Value, args []Value) (Value, error) {
+	textValue, ok := receiver.(StringValue)
+	if !ok {
+		return nil, fmt.Errorf("str.lower expects str receiver, got %s", valueTypeName(receiver))
+	}
+	if len(args) != 0 {
+		return nil, fmt.Errorf("str.lower expects 0 arguments, got %d", len(args))
+	}
+	text := string(textValue)
+	if err := budget.CheckStringBytes(len(text)); err != nil {
+		return nil, err
+	}
+	if err := budget.ChargeScanBytes(len(text)); err != nil {
+		return nil, err
+	}
+	if len(text) > budget.maxAllocBytes-budget.allocBytesUsed {
+		return nil, fmt.Errorf("%w: allocation limit of %d bytes exceeded", ErrBudgetExceeded, budget.maxAllocBytes)
+	}
+	lowered := strings.ToLower(text)
+	if err := budget.AllocString(len(lowered)); err != nil {
+		return nil, err
+	}
+	return StringValue(lowered), nil
+}
+
+func evalStringStartsWith(_ *Budget, receiver Value, args []Value) (Value, error) {
+	text, prefix, err := stringReceiverAndArgument("startswith", receiver, args)
+	if err != nil {
+		return nil, err
+	}
+	return BoolValue(strings.HasPrefix(text, prefix)), nil
+}
+
+func evalStringEndsWith(_ *Budget, receiver Value, args []Value) (Value, error) {
+	text, suffix, err := stringReceiverAndArgument("endswith", receiver, args)
+	if err != nil {
+		return nil, err
+	}
+	return BoolValue(strings.HasSuffix(text, suffix)), nil
+}
+
+func evalStringStripPrefix(budget *Budget, receiver Value, args []Value) (Value, error) {
+	text, prefix, err := stringReceiverAndArgument("strip_prefix", receiver, args)
+	if err != nil {
+		return nil, err
+	}
+	after, found := strings.CutPrefix(text, prefix)
+	if !found {
+		return None, nil
+	}
+	if err := budget.AllocString(len(after)); err != nil {
+		return nil, err
+	}
+	return StringValue(after), nil
+}
+
+func evalStringStripSuffix(budget *Budget, receiver Value, args []Value) (Value, error) {
+	text, suffix, err := stringReceiverAndArgument("strip_suffix", receiver, args)
+	if err != nil {
+		return nil, err
+	}
+	before, found := strings.CutSuffix(text, suffix)
+	if !found {
+		return None, nil
+	}
+	if err := budget.AllocString(len(before)); err != nil {
+		return nil, err
+	}
+	return StringValue(before), nil
+}
+
+func evalStringSplit(budget *Budget, receiver Value, args []Value) (Value, error) {
+	text, separator, err := stringReceiverAndArgument("split", receiver, args)
+	if err != nil {
+		return nil, err
+	}
 	if separator == "" {
 		return nil, errors.New("str.split separator must not be empty")
 	}
-	if err := s.budget.ChargeScanBytes(len(text)); err != nil {
+	if err := budget.ChargeScanBytes(len(text)); err != nil {
 		return nil, err
 	}
 	count := 1
@@ -193,12 +277,12 @@ func (s *evalState) evalStringSplit(text, separator string) (Value, error) {
 			break
 		}
 		count++
-		if err := s.budget.checkCollectionLen(count); err != nil {
+		if err := budget.checkCollectionLen(count); err != nil {
 			return nil, err
 		}
 		remaining = remaining[position+len(separator):]
 	}
-	if err := s.budget.AllocList(count); err != nil {
+	if err := budget.AllocList(count); err != nil {
 		return nil, err
 	}
 	parts := strings.SplitN(text, separator, count)
