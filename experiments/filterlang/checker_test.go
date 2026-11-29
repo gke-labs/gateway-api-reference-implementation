@@ -207,8 +207,8 @@ func TestCheckSCCLetPolymorphism(t *testing.T) {
 				returnStatement(call(identifier("redirect"), intLiteral(302), identifier("pickedString"))),
 			),
 			ifThen(
-				binary(filterlang.BinaryOr, binary(filterlang.BinaryIsNot, identifier("first"), noneLiteral()), binary(filterlang.BinaryIsNot, identifier("second"), noneLiteral())),
-				returnStatement(call(identifier("next"))),
+				binary(filterlang.BinaryGreater, identifier("second"), intLiteral(0)),
+				returnStatement(call(identifier("redirect"), intLiteral(302), identifier("first"))),
 			),
 			returnStatement(call(identifier("next"))),
 		),
@@ -237,8 +237,8 @@ func TestCheckSCCLetPolymorphism(t *testing.T) {
 		t.Fatalf("unwrap_or quantified variables = %+v, want 1 non-nullable variable", result.Functions["unwrap_or"].Variables)
 	}
 	for expression, want := range map[filterlang.Expression]string{
-		stringCall:   "str | None",
-		intCall:      "int | None",
+		stringCall:   "str",
+		intCall:      "int",
 		chooseString: "str",
 		chooseInt:    "int",
 	} {
@@ -378,8 +378,8 @@ func TestCheckExplicitAnnotations(t *testing.T) {
 		&filterlang.AssignStatement{Targets: []string{"maybe"}, Type: &filterlang.NullableType{Inner: namedType("str")}, Value: noneLiteral()},
 		assign("maybe", attribute(identifier("request"), "path")),
 		ifThen(
-			binary(filterlang.BinaryAnd, binary(filterlang.BinaryEqual, call(identifier("len"), identifier("items")), intLiteral(0)), binary(filterlang.BinaryIsNot, identifier("maybe"), noneLiteral())),
-			returnStatement(call(identifier("respond"), intLiteral(200), stringLiteral("ok"), identifier("EMPTY_HEADERS"))),
+			binary(filterlang.BinaryEqual, call(identifier("len"), identifier("items")), intLiteral(0)),
+			returnStatement(call(identifier("respond"), intLiteral(200), identifier("maybe"), identifier("EMPTY_HEADERS"))),
 		),
 		returnStatement(call(identifier("respond"), intLiteral(200), stringLiteral("ok"), identifier("OPTIONAL_HEADERS"))),
 	)
