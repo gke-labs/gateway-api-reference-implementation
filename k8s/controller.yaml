@@ -35,19 +35,9 @@ rules:
 - apiGroups: ["gateway.networking.k8s.io"]
   resources: ["gateways/status", "gatewayclasses/status", "httproutes/status", "backendtlspolicies/status", "listenersets/status", "tlsroutes/status", "grpcroutes/status", "tcproutes/status", "udproutes/status"]
   verbs: ["update", "patch"]
+# Read-only CRD metadata access for Gateway API version checks and ext-proc extension discovery.
 - apiGroups: ["apiextensions.k8s.io"]
   resources: ["customresourcedefinitions"]
-  resourceNames:
-  - "gatewayclasses.gateway.networking.k8s.io"
-  - "gateways.gateway.networking.k8s.io"
-  - "httproutes.gateway.networking.k8s.io"
-  - "tlsroutes.gateway.networking.k8s.io"
-  - "grpcroutes.gateway.networking.k8s.io"
-  - "tcproutes.gateway.networking.k8s.io"
-  - "udproutes.gateway.networking.k8s.io"
-  - "backendtlspolicies.gateway.networking.k8s.io"
-  - "listenersets.gateway.networking.k8s.io"
-  - "referencegrants.gateway.networking.k8s.io"
   verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

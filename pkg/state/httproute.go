@@ -52,10 +52,22 @@ func (s *HTTPRouteState) Compile(
 	configMaps map[types.NamespacedName]*corev1.ConfigMap,
 	refValidator ReferenceGrantValidator,
 ) *InternalHTTPRoute {
+	return s.CompileWithExtProc(services, backendTLSPolicies, configMaps, refValidator, nil)
+}
+
+// CompileWithExtProc compiles the HTTPRoute into an InternalHTTPRoute, including
+// resolving rule-level ExtensionRef filters against discovered CRD ext-proc annotations.
+func (s *HTTPRouteState) CompileWithExtProc(
+	services map[types.NamespacedName]*corev1.Service,
+	backendTLSPolicies *CompiledBackendTLSPolicies,
+	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	refValidator ReferenceGrantValidator,
+	extProcServices map[schema.GroupKind]string,
+) *InternalHTTPRoute {
 	if s.HTTPRoute == nil {
 		return nil
 	}
-	s.Internal = CompileHTTPRoute(s.HTTPRoute, services, backendTLSPolicies, configMaps, refValidator)
+	s.Internal = CompileHTTPRouteWithExtProc(s.HTTPRoute, services, backendTLSPolicies, configMaps, refValidator, extProcServices)
 	return s.Internal
 }
 
@@ -66,6 +78,19 @@ func CompileHTTPRoute(
 	backendTLSPolicies *CompiledBackendTLSPolicies,
 	configMaps map[types.NamespacedName]*corev1.ConfigMap,
 	refValidator ReferenceGrantValidator,
+) *InternalHTTPRoute {
+	return CompileHTTPRouteWithExtProc(route, services, backendTLSPolicies, configMaps, refValidator, nil)
+}
+
+// CompileHTTPRouteWithExtProc parses and compiles an HTTPRoute object into an
+// InternalHTTPRoute using the discovered CRD ext-proc service annotations.
+func CompileHTTPRouteWithExtProc(
+	route *gatewayv1.HTTPRoute,
+	services map[types.NamespacedName]*corev1.Service,
+	backendTLSPolicies *CompiledBackendTLSPolicies,
+	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	refValidator ReferenceGrantValidator,
+	extProcServices map[schema.GroupKind]string,
 ) *InternalHTTPRoute {
 	if route == nil {
 		return nil
@@ -109,9 +134,14 @@ func CompileHTTPRoute(
 		}
 
 		// 1. Process rule filters
+		var hasRequestRedirect bool
+		var hasExtensionRef bool
+		var pendingExtRefs []*gatewayv1.LocalObjectReference
+
 		for _, filter := range rule.Filters {
 			switch filter.Type {
 			case gatewayv1.HTTPRouteFilterRequestRedirect:
+				hasRequestRedirect = true
 				r := filter.RequestRedirect
 				if r == nil {
 					continue
@@ -183,9 +213,46 @@ func CompileHTTPRoute(
 					}
 				}
 
+			case gatewayv1.HTTPRouteFilterExtensionRef:
+				hasExtensionRef = true
+				if filter.ExtensionRef == nil || filter.ExtensionRef.Kind == "" || filter.ExtensionRef.Name == "" {
+					msg := "ExtensionRef filter must specify non-empty extensionRef, kind, and name"
+					routeErrors = append(routeErrors, recordRuleValidationError(&iRule, msg))
+					continue
+				}
+				pendingExtRefs = append(pendingExtRefs, filter.ExtensionRef)
+
 			default:
 				msg := fmt.Sprintf("unsupported filter type: %s", filter.Type)
 				routeErrors = append(routeErrors, recordRuleValidationError(&iRule, msg))
+			}
+		}
+
+		if hasExtensionRef && hasRequestRedirect {
+			incompatErr := &ConditionError{
+				Type:    string(gatewayv1.RouteConditionAccepted),
+				Reason:  string(gatewayv1.RouteReasonIncompatibleFilters),
+				Message: "ExtensionRef filter cannot be combined with RequestRedirect filter in the same rule",
+			}
+			routeErrors = append(routeErrors, incompatErr)
+			recordRuleError(&iRule, incompatErr)
+		} else {
+			for _, extRef := range pendingExtRefs {
+				compiledExtRef, refErr := resolveExtensionRef(
+					route,
+					rule.Name,
+					extRef,
+					extProcServices,
+					services,
+					backendTLSPolicies,
+					configMaps,
+				)
+				if refErr != nil {
+					routeErrors = append(routeErrors, refErr)
+					recordRuleError(&iRule, refErr)
+					break
+				}
+				iRule.ExtensionRefs = append(iRule.ExtensionRefs, *compiledExtRef)
 			}
 		}
 
@@ -348,6 +415,8 @@ func CompileHTTPRoute(
 		if iRule.Error != nil {
 			iRule.Backends = nil
 			iRule.Mirrors = nil
+			iRule.Redirect = nil
+			iRule.ExtensionRefs = nil
 		}
 
 		compiledRules = append(compiledRules, iRule)

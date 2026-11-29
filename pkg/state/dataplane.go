@@ -281,28 +281,13 @@ func BuildDataplaneConfig(
 	}
 
 	if cfg.BackendClientCertID != "" {
-		for i := range routes {
-			for j := range routes[i].Rules {
-				for k := range routes[i].Rules[j].Backends {
-					backend := &routes[i].Rules[j].Backends[k]
-					if backend.TLSConfig != nil {
-						backend.TLSConfig.ClientCertID = cfg.BackendClientCertID
-					}
-				}
-			}
+		cfg.Routes = wireRoutesBackendClientCertID(routes, cfg.BackendClientCertID)
+		clonedListeners := make([]InternalListener, len(listeners))
+		copy(clonedListeners, listeners)
+		for i := range clonedListeners {
+			clonedListeners[i].Routes = wireRoutesBackendClientCertID(clonedListeners[i].Routes, cfg.BackendClientCertID)
 		}
-		for i := range listeners {
-			for j := range listeners[i].Routes {
-				for k := range listeners[i].Routes[j].Rules {
-					for l := range listeners[i].Routes[j].Rules[k].Backends {
-						backend := &listeners[i].Routes[j].Rules[k].Backends[l]
-						if backend.TLSConfig != nil {
-							backend.TLSConfig.ClientCertID = cfg.BackendClientCertID
-						}
-					}
-				}
-			}
-		}
+		cfg.Listeners = clonedListeners
 	}
 
 	var hosts []string
@@ -473,48 +458,54 @@ func ApplyDataplaneConfig(updater ProxyConfigUpdater, data []byte) error {
 		defaultCert = parsedCerts[cfg.DefaultCertID]
 	}
 
-	resolveBackendClientCert := func(backend *InternalBackend) error {
-		if backend.TLSConfig != nil && backend.TLSConfig.ClientCertID != "" {
-			cert, ok := parsedCerts[backend.TLSConfig.ClientCertID]
+	resolveTLSClientCert := func(kind, host string, port int32, tlsConfig *InternalTLSConfig) error {
+		if tlsConfig != nil && tlsConfig.ClientCertID != "" {
+			cert, ok := parsedCerts[tlsConfig.ClientCertID]
 			if !ok {
-				klog.Errorf("gateway %s: backend %s:%d specifies ClientCertID %q which is missing from certificates",
-					cfg.GatewayName, backend.Host, backend.Port, backend.TLSConfig.ClientCertID)
-				return fmt.Errorf("gateway %s: backend %s:%d specifies ClientCertID %q which is missing from certificates",
-					cfg.GatewayName, backend.Host, backend.Port, backend.TLSConfig.ClientCertID)
+				klog.Errorf("gateway %s: %s %s:%d specifies ClientCertID %q which is missing from certificates",
+					cfg.GatewayName, kind, host, port, tlsConfig.ClientCertID)
+				return fmt.Errorf("gateway %s: %s %s:%d specifies ClientCertID %q which is missing from certificates",
+					cfg.GatewayName, kind, host, port, tlsConfig.ClientCertID)
 			}
-			backend.TLSConfig.ClientCert = cert
+			tlsConfig.ClientCert = cert
+		}
+		return nil
+	}
+
+	resolveRulesClientCerts := func(rules []InternalRule) error {
+		for j := range rules {
+			for k := range rules[j].Backends {
+				b := &rules[j].Backends[k]
+				if err := resolveTLSClientCert("backend", b.Host, b.Port, b.TLSConfig); err != nil {
+					return err
+				}
+			}
+			for k := range rules[j].Mirrors {
+				b := &rules[j].Mirrors[k].Backend
+				if err := resolveTLSClientCert("backend", b.Host, b.Port, b.TLSConfig); err != nil {
+					return err
+				}
+			}
+			for k := range rules[j].ExtensionRefs {
+				ext := &rules[j].ExtensionRefs[k]
+				if err := resolveTLSClientCert("extensionRef", ext.Host, ext.Port, ext.TLSConfig); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	}
 
 	for i := range cfg.Routes {
-		for j := range cfg.Routes[i].Rules {
-			for k := range cfg.Routes[i].Rules[j].Backends {
-				if err := resolveBackendClientCert(&cfg.Routes[i].Rules[j].Backends[k]); err != nil {
-					return err
-				}
-			}
-			for k := range cfg.Routes[i].Rules[j].Mirrors {
-				if err := resolveBackendClientCert(&cfg.Routes[i].Rules[j].Mirrors[k].Backend); err != nil {
-					return err
-				}
-			}
+		if err := resolveRulesClientCerts(cfg.Routes[i].Rules); err != nil {
+			return err
 		}
 	}
 
 	for i := range cfg.Listeners {
 		for j := range cfg.Listeners[i].Routes {
-			for k := range cfg.Listeners[i].Routes[j].Rules {
-				for l := range cfg.Listeners[i].Routes[j].Rules[k].Backends {
-					if err := resolveBackendClientCert(&cfg.Listeners[i].Routes[j].Rules[k].Backends[l]); err != nil {
-						return err
-					}
-				}
-				for l := range cfg.Listeners[i].Routes[j].Rules[k].Mirrors {
-					if err := resolveBackendClientCert(&cfg.Listeners[i].Routes[j].Rules[k].Mirrors[l].Backend); err != nil {
-						return err
-					}
-				}
+			if err := resolveRulesClientCerts(cfg.Listeners[i].Routes[j].Rules); err != nil {
+				return err
 			}
 		}
 	}
@@ -523,6 +514,49 @@ func ApplyDataplaneConfig(updater ProxyConfigUpdater, data []byte) error {
 	updater.UpdateCertificates(certsMap, defaultCert)
 	updater.UpdateChallenges(cfg.Challenges)
 	return nil
+}
+
+func wireRoutesBackendClientCertID(routes []InternalRoute, clientCertID string) []InternalRoute {
+	if len(routes) == 0 || clientCertID == "" {
+		return routes
+	}
+	clonedRoutes := make([]InternalRoute, len(routes))
+	copy(clonedRoutes, routes)
+	for i := range clonedRoutes {
+		if len(clonedRoutes[i].Rules) == 0 {
+			continue
+		}
+		clonedRules := make([]InternalRule, len(clonedRoutes[i].Rules))
+		copy(clonedRules, clonedRoutes[i].Rules)
+		for j := range clonedRules {
+			if len(clonedRules[j].Backends) > 0 {
+				clonedBackends := make([]InternalBackend, len(clonedRules[j].Backends))
+				copy(clonedBackends, clonedRules[j].Backends)
+				for k := range clonedBackends {
+					if clonedBackends[k].TLSConfig != nil {
+						tlsCopy := *clonedBackends[k].TLSConfig
+						tlsCopy.ClientCertID = clientCertID
+						clonedBackends[k].TLSConfig = &tlsCopy
+					}
+				}
+				clonedRules[j].Backends = clonedBackends
+			}
+			if len(clonedRules[j].ExtensionRefs) > 0 {
+				clonedExtRefs := make([]InternalExtensionRef, len(clonedRules[j].ExtensionRefs))
+				copy(clonedExtRefs, clonedRules[j].ExtensionRefs)
+				for k := range clonedExtRefs {
+					if clonedExtRefs[k].TLSConfig != nil {
+						tlsCopy := *clonedExtRefs[k].TLSConfig
+						tlsCopy.ClientCertID = clientCertID
+						clonedExtRefs[k].TLSConfig = &tlsCopy
+					}
+				}
+				clonedRules[j].ExtensionRefs = clonedExtRefs
+			}
+		}
+		clonedRoutes[i].Rules = clonedRules
+	}
+	return clonedRoutes
 }
 
 type inProcessStatus struct {

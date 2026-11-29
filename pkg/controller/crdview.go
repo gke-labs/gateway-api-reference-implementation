@@ -22,11 +22,11 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/gke-labs/gateway-api-reference-implementation/pkg/state"
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/metadata"
@@ -250,16 +250,25 @@ type crdRecord struct {
 	BundleVersion   string
 }
 
-// CRDView manages the Gateway API CRD view: tracking served kinds, bundle version,
-// and reacting to CRD changes at runtime.
+type extProcCRDEntry struct {
+	groupKind schema.GroupKind
+	service   string
+}
+
+// CRDView manages the CRD view: tracking Gateway API served kinds, bundle version,
+// ext-proc extension CRD annotations, and reacting to CRD changes at runtime.
 type CRDView struct {
-	// mu guards crds, snapshot, onBundleVersionChanged, and informers.
-	mu                     sync.RWMutex
-	crds                   map[string]crdRecord
-	snapshot               CRDSnapshot
-	onBundleVersionChanged func(newVersion string)
-	informers              []toolscache.SharedIndexInformer
-	logger                 logr.Logger
+	// mu guards crds, extProcByCRD, snapshot, mapper, callbacks, informer, and registration.
+	mu                      sync.RWMutex
+	crds                    map[string]crdRecord
+	extProcByCRD            map[string]extProcCRDEntry
+	snapshot                CRDSnapshot
+	mapper                  meta.RESTMapper
+	onBundleVersionChanged  func(newVersion string)
+	onExtProcServiceChanged func(gk schema.GroupKind, service string, present bool)
+	informers               []toolscache.SharedIndexInformer
+	registration            toolscache.ResourceEventHandlerRegistration
+	logger                  logr.Logger
 
 	crdChanges atomic.Uint64
 }
@@ -281,7 +290,9 @@ func NewCRDView(ctx context.Context, mapper meta.RESTMapper, scheme *runtime.Sch
 	}
 
 	v := &CRDView{
-		crds: make(map[string]crdRecord),
+		crds:         make(map[string]crdRecord),
+		extProcByCRD: make(map[string]extProcCRDEntry),
+		mapper:       mapper,
 		snapshot: CRDSnapshot{
 			ServedKinds: servedKinds,
 		},
@@ -313,8 +324,9 @@ func NewCRDView(ctx context.Context, mapper meta.RESTMapper, scheme *runtime.Sch
 // NewCRDViewFromSnapshot creates a CRDView with a pre-configured snapshot (useful for unit testing).
 func NewCRDViewFromSnapshot(snapshot CRDSnapshot) *CRDView {
 	v := &CRDView{
-		crds:     make(map[string]crdRecord),
-		snapshot: snapshot,
+		crds:         make(map[string]crdRecord),
+		extProcByCRD: make(map[string]extProcCRDEntry),
+		snapshot:     snapshot,
 	}
 	if snapshot.BundleVersion != "" {
 		v.crds[GatewayCRDName] = crdRecord{
@@ -324,11 +336,48 @@ func NewCRDViewFromSnapshot(snapshot CRDSnapshot) *CRDView {
 	return v
 }
 
+// SetRESTMapper sets the RESTMapper used to resolve CRD names to GroupKinds.
+func (v *CRDView) SetRESTMapper(mapper meta.RESTMapper) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.mapper = mapper
+}
+
 // SetOnBundleVersionChanged sets a callback function to be called when the bundle version changes.
 func (v *CRDView) SetOnBundleVersionChanged(fn func(newVersion string)) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.onBundleVersionChanged = fn
+}
+
+// SetOnExtProcServiceChanged sets a callback invoked whenever a CRD's ext-proc-service
+// annotation is added, updated, or removed.
+func (v *CRDView) SetOnExtProcServiceChanged(fn func(gk schema.GroupKind, service string, present bool)) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.onExtProcServiceChanged = fn
+}
+
+// ExtProcServices returns a snapshot copy of discovered CRD ext-proc-service annotations
+// keyed by GroupKind.
+func (v *CRDView) ExtProcServices() map[schema.GroupKind]string {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if len(v.extProcByCRD) == 0 {
+		return nil
+	}
+	out := make(map[schema.GroupKind]string, len(v.extProcByCRD))
+	for _, entry := range v.extProcByCRD {
+		out[entry.groupKind] = entry.service
+	}
+	return out
+}
+
+// Registration returns the event handler registration for the metadata-only CRD informer.
+func (v *CRDView) Registration() toolscache.ResourceEventHandlerRegistration {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.registration
 }
 
 // CRDChangeCount returns the number of meaningful CRD changes observed.
@@ -343,8 +392,8 @@ func (v *CRDView) Snapshot() CRDSnapshot {
 	return v.snapshot
 }
 
-// RegisterWithManager registers field-selected metadata informers for each named
-// Gateway API CRD with mgr.
+// RegisterWithManager registers a metadata-only informer for CustomResourceDefinitions with mgr.
+// Using PartialObjectMetadata with CRDMetadataTransform avoids retaining full CRD OpenAPI schemas in memory.
 func (v *CRDView) RegisterWithManager(mgr ctrl.Manager) error {
 	if mgr == nil {
 		return fmt.Errorf("manager is required")
@@ -374,40 +423,36 @@ func (v *CRDView) RegisterWithManager(mgr ctrl.Manager) error {
 		Resource: "customresourcedefinitions",
 	}
 
-	var informers []toolscache.SharedIndexInformer
-	for _, crdName := range GatewayAPICRDNames {
-		name := crdName
-		tweak := func(opts *metav1.ListOptions) {
-			opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", name).String()
-		}
-		genInformer := metadatainformer.NewFilteredMetadataInformer(
-			metaClient,
-			crdGVR,
-			metav1.NamespaceAll,
-			0,
-			toolscache.Indexers{},
-			tweak,
-		)
-		inf := genInformer.Informer()
-		if err := inf.SetTransform(toolscache.TransformFunc(CRDMetadataTransform)); err != nil {
-			return fmt.Errorf("failed to set transform for %s CRD informer: %w", name, err)
-		}
-		_, err := inf.AddEventHandler(toolscache.ResourceEventHandlerDetailedFuncs{
-			AddFunc: func(obj any, isInInitialList bool) {
-				v.HandleAdd(obj, isInInitialList)
-			},
-			UpdateFunc: v.HandleUpdate,
-			DeleteFunc: v.HandleDelete,
-		})
-		if err != nil {
-			return fmt.Errorf("failed to add event handler for %s CRD informer: %w", name, err)
-		}
-		informers = append(informers, inf)
+	genInformer := metadatainformer.NewFilteredMetadataInformer(
+		metaClient,
+		crdGVR,
+		metav1.NamespaceAll,
+		0,
+		toolscache.Indexers{},
+		nil,
+	)
+	inf := genInformer.Informer()
+	if err := inf.SetTransform(toolscache.TransformFunc(CRDMetadataTransform)); err != nil {
+		return fmt.Errorf("failed to set transform for CRD informer: %w", err)
+	}
+	reg, err := inf.AddEventHandler(toolscache.ResourceEventHandlerDetailedFuncs{
+		AddFunc: func(obj any, isInInitialList bool) {
+			v.HandleAdd(obj, isInInitialList)
+		},
+		UpdateFunc: v.HandleUpdate,
+		DeleteFunc: v.HandleDelete,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to add event handler for CRD informer: %w", err)
 	}
 
 	v.mu.Lock()
 	v.logger = mgr.GetLogger()
-	v.informers = informers
+	if v.mapper == nil {
+		v.mapper = mgr.GetRESTMapper()
+	}
+	v.informers = []toolscache.SharedIndexInformer{inf}
+	v.registration = reg
 	v.mu.Unlock()
 
 	if err := mgr.Add(v); err != nil {
@@ -452,6 +497,7 @@ func (v *CRDView) HandleAdd(obj any, isInInitialList bool) {
 	if !ok {
 		return
 	}
+	v.syncExtProcAnnotation(metaObj)
 	kd, ok := crdNameToKind[metaObj.Name]
 	if !ok {
 		return
@@ -506,6 +552,7 @@ func (v *CRDView) HandleUpdate(oldObj, newObj any) {
 	if !ok {
 		return
 	}
+	v.syncExtProcAnnotation(metaObj)
 	if !isGatewayAPICRD(metaObj.Name) {
 		return
 	}
@@ -556,6 +603,7 @@ func (v *CRDView) HandleDelete(obj any) {
 	if !ok {
 		return
 	}
+	v.deleteExtProcAnnotation(metaObj.Name)
 	kd, ok := crdNameToKind[metaObj.Name]
 	if !ok {
 		return
@@ -589,6 +637,94 @@ func (v *CRDView) HandleDelete(obj any) {
 	}
 }
 
+func (v *CRDView) resolveCRDGroupKind(crdName string) (schema.GroupKind, bool) {
+	plural, group, ok := strings.Cut(crdName, ".")
+	if !ok || plural == "" || group == "" {
+		return schema.GroupKind{}, false
+	}
+	v.mu.RLock()
+	mapper := v.mapper
+	v.mu.RUnlock()
+	if mapper == nil {
+		return schema.GroupKind{}, false
+	}
+	gvks, err := mapper.KindsFor(schema.GroupVersionResource{
+		Group:    group,
+		Resource: plural,
+	})
+	if err != nil || len(gvks) == 0 {
+		return schema.GroupKind{}, false
+	}
+	return gvks[0].GroupKind(), true
+}
+
+func (v *CRDView) syncExtProcAnnotation(metaObj *metav1.PartialObjectMetadata) {
+	serviceVal, hasAnnotation := metaObj.Annotations[state.ExtProcServiceAnnotation]
+	if !hasAnnotation {
+		v.deleteExtProcAnnotation(metaObj.Name)
+		return
+	}
+
+	v.mu.Lock()
+	existing, exists := v.extProcByCRD[metaObj.Name]
+	if exists {
+		if existing.service == serviceVal {
+			v.mu.Unlock()
+			return
+		}
+		existing.service = serviceVal
+		v.extProcByCRD[metaObj.Name] = existing
+		cb := v.onExtProcServiceChanged
+		v.mu.Unlock()
+		if cb != nil {
+			cb(existing.groupKind, serviceVal, true)
+		}
+		return
+	}
+	v.mu.Unlock()
+
+	gk, ok := v.resolveCRDGroupKind(metaObj.Name)
+	if !ok {
+		v.mu.RLock()
+		logger := v.logger
+		v.mu.RUnlock()
+		logger.Info("unable to resolve GroupKind for ext-proc annotated CRD; will retry on update", "crd", metaObj.Name)
+		return
+	}
+
+	v.mu.Lock()
+	if prev, found := v.extProcByCRD[metaObj.Name]; found && prev.service == serviceVal && prev.groupKind == gk {
+		v.mu.Unlock()
+		return
+	}
+	v.extProcByCRD[metaObj.Name] = extProcCRDEntry{
+		groupKind: gk,
+		service:   serviceVal,
+	}
+	cb := v.onExtProcServiceChanged
+	v.mu.Unlock()
+
+	if cb != nil {
+		cb(gk, serviceVal, true)
+	}
+}
+
+func (v *CRDView) deleteExtProcAnnotation(crdName string) {
+	v.mu.Lock()
+	existing, exists := v.extProcByCRD[crdName]
+	if !exists {
+		v.mu.Unlock()
+		return
+	}
+	delete(v.extProcByCRD, crdName)
+	cb := v.onExtProcServiceChanged
+	v.mu.Unlock()
+
+	if cb != nil {
+		cb(existing.groupKind, "", false)
+	}
+}
+
 func isGatewayAPICRD(name string) bool {
 	return strings.HasSuffix(name, ".gateway.networking.k8s.io")
 }
@@ -610,8 +746,9 @@ func toPartialObjectMetadata(obj any) (*metav1.PartialObjectMetadata, bool) {
 	return nil, false
 }
 
-// CRDMetadataTransform drops managedFields and all annotations except the Gateway API
-// bundle-version annotation before PartialObjectMetadata is committed to the informer cache.
+// CRDMetadataTransform drops managedFields, labels, owner references, finalizers,
+// and all annotations except the Gateway API bundle-version and ext-proc-service
+// annotations before PartialObjectMetadata is committed to the informer cache.
 func CRDMetadataTransform(obj any) (any, error) {
 	if tombstone, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
 		obj = tombstone.Obj
@@ -621,14 +758,26 @@ func CRDMetadataTransform(obj any) (any, error) {
 		return obj, nil
 	}
 	metaObj.SetManagedFields(nil)
+	metaObj.SetLabels(nil)
+	metaObj.SetOwnerReferences(nil)
+	metaObj.SetFinalizers(nil)
 	annotations := metaObj.GetAnnotations()
+	var kept map[string]string
 	if val, ok := annotations[gatewayconsts.BundleVersionAnnotation]; ok && val != "" {
-		metaObj.SetAnnotations(map[string]string{
+		kept = map[string]string{
 			gatewayconsts.BundleVersionAnnotation: val,
-		})
-	} else {
-		metaObj.SetAnnotations(nil)
+		}
 	}
+	if val, ok := annotations[state.ExtProcServiceAnnotation]; ok {
+		if kept == nil {
+			kept = map[string]string{
+				state.ExtProcServiceAnnotation: val,
+			}
+		} else {
+			kept[state.ExtProcServiceAnnotation] = val
+		}
+	}
+	metaObj.SetAnnotations(kept)
 	return obj, nil
 }
 
