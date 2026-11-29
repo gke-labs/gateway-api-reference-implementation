@@ -104,6 +104,7 @@ func (e *Evaluator) Call(name string, args []Value, limits EvalLimits) (Value, e
 		limits.MaxSteps, limits.MaxCallDepth, limits.MaxRangeLen,
 		limits.MaxCollectionLen, limits.MaxStringBytes, limits.MaxAllocBytes,
 	)
+	budget.allowedRedirectHosts = buildAllowedHosts(limits.AllowedRedirectHosts)
 	return (&evalState{evaluator: e, budget: budget}).callFunction(function, args, function.Span)
 }
 
