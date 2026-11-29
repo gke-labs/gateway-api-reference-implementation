@@ -24,8 +24,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"sigs.k8s.io/yaml"
-
-	"github.com/gke-labs/gateway-api-reference-implementation/pkg/controller"
 )
 
 func readControllerManifestDocs(t *testing.T) []string {
@@ -100,12 +98,8 @@ func TestControllerManifest_RBACCustomResourceDefinitions(t *testing.T) {
 				continue
 			}
 			foundCRDRule = true
-			gotNames := slices.Clone(rule.ResourceNames)
-			slices.Sort(gotNames)
-			expectedNames := slices.Clone(controller.GatewayAPICRDNames)
-			slices.Sort(expectedNames)
-			if !slices.Equal(gotNames, expectedNames) {
-				t.Errorf("customresourcedefinitions resourceNames = %v, want %v", rule.ResourceNames, controller.GatewayAPICRDNames)
+			if len(rule.ResourceNames) != 0 {
+				t.Errorf("customresourcedefinitions rule must allow cluster-wide metadata reads for extension CRD discovery; got resourceNames %v", rule.ResourceNames)
 			}
 			if len(rule.Verbs) != 3 || !slices.Contains(rule.Verbs, "get") || !slices.Contains(rule.Verbs, "list") || !slices.Contains(rule.Verbs, "watch") {
 				t.Errorf("customresourcedefinitions verbs = %v, want [get list watch]", rule.Verbs)
