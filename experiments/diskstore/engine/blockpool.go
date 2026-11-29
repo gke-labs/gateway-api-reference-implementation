@@ -69,7 +69,7 @@ type PageDesc struct {
 	// then be too high. That is acceptable because a fatal flush failure puts the
 	// engine in its failed state, no checkpoint runs after it, and the store is
 	// erased or refused on the next open. When SyncThrough returns ErrNotDurable,
-	// flushBlockRunUnlocked writes nothing to disk and restores DirtyLSN from
+	// flushBlockRunMayUnlock writes nothing to disk and restores DirtyLSN from
 	// flushingFirstLSN before releasing the page.
 	DirtyLSN uint64
 
@@ -96,13 +96,13 @@ type PageDesc struct {
 	InFlight bool // true when a direct I/O flush is active for this page
 
 	// flushingLSN is the snapshot of PageLSN captured when a direct I/O flush begins.
-	// Set by flushBlockRunUnlocked when InFlight becomes true, and cleared to 0 when
+	// Set by flushBlockRunMayUnlock when InFlight becomes true, and cleared to 0 when
 	// InFlight becomes false. Used by MarkDirty to detect if a modification arrived
 	// while a flush was in flight.
 	flushingLSN uint64
 
 	// flushingFirstLSN is the first LSN covered by the direct I/O flush currently in flight.
-	// Set by flushBlockRunUnlocked when InFlight becomes true, and cleared to 0 when
+	// Set by flushBlockRunMayUnlock when InFlight becomes true, and cleared to 0 when
 	// InFlight becomes false. When a prior heap fsync completes while this flush is in flight,
 	// heapSyncSucceeded uses flushingFirstLSN to advance RedoLSN to this in-flight change
 	// rather than jumping ahead to DirtyLSN for newer changes that arrived while in flight.
@@ -166,6 +166,11 @@ type BlockPool struct {
 
 	// mu guards freePoolBlocks, pageTable, onFailure, deferredFreesSyncing, deferredFreesUnsynced,
 	// flushedPagesSyncing, and flushedPagesUnsynced.
+	// Helper naming convention:
+	//   - ...Locked helpers require bp.mu on entry and hold it continuously until return.
+	//   - ...MayUnlock helpers require bp.mu on entry and return with it held, but may
+	//     temporarily release and re-acquire bp.mu (e.g., during flush I/O or cond.Wait),
+	//     so callers must re-check pageTable and descriptor state after they return.
 	mu sync.Mutex
 
 	// cond uses mu. It is broadcast when an in-flight flush completes or when
@@ -315,9 +320,9 @@ func (bp *BlockPool) sweepIdleDirtyPages() {
 
 	var err error
 	if len(toFlush) == 1 {
-		err = bp.flushPageUnlocked(toFlush[0])
+		err = bp.flushPageMayUnlock(toFlush[0])
 	} else {
-		err = bp.flushBatchUnlocked(toFlush)
+		err = bp.flushBatchMayUnlock(toFlush)
 	}
 	bp.mu.Unlock()
 
@@ -356,14 +361,14 @@ func (bp *BlockPool) PinPage(logicalPage uint64) (*PageHandle, error) {
 
 		neededBlocks := desc.NumBlocks
 		var err error
-		poolBlocks, err = bp.acquirePoolBlocksLocked(neededBlocks)
+		poolBlocks, err = bp.acquirePoolBlocksMayUnlock(neededBlocks)
 		if err != nil {
 			return nil, err
 		}
 
-		// Re-check pageTable because acquirePoolBlocksLocked can release bp.mu
-		// while it flushes dirty pages. Another goroutine may reload, replace,
-		// or remove the page during that window.
+		// Re-check pageTable because acquirePoolBlocksMayUnlock can release bp.mu
+		// while it flushes dirty pages or waits on bp.cond. Another goroutine may
+		// reload, replace, or remove the page during that window.
 		current := bp.pageTable[logicalPage]
 		if current != desc || len(current.PoolBlocks) > 0 || current.PhysicalBlock == NoBlock || current.NumBlocks != neededBlocks {
 			bp.freePoolBlocks = append(bp.freePoolBlocks, poolBlocks...)
@@ -465,14 +470,15 @@ func (bp *BlockPool) AllocateNewPage(logicalPage uint64, numBlocks int, lsn uint
 		bp.cond.Wait()
 	}
 
-	poolBlocks, err := bp.acquirePoolBlocksLocked(numBlocks)
+	poolBlocks, err := bp.acquirePoolBlocksMayUnlock(numBlocks)
 	if err != nil {
 		return nil, err
 	}
 
-	// Re-check idleness because acquirePoolBlocksLocked may have temporarily released bp.mu
-	// to flush dirty pages. Loop on cond.Wait() while keeping the acquired pool blocks until
-	// the old descriptor is idle, and hold bp.mu without releasing it through the teardown.
+	// Re-check idleness because acquirePoolBlocksMayUnlock may have temporarily released bp.mu
+	// to flush dirty pages or wait on bp.cond. Loop on cond.Wait() while keeping the acquired
+	// pool blocks until the old descriptor is idle, and hold bp.mu without releasing it through
+	// the teardown.
 	for {
 		oldDescriptor := bp.pageTable[logicalPage]
 		if oldDescriptor == nil {
@@ -553,8 +559,12 @@ func (bp *BlockPool) AllocateNewPage(logicalPage uint64, numBlocks int, lsn uint
 	return &PageHandle{pool: bp, Desc: desc}, nil
 }
 
-// acquirePoolBlocksLocked acquires count pool blocks, evicting clean pages first by LRU, then flushing dirty pages.
-func (bp *BlockPool) acquirePoolBlocksLocked(count int) ([]int, error) {
+// acquirePoolBlocksMayUnlock acquires count pool blocks, evicting clean pages first by LRU,
+// then flushing dirty pages.
+// The caller must hold bp.mu on entry. acquirePoolBlocksMayUnlock returns with bp.mu held,
+// but may temporarily release and re-acquire bp.mu while waiting on bp.cond or flushing
+// dirty pages. Callers must re-check pageTable and descriptor state after it returns.
+func (bp *BlockPool) acquirePoolBlocksMayUnlock(count int) ([]int, error) {
 	for len(bp.freePoolBlocks) < count {
 		// Pass 1: Evict clean, unpinned pages first by oldest LastAccess (zero disk I/O)
 		var bestClean *PageDesc
@@ -598,7 +608,7 @@ func (bp *BlockPool) acquirePoolBlocksLocked(count int) ([]int, error) {
 		}
 		if len(candidates) == 0 {
 			if hasInFlight {
-				// Waiting is safe because flushBlockRunUnlocked clears InFlight and
+				// Waiting is safe because flushBlockRunMayUnlock clears InFlight and
 				// broadcasts on bp.cond on both success and failure with bp.mu held,
 				// waking this waiter to re-check candidate pages.
 				bp.cond.Wait()
@@ -623,9 +633,9 @@ func (bp *BlockPool) acquirePoolBlocksLocked(count int) ([]int, error) {
 
 		var flushErr error
 		if len(toEvict) == 1 {
-			flushErr = bp.flushPageUnlocked(toEvict[0])
+			flushErr = bp.flushPageMayUnlock(toEvict[0])
 		} else {
-			flushErr = bp.flushBatchUnlocked(toEvict)
+			flushErr = bp.flushBatchMayUnlock(toEvict)
 		}
 		if flushErr != nil {
 			return nil, flushErr
@@ -671,9 +681,12 @@ func (bp *BlockPool) MarkDirty(logicalPage uint64, lsn uint64) {
 	}
 }
 
-// FlushPageLocked flushes desc to disk while holding bp.mu.
-func (bp *BlockPool) FlushPageLocked(desc *PageDesc) error {
-	return bp.flushPageUnlocked(desc)
+// FlushPageMayUnlock flushes desc to disk.
+// The caller must hold bp.mu on entry. FlushPageMayUnlock returns with bp.mu held,
+// but may temporarily release and re-acquire bp.mu during WAL sync and direct I/O.
+// Callers must re-check pageTable and descriptor state after it returns.
+func (bp *BlockPool) FlushPageMayUnlock(desc *PageDesc) error {
+	return bp.flushPageMayUnlock(desc)
 }
 
 // FlushPage flushes a dirty page to disk under the write-ahead rule and out-of-place write rule.
@@ -684,20 +697,22 @@ func (bp *BlockPool) FlushPage(logicalPage uint64) error {
 	if !exists || !desc.Dirty {
 		return nil
 	}
-	return bp.flushPageUnlocked(desc)
+	return bp.flushPageMayUnlock(desc)
 }
 
-// flushPageUnlocked flushes desc to disk, releasing bp.mu during direct I/O.
-// Must be called with bp.mu held; returns with bp.mu held.
-func (bp *BlockPool) flushPageUnlocked(desc *PageDesc) error {
+// flushPageMayUnlock flushes desc to disk.
+// The caller must hold bp.mu on entry. flushPageMayUnlock returns with bp.mu held,
+// but may temporarily release and re-acquire bp.mu during WAL sync and direct I/O.
+// Callers must re-check pageTable and descriptor state after it returns.
+func (bp *BlockPool) flushPageMayUnlock(desc *PageDesc) error {
 	if !desc.Dirty || desc.InFlight || len(desc.PoolBlocks) == 0 {
 		return nil
 	}
-	return bp.flushBlockRunUnlocked([]*PageDesc{desc})
+	return bp.flushBlockRunMayUnlock([]*PageDesc{desc})
 }
 
 // canFlushBatchPageLocked reports whether desc still qualifies for a batch flush
-// without modifying desc. The caller must hold bp.mu.
+// without modifying desc. The caller must hold bp.mu, which remains held continuously.
 func (bp *BlockPool) canFlushBatchPageLocked(desc *PageDesc) bool {
 	return desc != nil &&
 		bp.pageTable[desc.LogicalPage] == desc &&
@@ -707,12 +722,14 @@ func (bp *BlockPool) canFlushBatchPageLocked(desc *PageDesc) bool {
 		desc.PinCount.Load() == 0
 }
 
-// flushBatchUnlocked flushes unpinned dirty pages in contiguous block runs of at
-// most MaxBatchBlocks blocks. Each flushBlockRunUnlocked call releases bp.mu during
-// direct I/O and WAL sync, so flushBatchUnlocked re-checks each waiting page under
+// flushBatchMayUnlock flushes unpinned dirty pages in contiguous block runs of at
+// most MaxBatchBlocks blocks. Each flushBlockRunMayUnlock call releases bp.mu during
+// WAL sync and direct I/O, so flushBatchMayUnlock re-checks each waiting page under
 // bp.mu before building the next chunk and drops pages that no longer qualify.
-// The caller must hold bp.mu, and flushBatchUnlocked returns with bp.mu held.
-func (bp *BlockPool) flushBatchUnlocked(batch []*PageDesc) error {
+// The caller must hold bp.mu on entry. flushBatchMayUnlock returns with bp.mu held,
+// but may temporarily release and re-acquire bp.mu. Callers must re-check pageTable
+// and descriptor state after it returns.
+func (bp *BlockPool) flushBatchMayUnlock(batch []*PageDesc) error {
 	remaining := batch
 	for len(remaining) > 0 {
 		var chunk []*PageDesc
@@ -736,14 +753,18 @@ func (bp *BlockPool) flushBatchUnlocked(batch []*PageDesc) error {
 			break
 		}
 
-		if err := bp.flushBlockRunUnlocked(chunk); err != nil {
+		if err := bp.flushBlockRunMayUnlock(chunk); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (bp *BlockPool) flushBlockRunUnlocked(chunk []*PageDesc) error {
+// flushBlockRunMayUnlock flushes chunk as a single contiguous direct I/O write under
+// the write-ahead rule. The caller must hold bp.mu on entry. flushBlockRunMayUnlock
+// returns with bp.mu held after releasing bp.mu across staging copy, WAL sync, and
+// direct I/O. Callers must re-check pageTable and descriptor state after it returns.
+func (bp *BlockPool) flushBlockRunMayUnlock(chunk []*PageDesc) error {
 	orders := make([]int, len(chunk))
 	pageLSNs := make([]uint64, len(chunk))
 	flushFirstChangedLSNs := make([]uint64, len(chunk))
@@ -928,7 +949,7 @@ func (bp *BlockPool) FlushAllDirty() error {
 		}
 	}
 
-	return bp.flushBatchUnlocked(toFlush)
+	return bp.flushBatchMayUnlock(toFlush)
 }
 
 // deferFreeLocked appends run to deferredFreesUnsynced.

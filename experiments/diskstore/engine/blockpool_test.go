@@ -329,7 +329,7 @@ func TestBlockPool_BatchedEviction(t *testing.T) {
 	countingHeap.writeCalls.Store(0)
 
 	// Allocate page 33: requires evicting pages because pool has 0 free pool blocks.
-	// acquirePoolBlocksLocked will batch-flush candidate dirty pages in ONE write call.
+	// acquirePoolBlocksMayUnlock will batch-flush candidate dirty pages in ONE write call.
 	_ = wal.Append(Record{Type: RecordTypePut, LSN: 330, Key: "k33", Payload: []byte("val")})
 	h33, err := bp.AllocateNewPage(33, 1, 330)
 	if err != nil {
@@ -610,7 +610,7 @@ func TestBlockPool_UnpinStress(t *testing.T) {
 }
 
 // TestBlockPool_ConcurrentReusePinnedDuringEvictionFlush tests that AllocateNewPage
-// re-checks page idleness after acquirePoolBlocksLocked temporarily releases bp.mu to flush dirty pages.
+// re-checks page idleness after acquirePoolBlocksMayUnlock temporarily releases bp.mu to flush dirty pages.
 func TestBlockPool_ConcurrentReusePinnedDuringEvictionFlush(t *testing.T) {
 	memFS := NewMemFS()
 	faultFS := NewFaultFS(memFS)
@@ -656,7 +656,7 @@ func TestBlockPool_ConcurrentReusePinnedDuringEvictionFlush(t *testing.T) {
 	h2.Unpin()
 	bp.MarkDirty(2, 11)
 
-	// 3. Set up hook on heap write: when acquirePoolBlocksLocked flushes a dirty page,
+	// 3. Set up hook on heap write: when acquirePoolBlocksMayUnlock flushes a dirty page,
 	// bp.mu is released during WriteAt. In that window, pin page 1.
 	var h1Pinned *PageHandle
 	pinDone := make(chan struct{})
@@ -675,7 +675,7 @@ func TestBlockPool_ConcurrentReusePinnedDuringEvictionFlush(t *testing.T) {
 	})
 
 	// 4. Call AllocateNewPage for page 1 in a separate goroutine.
-	// acquirePoolBlocksLocked will flush to free a pool block, triggering the hook which pins page 1.
+	// acquirePoolBlocksMayUnlock will flush to free a pool block, triggering the hook which pins page 1.
 	allocDone := make(chan struct{})
 	var hNew *PageHandle
 	var allocErr error
