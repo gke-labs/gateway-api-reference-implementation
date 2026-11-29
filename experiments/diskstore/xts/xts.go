@@ -43,6 +43,7 @@ var (
 type Cipher struct {
 	dataCipher  cipher.Block
 	tweakCipher cipher.Block
+	arch        archState
 }
 
 // NewCipher creates an AES-XTS Cipher from key. IEEE 1619 defines AES-XTS for
@@ -64,10 +65,12 @@ func NewCipher(key []byte) (*Cipher, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Cipher{
+	c := &Cipher{
 		dataCipher:  dataCipher,
 		tweakCipher: tweakCipher,
-	}, nil
+	}
+	c.arch.init(key)
+	return c, nil
 }
 
 // Encrypt encrypts a sector from src into dst using sectorNum as the 64-bit
