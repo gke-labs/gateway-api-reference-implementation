@@ -17,6 +17,7 @@ package engine
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 )
 
 // Checkpointer coordinates non-blocking checkpoints between the block pool, heap file, and WAL.
@@ -34,6 +35,9 @@ type Checkpointer struct {
 
 	// pageCounter is the monotonic write counter in the latest valid record.
 	pageCounter uint64
+
+	// recoveryStartLSN is the latest durable recovery start LSN written to meta.db.
+	recoveryStartLSN atomic.Uint64
 }
 
 // NewCheckpointer creates a new Checkpointer.
@@ -46,6 +50,11 @@ func NewCheckpointer(bp *BlockPool, heapFile File, wal Log, metaFile File, activ
 		activePageIndex: activePageIndex,
 		pageCounter:     pageCounter,
 	}
+}
+
+// RecoveryStartLSN returns the latest durable recovery start LSN written to meta.db.
+func (c *Checkpointer) RecoveryStartLSN() uint64 {
+	return c.recoveryStartLSN.Load()
 }
 
 func (c *Checkpointer) writeRecoveryPageLocked(redoStartLSN uint64) error {
@@ -69,6 +78,7 @@ func (c *Checkpointer) writeRecoveryPageLocked(redoStartLSN uint64) error {
 
 	c.activePageIndex = targetIndex
 	c.pageCounter = nextCounter
+	c.recoveryStartLSN.Store(redoStartLSN)
 	return nil
 }
 
@@ -138,6 +148,14 @@ func (c *Checkpointer) Checkpoint() error {
 		return fmt.Errorf("checkpoint failed to flush dirty pages: %w", err)
 	}
 
+	// Confirm the log is durable through redoStartLSN before advancing meta.db so
+	// recovery never starts past an un-synced log position.
+	if c.wal != nil && redoStartLSN > 0 {
+		if err := c.wal.SyncThrough(redoStartLSN); err != nil {
+			return fmt.Errorf("checkpoint failed to confirm log durability through LSN %d: %w", redoStartLSN, err)
+		}
+	}
+
 	// 4. Write the recovery start LSN page to meta.db only after the heap fsync completes,
 	// and then fsync meta.db.
 	// The heap fsync must precede the meta.db fsync: if the order were reversed and
@@ -152,14 +170,16 @@ func (c *Checkpointer) Checkpoint() error {
 		return fmt.Errorf("checkpoint failed to write recovery start page to meta.db: %w", err)
 	}
 
-	// 5. Fsync WAL
-	if err := c.wal.Sync(); err != nil {
-		return fmt.Errorf("checkpoint failed to fsync WAL: %w", err)
-	}
+	if c.wal != nil {
+		// 5. Fsync WAL
+		if err := c.wal.Sync(); err != nil {
+			return fmt.Errorf("checkpoint failed to fsync WAL: %w", err)
+		}
 
-	// 6. Truncate finished WAL segments prior to redoStartLSN
-	if err := c.wal.TruncateBefore(redoStartLSN); err != nil {
-		return fmt.Errorf("checkpoint failed to truncate WAL: %w", err)
+		// 6. Truncate finished WAL segments prior to redoStartLSN
+		if err := c.wal.TruncateBefore(redoStartLSN); err != nil {
+			return fmt.Errorf("checkpoint failed to truncate WAL: %w", err)
+		}
 	}
 
 	return nil
