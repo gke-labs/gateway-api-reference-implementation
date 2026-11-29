@@ -96,3 +96,73 @@ type LogIterator interface {
 	// or a gap is detected.
 	Next() (Record, error)
 }
+
+// ExternalLogConfig configures external-log mode, where the caller owns the
+// authoritative redo log and supplies a monotonic LSN with each mutation.
+type ExternalLogConfig struct {
+	// DurableLSN returns the highest LSN confirmed durable in the external log.
+	// Open requires DurableLSN to be non-nil when external-log mode is enabled.
+	DurableLSN func() uint64
+
+	// WaitDurable blocks until the external log is durable through lsn.
+	// When nil, SyncThrough returns ErrNotDurable whenever lsn exceeds DurableLSN().
+	WaitDurable func(lsn uint64) error
+}
+
+// externalLog adapts an external redo log's durability watermark to the Log
+// interface without creating local WAL files.
+//
+// Invariant: SyncThrough returns nil only after DurableLSN reports a position
+// at or beyond the requested LSN, so heap flushes and recovery-start updates
+// never outrun durable external log history.
+type externalLog struct {
+	durableLSN  func() uint64
+	waitDurable func(uint64) error
+	maxLSN      func() uint64
+}
+
+var _ Log = (*externalLog)(nil)
+
+func newExternalLog(config ExternalLogConfig, maxLSN func() uint64) *externalLog {
+	return &externalLog{
+		durableLSN:  config.DurableLSN,
+		waitDurable: config.WaitDurable,
+		maxLSN:      maxLSN,
+	}
+}
+
+func (l *externalLog) AppendRecord(*Record) (uint64, error) {
+	return 0, ErrExternalLogMode
+}
+
+func (l *externalLog) SyncThrough(lsn uint64) error {
+	if lsn == 0 || l.durableLSN() >= lsn {
+		return nil
+	}
+	if l.waitDurable == nil {
+		return ErrNotDurable
+	}
+	if err := l.waitDurable(lsn); err != nil {
+		return err
+	}
+	if l.durableLSN() < lsn {
+		return ErrNotDurable
+	}
+	return nil
+}
+
+func (l *externalLog) Sync() error { return nil }
+
+func (l *externalLog) MaxLSN() uint64 { return l.maxLSN() }
+
+func (l *externalLog) DurableLSN() uint64 { return l.durableLSN() }
+
+func (l *externalLog) BytesWritten() int64 { return 0 }
+
+func (l *externalLog) NewIterator(uint64, *LogPosition) (LogIterator, error) {
+	return nil, ErrExternalLogMode
+}
+
+func (l *externalLog) TruncateBefore(uint64) error { return nil }
+
+func (l *externalLog) Close() error { return nil }

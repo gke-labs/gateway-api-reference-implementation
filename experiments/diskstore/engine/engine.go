@@ -61,6 +61,15 @@ var (
 
 	// ErrWALSegmentSizeTooSmall indicates that the configured WAL segment size is less than WALBlockSize.
 	ErrWALSegmentSizeTooSmall = errors.New("WAL segment size is too small")
+
+	// ErrExternalLogMode reports that Put, Delete, or Sync was called on an engine opened in external-log mode.
+	ErrExternalLogMode = errors.New("operation not supported in external-log mode")
+
+	// ErrLocalWALMode reports that ApplyPut or ApplyDelete was called on an engine opened in local-WAL mode.
+	ErrLocalWALMode = errors.New("operation not supported in local-WAL mode")
+
+	// ErrNonMonotonicLSN reports that ApplyPut or ApplyDelete received an LSN that is zero or not greater than the last applied LSN.
+	ErrNonMonotonicLSN = errors.New("LSN must be greater than zero and greater than the last applied LSN")
 )
 
 // TestHookFail is an internal hook used by tests to trigger the failed state without exposing a method on Engine.
@@ -103,10 +112,23 @@ type Options struct {
 	// Must be at least WALBlockSize (4096 bytes) if set.
 	// Defaults to DefaultMaxSegmentSize (16 MiB) if unset or 0.
 	WALMaxSegmentSize int64
+
+	// ExternalLog enables external-log mode when non-nil.
+	ExternalLog *ExternalLogConfig
 }
 
 // Option is a functional option for configuring an Engine.
 type Option func(*Options)
+
+// WithExternalLog enables external-log mode using config.
+// In external-log mode, the engine creates no local WAL files, rejects Put,
+// Delete, and Sync, and accepts mutations through ApplyPut and ApplyDelete.
+func WithExternalLog(config ExternalLogConfig) Option {
+	return func(options *Options) {
+		configCopy := config
+		options.ExternalLog = &configCopy
+	}
+}
 
 // WithWALMaxSegmentSize configures the maximum size in bytes of a WAL segment file before rotating.
 // The segment size must be at least WALBlockSize (4096 bytes).
@@ -274,12 +296,13 @@ type Engine struct {
 
 	quarantine QuarantineOptions
 
-	metaFile File
-	heapFile File
-	wal      Log
-	buddy    *BuddyAllocator
-	bp       *BlockPool
-	cp       *Checkpointer
+	metaFile    File
+	heapFile    File
+	wal         Log
+	externalLog *externalLog
+	buddy       *BuddyAllocator
+	bp          *BlockPool
+	cp          *Checkpointer
 
 	writerMu sync.RWMutex // Single writer: serializes Put, Delete; RLock for point-in-time Scan/List
 
@@ -658,6 +681,9 @@ func Open(opts ...Option) (_ *Engine, err error) {
 	if options.WALMaxSegmentSize > 0 && options.WALMaxSegmentSize < int64(WALBlockSize) {
 		return nil, fmt.Errorf("%w: max segment size must be at least %d bytes, got %d", ErrWALSegmentSizeTooSmall, WALBlockSize, options.WALMaxSegmentSize)
 	}
+	if options.ExternalLog != nil && options.ExternalLog.DurableLSN == nil {
+		return nil, errors.New("external log DurableLSN callback is required")
+	}
 
 	dir := options.Dir
 	isTemp := false
@@ -985,25 +1011,34 @@ func Open(opts ...Option) (_ *Engine, err error) {
 	}
 
 	if isNewStore {
-		wal, err := OpenWAL(options.FS, walDir, dbID, 0, WALOptions{
-			MaxSegmentSize: options.WALMaxSegmentSize,
-			OnFailure:      s.setFailed,
-			Clock:          options.Clock,
-			Quarantine:     walQuarantine,
-			EncryptionKey:  options.EncryptionKey,
-		})
-		if err != nil {
-			closeErr := heapFile.Close()
-			return nil, errors.Join(fmt.Errorf("failed to open WAL: %w", err), closeErr)
+		if options.ExternalLog != nil {
+			s.externalLog = newExternalLog(*options.ExternalLog, s.Position)
+			s.wal = s.externalLog
+		} else {
+			wal, err := OpenWAL(options.FS, walDir, dbID, 0, WALOptions{
+				MaxSegmentSize: options.WALMaxSegmentSize,
+				OnFailure:      s.setFailed,
+				Clock:          options.Clock,
+				Quarantine:     walQuarantine,
+				EncryptionKey:  options.EncryptionKey,
+			})
+			if err != nil {
+				closeErr := heapFile.Close()
+				return nil, errors.Join(fmt.Errorf("failed to open WAL: %w", err), closeErr)
+			}
+			s.wal = wal
 		}
-		s.wal = wal
 		s.buddy = NewBuddyAllocator(512)
-		s.bp = NewBlockPool(heapFile, wal, s.buddy, dbID, BlockPoolOptions{
+		s.bp = NewBlockPool(heapFile, s.wal, s.buddy, dbID, BlockPoolOptions{
 			NumPoolBlocks: options.NumPoolBlocks,
 			HeapCipher:    heapCipher,
 		})
-		s.cp = NewCheckpointer(s.bp, heapFile, wal, s.metaFile, 0, 1)
+		s.cp = NewCheckpointer(s.bp, heapFile, s.wal, s.metaFile, 0, 1)
 	} else {
+		if options.ExternalLog != nil {
+			closeErr := heapFile.Close()
+			return nil, errors.Join(errors.New("reopening an existing store in external-log mode is not supported"), closeErr)
+		}
 		// Existing store: perform crash recovery scan and WAL redo replay
 		recoveryRes, err := Recover(options.FS, heapFile, dir, walDir, dbID, RecoveryOptions{
 			Quarantine:       options.Quarantine,
@@ -1388,31 +1423,40 @@ func (s *Engine) decompress(data []byte) ([]byte, error) {
 	return decompressValue(data, s.maxObjectSize)
 }
 
+func (s *Engine) allocatePageLocked(numBlocks int, lsn uint64) (uint64, *PageHandle, error) {
+	pageID, fromEmpty := s.emptyPages.Pop()
+	if !fromEmpty {
+		pageID = s.nextLogicalPage
+	}
+	handle, err := s.bp.AllocateNewPage(pageID, numBlocks, lsn)
+	if err != nil {
+		if fromEmpty {
+			s.emptyPages.Add(pageID)
+		}
+		return 0, nil, err
+	}
+	if !fromEmpty {
+		s.nextLogicalPage++
+	}
+	return pageID, handle, nil
+}
+
 func (s *Engine) putRecordIntoSlottedPageLocked(qKey string, payload []byte, lsn uint64, existing KeyIndexEntry, inIndex bool, isOversize bool) (uint64, uint32, error) {
 	var targetPage uint64
-	var isNewPage bool
+	var handle *PageHandle
+	var err error
 	if inIndex && existing.NumBlocks == 1 && existing.LogicalPage != 0 {
 		targetPage = existing.LogicalPage
 	} else if s.activeSlottedPage != 0 {
 		targetPage = s.activeSlottedPage
-	} else if p, ok := s.emptyPages.Pop(); ok {
-		targetPage = p
-		s.activeSlottedPage = targetPage
-		isNewPage = true
-	} else {
-		targetPage = s.nextLogicalPage
-		s.nextLogicalPage++
-		s.activeSlottedPage = targetPage
-		isNewPage = true
 	}
 
-	var handle *PageHandle
-	var err error
-	if isNewPage {
-		handle, err = s.bp.AllocateNewPage(targetPage, 1, lsn)
+	if targetPage == 0 {
+		targetPage, handle, err = s.allocatePageLocked(1, lsn)
 		if err != nil {
 			return 0, 0, err
 		}
+		s.activeSlottedPage = targetPage
 	} else {
 		handle, err = s.bp.PinPage(targetPage)
 		if err != nil {
@@ -1445,18 +1489,11 @@ func (s *Engine) putRecordIntoSlottedPageLocked(qKey string, payload []byte, lsn
 		handle.Unpin()
 
 		// Allocate next slotted page
-		if p, ok := s.emptyPages.Pop(); ok {
-			targetPage = p
-		} else {
-			targetPage = s.nextLogicalPage
-			s.nextLogicalPage++
-		}
-		s.activeSlottedPage = targetPage
-
-		handle, err = s.bp.AllocateNewPage(targetPage, 1, lsn)
+		targetPage, handle, err = s.allocatePageLocked(1, lsn)
 		if err != nil {
 			return 0, 0, err
 		}
+		s.activeSlottedPage = targetPage
 
 		handle.Desc.Mu.Lock()
 		slotted, err = WrapSlottedPage(handle.Block(0))
@@ -1482,14 +1519,17 @@ func (s *Engine) putRecordIntoSlottedPageLocked(qKey string, payload []byte, lsn
 	s.bp.MarkDirty(targetPage, lsn)
 	handle.Unpin()
 
-	// If old record was on a different page, delete its slot or clear its page
+	// If old record was on a different page, delete its slot or clear its page.
+	// The new page already holds the record, so any cleanup error is fatal.
 	if inIndex && (targetPage != existing.LogicalPage || existing.NumBlocks > 1) {
 		if existing.NumBlocks == 1 && existing.LogicalPage != 0 {
 			if delErr := s.deleteSlotFromPageLocked(existing.LogicalPage, existing.Slot, lsn); delErr != nil {
+				s.setFailed(delErr)
 				return 0, 0, delErr
 			}
 		} else if existing.NumBlocks > 1 {
 			if clrErr := s.clearLogicalPageLocked(existing.LogicalPage, lsn); clrErr != nil {
+				s.setFailed(clrErr)
 				return 0, 0, clrErr
 			}
 		}
@@ -1565,25 +1605,37 @@ func (s *Engine) applyPutLocked(qKey string, payload []byte, lsn uint64, isOvers
 	}
 
 	var targetPage uint64
+	var poppedEmpty bool
+	var allocatedNext bool
 	if inIndex && existing.NumBlocks > 1 && existing.LogicalPage != 0 {
 		// When replacing an existing multi-block record, reallocate the same logical page
 		// directly without writing an intermediate tombstone at the same LSN.
 		targetPage = existing.LogicalPage
 	} else if p, ok := s.emptyPages.Pop(); ok {
 		targetPage = p
+		poppedEmpty = true
 	} else {
 		targetPage = s.nextLogicalPage
-		s.nextLogicalPage++
+		allocatedNext = true
 	}
 
 	mbPage, err := NewMultiBlockPage(targetPage, lsn, qKey, payload)
 	if err != nil {
+		if poppedEmpty {
+			s.emptyPages.Add(targetPage)
+		}
 		return err
 	}
 
 	handle, err := s.bp.AllocateNewPage(targetPage, numBlocks, lsn)
 	if err != nil {
+		if poppedEmpty {
+			s.emptyPages.Add(targetPage)
+		}
 		return err
+	}
+	if allocatedNext {
+		s.nextLogicalPage++
 	}
 
 	handle.Desc.Mu.Lock()
@@ -1598,6 +1650,7 @@ func (s *Engine) applyPutLocked(qKey string, payload []byte, lsn uint64, isOvers
 	// If replacing an existing slotted record, delete its slot from the old slotted page.
 	if inIndex && existing.NumBlocks == 1 && existing.LogicalPage != 0 {
 		if err := s.deleteSlotFromPageLocked(existing.LogicalPage, existing.Slot, lsn); err != nil {
+			s.setFailed(err)
 			return err
 		}
 	}
@@ -1619,12 +1672,51 @@ func (s *Engine) applyPutLocked(qKey string, payload []byte, lsn uint64, isOvers
 	return nil
 }
 
+// removeSupersededOversizeLocked unlinks an old oversize file once the superseding LSN is durable.
+// In external-log mode, it unlinks immediately only when DurableLSN is already at or past lsn,
+// and otherwise leaves the file for quarantine so crash recovery keeps the previous version.
+func (s *Engine) removeSupersededOversizeLocked(fileName string, lsn uint64) error {
+	if fileName == "" || s.isInFlight(fileName) {
+		return nil
+	}
+	if s.externalLog != nil {
+		if s.externalLog.DurableLSN() < lsn {
+			return nil
+		}
+	} else {
+		if err := s.wal.SyncThrough(lsn); err != nil {
+			return err
+		}
+	}
+	return s.removeOversizeFileByName(fileName)
+}
+
 // Put writes an object to the engine.
 func (s *Engine) Put(tableName, key string, payload []byte) error {
 	if s.isFailed() {
 		return s.failErr()
 	}
+	if s.externalLog != nil {
+		return ErrExternalLogMode
+	}
+	return s.put(tableName, key, payload, 0)
+}
 
+// ApplyPut writes an object at caller-supplied external log position lsn.
+func (s *Engine) ApplyPut(tableName, key string, payload []byte, lsn uint64) error {
+	if s.isFailed() {
+		return s.failErr()
+	}
+	if s.externalLog == nil {
+		return ErrLocalWALMode
+	}
+	if lsn == 0 || lsn <= s.lastAppliedLSN.Load() {
+		return ErrNonMonotonicLSN
+	}
+	return s.put(tableName, key, payload, lsn)
+}
+
+func (s *Engine) put(tableName, key string, payload []byte, externalLSN uint64) error {
 	qKey := qualifyKey(tableName, key)
 
 	// Validate key length: a key over 65535 bytes cannot fit in the 16-bit key length field.
@@ -1696,6 +1788,9 @@ func (s *Engine) Put(tableName, key string, payload []byte) error {
 		if s.isFailed() {
 			return s.failErr()
 		}
+		if s.externalLog != nil && externalLSN <= s.lastAppliedLSN.Load() {
+			return ErrNonMonotonicLSN
+		}
 
 		s.keyMu.RLock()
 		existing, inIndex := s.keyIndex[qKey]
@@ -1727,6 +1822,9 @@ func (s *Engine) Put(tableName, key string, payload []byte) error {
 		if s.isFailed() {
 			return s.failErr()
 		}
+		if s.externalLog != nil && externalLSN <= s.lastAppliedLSN.Load() {
+			return ErrNonMonotonicLSN
+		}
 
 		s.keyMu.RLock()
 		existing, inIndex := s.keyIndex[qKey]
@@ -1743,30 +1841,30 @@ func (s *Engine) Put(tableName, key string, payload []byte) error {
 		}
 	}
 
-	lsn, err := s.wal.AppendRecord(&rec)
-	if err != nil {
-		s.setFailed(err)
-		return s.failErr()
+	lsn := externalLSN
+	if s.externalLog == nil {
+		var appendErr error
+		lsn, appendErr = s.wal.AppendRecord(&rec)
+		if appendErr != nil {
+			s.setFailed(appendErr)
+			return s.failErr()
+		}
 	}
 
 	if err := s.applyPutLocked(qKey, rec.Payload, lsn, isOversize); err != nil {
 		if errors.Is(err, ErrObjectOversize) {
 			return err
 		}
+		if errors.Is(err, ErrNotDurable) && !s.isFailed() {
+			return err
+		}
 		s.setFailed(err)
 		return s.failErr()
 	}
 
-	// Invariants 1 & 3: delete only after durable; skip files being written in flight (see removeOversizeFileByName).
-	if oldOversizeFile != "" && !s.isInFlight(oldOversizeFile) {
-		if err := s.wal.SyncThrough(lsn); err != nil {
-			s.setFailed(err)
-			return s.failErr()
-		}
-		if err := s.removeOversizeFileByName(oldOversizeFile); err != nil {
-			s.setFailed(err)
-			return s.failErr()
-		}
+	if err := s.removeSupersededOversizeLocked(oldOversizeFile, lsn); err != nil {
+		s.setFailed(err)
+		return s.failErr()
 	}
 
 	return nil
@@ -2061,18 +2159,13 @@ func (s *Engine) readIndexEntry(key, qKey string, entry KeyIndexEntry) ([]byte, 
 //   - The function doesn't append to the WAL.
 //   - It doesn't create, read or delete oversize value files.
 func (s *Engine) applyDeleteLocked(qKey string, lsn uint64) error {
-	s.keyMu.Lock()
+	s.keyMu.RLock()
 	entry, exists := s.keyIndex[qKey]
+	s.keyMu.RUnlock()
 	if !exists {
-		s.keyMu.Unlock()
 		s.recordAppliedLSN(lsn)
 		return nil
 	}
-	delete(s.keyIndex, qKey)
-	if entry.IsOversize {
-		GlobalMetrics.OversizeObjectsCount.Add(-1)
-	}
-	s.keyMu.Unlock()
 
 	if entry.IsOversize {
 		if entry.NumBlocks == 1 && entry.LogicalPage != 0 {
@@ -2092,6 +2185,13 @@ func (s *Engine) applyDeleteLocked(qKey string, lsn uint64) error {
 		}
 	}
 
+	s.keyMu.Lock()
+	delete(s.keyIndex, qKey)
+	if entry.IsOversize {
+		GlobalMetrics.OversizeObjectsCount.Add(-1)
+	}
+	s.keyMu.Unlock()
+
 	s.recordAppliedLSN(lsn)
 	return nil
 }
@@ -2101,41 +2201,70 @@ func (s *Engine) Delete(tableName, key string) error {
 	if s.isFailed() {
 		return s.failErr()
 	}
+	if s.externalLog != nil {
+		return ErrExternalLogMode
+	}
+	return s.delete(tableName, key, 0)
+}
 
+// ApplyDelete removes an object at caller-supplied external log position lsn.
+func (s *Engine) ApplyDelete(tableName, key string, lsn uint64) error {
+	if s.isFailed() {
+		return s.failErr()
+	}
+	if s.externalLog == nil {
+		return ErrLocalWALMode
+	}
+	if lsn == 0 {
+		return ErrNonMonotonicLSN
+	}
+	return s.delete(tableName, key, lsn)
+}
+
+func (s *Engine) delete(tableName, key string, externalLSN uint64) error {
 	s.writerMu.Lock()
 	defer s.writerMu.Unlock()
+
+	if s.isFailed() {
+		return s.failErr()
+	}
+	if s.externalLog != nil && externalLSN <= s.lastAppliedLSN.Load() {
+		return ErrNonMonotonicLSN
+	}
 
 	qKey := qualifyKey(tableName, key)
 
 	s.keyMu.RLock()
 	entry, exists := s.keyIndex[qKey]
 	s.keyMu.RUnlock()
-	if !exists {
+	if !exists && s.externalLog == nil {
 		return nil
 	}
 
-	rec := Record{
-		Type: RecordTypeDelete,
-		Key:  qKey,
-	}
-	lsn, err := s.wal.AppendRecord(&rec)
-	if err != nil {
-		s.setFailed(err)
-		return s.failErr()
-	}
-
-	if err := s.applyDeleteLocked(qKey, lsn); err != nil {
-		s.setFailed(err)
-		return s.failErr()
-	}
-
-	// Invariants 1 & 3: delete only after durable; skip files being written in flight (see removeOversizeFileByName).
-	if entry.IsOversize && entry.OversizeFileName != "" && !s.isInFlight(entry.OversizeFileName) {
-		if err := s.wal.SyncThrough(lsn); err != nil {
+	lsn := externalLSN
+	if s.externalLog == nil {
+		rec := Record{
+			Type: RecordTypeDelete,
+			Key:  qKey,
+		}
+		var err error
+		lsn, err = s.wal.AppendRecord(&rec)
+		if err != nil {
 			s.setFailed(err)
 			return s.failErr()
 		}
-		if err := s.removeOversizeFileByName(entry.OversizeFileName); err != nil {
+	}
+
+	if err := s.applyDeleteLocked(qKey, lsn); err != nil {
+		if errors.Is(err, ErrNotDurable) && !s.isFailed() {
+			return err
+		}
+		s.setFailed(err)
+		return s.failErr()
+	}
+
+	if exists && entry.IsOversize {
+		if err := s.removeSupersededOversizeLocked(entry.OversizeFileName, lsn); err != nil {
 			s.setFailed(err)
 			return s.failErr()
 		}
@@ -2234,6 +2363,9 @@ func (s *Engine) List(tableName string) ([]RecordItem, error) {
 func (s *Engine) Sync() error {
 	if s.isFailed() {
 		return s.failErr()
+	}
+	if s.externalLog != nil {
+		return ErrExternalLogMode
 	}
 	if err := s.wal.Sync(); err != nil {
 		s.setFailed(err)
