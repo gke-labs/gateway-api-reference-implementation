@@ -41,26 +41,6 @@ type CheckResult struct {
 	Expressions map[Expression]Type
 }
 
-type overloadKind int
-
-const (
-	overloadLen overloadKind = iota
-	overloadAdd
-	overloadOrder
-	overloadEqual
-	overloadIn
-	overloadSlice
-	overloadGet
-	overloadMatch
-	overloadDictKey
-)
-
-type deferredConstraint struct {
-	kind                      overloadKind
-	span                      Span
-	target, auxiliary, result Type
-}
-
 type localSlot struct {
 	slotType  Type
 	annotated bool
@@ -68,11 +48,16 @@ type localSlot struct {
 
 type flowResult struct{ returns, exits bool }
 
+type loopFrame struct {
+	continueSnapshots []map[string]localSlot
+	breakSnapshots    []map[string]localSlot
+}
+
 type functionState struct {
 	signature       *Function
 	hasReturnType   bool
 	accumulatedType Type
-	loopDepth       int
+	loops           []*loopFrame
 	recordedNodes   []Expression
 }
 
@@ -91,47 +76,6 @@ type checker struct {
 	functionNodes map[string][]Expression
 	constraints   []deferredConstraint
 	current       *functionState
-}
-
-var basicTypeNames = map[string]BasicType{
-	"bool": TypeBool, "int": TypeInt, "str": TypeString, "None": TypeNone,
-	"Request": TypeRequest, "Regex": TypeRegex, "PathTemplate": TypePathTemplate,
-	"Match": TypeMatch, "Action": TypeAction,
-}
-
-var builtinFunctions = map[string]*Function{
-	"url_query_escape":    {Parameters: []Type{TypeString}, Return: TypeString},
-	"url_path_escape":     {Parameters: []Type{TypeString}, Return: TypeString},
-	"url_segments_escape": {Parameters: []Type{TypeString}, Return: TypeString},
-	"html_escape":         {Parameters: []Type{TypeString}, Return: TypeString},
-	"str":                 {Parameters: []Type{TypeInt}, Return: TypeString},
-	"range":               {Parameters: []Type{TypeInt}, Return: &List{Element: TypeInt}},
-	"redirect":            {Parameters: []Type{TypeInt, TypeString}, Return: TypeAction},
-	"respond":             {Parameters: []Type{TypeInt, TypeString, &Nullable{Inner: &Dict{Key: TypeString, Value: TypeString}}}, Return: TypeAction},
-	"next":                {Return: TypeAction},
-}
-
-var requestFields = map[string]Type{
-	"method": TypeString, "scheme": TypeString, "host": TypeString,
-	"path": TypeString, "raw_query": TypeString,
-	"query": &Dict{Key: TypeString, Value: TypeString}, "headers": &Dict{Key: TypeString, Value: TypeString},
-}
-
-type methodSignature struct {
-	receiver   Type
-	parameters []Type
-	returnType Type
-}
-
-var uniqueMethods = map[string]methodSignature{
-	"startswith":   {receiver: TypeString, parameters: []Type{TypeString}, returnType: TypeBool},
-	"endswith":     {receiver: TypeString, parameters: []Type{TypeString}, returnType: TypeBool},
-	"strip_prefix": {receiver: TypeString, parameters: []Type{TypeString}, returnType: &Nullable{Inner: TypeString}},
-	"strip_suffix": {receiver: TypeString, parameters: []Type{TypeString}, returnType: &Nullable{Inner: TypeString}},
-	"lower":        {receiver: TypeString, returnType: TypeString},
-	"split":        {receiver: TypeString, parameters: []Type{TypeString}, returnType: &List{Element: TypeString}},
-	"named":        {receiver: TypeMatch, parameters: []Type{TypeString}, returnType: &Nullable{Inner: TypeString}},
-	"group":        {receiver: TypeMatch, parameters: []Type{TypeInt}, returnType: &Nullable{Inner: TypeString}},
 }
 
 // Check type-checks module using SCC topological inference, deferred overload
@@ -279,11 +223,6 @@ func (c *checker) registerTopLevel(name string, span Span, seen map[string]bool)
 	seen[name] = true
 }
 
-func isBuiltinName(name string) bool {
-	_, ok := builtinFunctions[name]
-	return ok || name == "len" || name == "re_compile" || name == "path_template"
-}
-
 func (c *checker) checkConstant(constant *ConstantDeclaration) {
 	if c.err != nil {
 		return
@@ -298,120 +237,6 @@ func (c *checker) checkConstant(constant *ConstantDeclaration) {
 	c.solveConstraints()
 	if c.err == nil {
 		c.constants[constant.Name] = c.unifier.Normalize(resolvedType)
-	}
-}
-
-// computeSCCs returns strongly connected components of the function call graph
-// in topological order with callees before callers using Tarjan's algorithm.
-func (c *checker) computeSCCs(functionOrder []string) [][]string {
-	adjacency := make(map[string][]string, len(functionOrder))
-	for _, name := range functionOrder {
-		declaration := c.declarations[name]
-		blocked := make(map[string]bool, len(declaration.Parameters))
-		for _, parameter := range declaration.Parameters {
-			blocked[parameter.Name] = true
-		}
-		var callees []string
-		collectFunctionCalls(declaration.Body, c.declarations, blocked, make(map[string]bool), &callees)
-		adjacency[name] = callees
-	}
-
-	nextIndex := 0
-	indices, lowLink, onStack := make(map[string]int), make(map[string]int), make(map[string]bool)
-	var stack []string
-	var components [][]string
-
-	var visit func(string)
-	visit = func(name string) {
-		indices[name], lowLink[name] = nextIndex, nextIndex
-		nextIndex++
-		stack = append(stack, name)
-		onStack[name] = true
-		for _, callee := range adjacency[name] {
-			if _, visited := indices[callee]; !visited {
-				visit(callee)
-				lowLink[name] = min(lowLink[name], lowLink[callee])
-			} else if onStack[callee] {
-				lowLink[name] = min(lowLink[name], indices[callee])
-			}
-		}
-		if lowLink[name] == indices[name] {
-			var component []string
-			for {
-				top := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				onStack[top] = false
-				component = append(component, top)
-				if top == name {
-					break
-				}
-			}
-			components = append(components, component)
-		}
-	}
-	for _, name := range functionOrder {
-		if _, visited := indices[name]; !visited {
-			visit(name)
-		}
-	}
-	return components
-}
-
-func collectFunctionCalls(statements []Statement, functions map[string]*FunctionDeclaration, blocked, seen map[string]bool, ordered *[]string) {
-	var walk func(...Expression)
-	walk = func(expressions ...Expression) {
-		for _, expression := range expressions {
-			switch node := expression.(type) {
-			case *FStringExpression:
-				walk(node.Parts...)
-			case *ListLiteral:
-				walk(node.Elements...)
-			case *TupleLiteral:
-				walk(node.Elements...)
-			case *DictLiteral:
-				for _, entry := range node.Entries {
-					walk(entry.Key, entry.Value)
-				}
-			case *UnaryExpression:
-				walk(node.Operand)
-			case *BinaryExpression:
-				walk(node.Left, node.Right)
-			case *CallExpression:
-				if identifier, ok := node.Callee.(*IdentifierExpression); ok {
-					if _, isFunction := functions[identifier.Name]; isFunction && !blocked[identifier.Name] && !seen[identifier.Name] {
-						seen[identifier.Name] = true
-						*ordered = append(*ordered, identifier.Name)
-					}
-				} else {
-					walk(node.Callee)
-				}
-				walk(node.Arguments...)
-			case *AttributeExpression:
-				walk(node.Object)
-			case *SliceExpression:
-				walk(node.Object, node.Start, node.End)
-			}
-		}
-	}
-	for _, statement := range statements {
-		switch node := statement.(type) {
-		case *AssignStatement:
-			walk(node.Value)
-		case *IfStatement:
-			for _, branch := range node.Branches {
-				walk(branch.Condition)
-				collectFunctionCalls(branch.Body, functions, blocked, seen, ordered)
-			}
-			collectFunctionCalls(node.Else, functions, blocked, seen, ordered)
-		case *ForStatement:
-			walk(node.Iterable)
-			collectFunctionCalls(node.Body, functions, blocked, seen, ordered)
-		case *WhileStatement:
-			walk(node.Condition)
-			collectFunctionCalls(node.Body, functions, blocked, seen, ordered)
-		case *ReturnStatement:
-			walk(node.Value)
-		}
 	}
 }
 
@@ -560,7 +385,7 @@ func (c *checker) checkStatement(statement Statement, locals map[string]localSlo
 		}
 		elementType := c.unifier.FreshVariable()
 		c.expect(node.Iterable, &List{Element: elementType}, locals, "for iterable")
-		c.checkLoopBody(node.Body, locals, func(loopLocals map[string]localSlot) {
+		c.checkLoopBody(node.Body, locals, node.Span, func(loopLocals map[string]localSlot) {
 			if len(node.Targets) == 1 {
 				c.bindLocal(node.Targets[0], c.unifier.Normalize(elementType), nil, node.Span, loopLocals)
 			} else {
@@ -568,7 +393,7 @@ func (c *checker) checkStatement(statement Statement, locals map[string]localSlo
 			}
 		})
 	case *WhileStatement:
-		c.checkLoopBody(node.Body, locals, func(loopLocals map[string]localSlot) {
+		c.checkLoopBody(node.Body, locals, node.Span, func(loopLocals map[string]localSlot) {
 			c.expect(node.Condition, TypeBool, loopLocals, "while condition")
 		})
 	case *ReturnStatement:
@@ -590,14 +415,20 @@ func (c *checker) checkStatement(statement Statement, locals map[string]localSlo
 		}
 		return flowResult{returns: true, exits: true}
 	case *BreakStatement:
-		if c.current.loopDepth == 0 {
+		if len(c.current.loops) == 0 {
 			c.fail(node.Span, "'break' is only allowed inside a loop")
+			return flowResult{exits: true}
 		}
+		frame := c.current.loops[len(c.current.loops)-1]
+		frame.breakSnapshots = append(frame.breakSnapshots, maps.Clone(locals))
 		return flowResult{exits: true}
 	case *ContinueStatement:
-		if c.current.loopDepth == 0 {
+		if len(c.current.loops) == 0 {
 			c.fail(node.Span, "'continue' is only allowed inside a loop")
+			return flowResult{exits: true}
 		}
+		frame := c.current.loops[len(c.current.loops)-1]
+		frame.continueSnapshots = append(frame.continueSnapshots, maps.Clone(locals))
 		return flowResult{exits: true}
 	case *PassStatement:
 	default:
@@ -610,15 +441,17 @@ func (c *checker) bindLocal(name string, valueType, annotatedType Type, span Spa
 	if c.err != nil {
 		return
 	}
-	if _, isConstant := c.constants[name]; isConstant {
-		c.fail(span, "cannot reassign top-level constant %q", name)
-		return
-	}
-	if _, isFunction := c.declarations[name]; isFunction || isBuiltinName(name) {
-		c.fail(span, "cannot reassign top-level function %q", name)
-		return
-	}
 	existing, exists := locals[name]
+	if !exists {
+		if _, isConstant := c.constants[name]; isConstant {
+			c.fail(span, "cannot reassign top-level constant %q", name)
+			return
+		}
+		if _, isFunction := c.declarations[name]; isFunction || isBuiltinName(name) {
+			c.fail(span, "cannot reassign top-level function %q", name)
+			return
+		}
+	}
 	if annotatedType != nil {
 		c.assign(span, valueType, annotatedType, fmt.Sprintf("cannot assign to %q", name))
 		if exists {
@@ -709,31 +542,62 @@ func (c *checker) mergeBranchLocals(target map[string]localSlot, branches []map[
 	maps.Copy(target, merged)
 }
 
-func (c *checker) checkLoopBody(body []Statement, locals map[string]localSlot, prepare func(map[string]localSlot)) {
+func (c *checker) checkLoopBody(body []Statement, locals map[string]localSlot, span Span, prepare func(map[string]localSlot)) {
 	if c.err != nil {
 		return
 	}
-	c.current.loopDepth++
-	defer func() { c.current.loopDepth-- }()
-
-	// A pre-existing local may widen from T to T | None during an iteration, so
-	// run at most one extra pass if any slot type widens to keep loops sound.
-	for pass := 0; pass < 2 && c.err == nil; pass++ {
+	// Under flat nullability each pre-existing local can widen at most once
+	// (on fallthrough or before continue), so at most len(locals)+1 passes
+	// reach a fixpoint. Break snapshots merge into post-loop locals on exit.
+	var lastBreakSnapshots []map[string]localSlot
+	for pass := 0; pass <= len(locals) && c.err == nil; pass++ {
+		frame := &loopFrame{}
+		c.current.loops = append(c.current.loops, frame)
 		loopLocals := maps.Clone(locals)
 		prepare(loopLocals)
-		c.checkBlock(body, loopLocals)
-		widened := false
-		for name, existing := range locals {
-			if updated, ok := loopLocals[name]; c.err == nil && ok && !existing.annotated &&
-				c.unifier.Normalize(existing.slotType).String() != c.unifier.Normalize(updated.slotType).String() {
-				locals[name] = localSlot{slotType: updated.slotType}
-				widened = true
-			}
-		}
-		if !widened {
+		bodyFlow := c.checkBlock(body, loopLocals)
+		c.current.loops = c.current.loops[:len(c.current.loops)-1]
+		if c.err != nil {
 			return
 		}
+		lastBreakSnapshots = frame.breakSnapshots
+		nextIterationSnapshots := frame.continueSnapshots
+		if !bodyFlow.exits {
+			nextIterationSnapshots = append(nextIterationSnapshots, loopLocals)
+		}
+		if !c.widenLocalsFromSnapshots(locals, nextIterationSnapshots, span) {
+			break
+		}
 	}
+	if c.err == nil && len(lastBreakSnapshots) > 0 {
+		c.widenLocalsFromSnapshots(locals, lastBreakSnapshots, span)
+	}
+}
+
+func (c *checker) widenLocalsFromSnapshots(locals map[string]localSlot, snapshots []map[string]localSlot, span Span) bool {
+	widened := false
+	for _, name := range slices.Sorted(maps.Keys(locals)) {
+		existing := locals[name]
+		if existing.annotated {
+			continue
+		}
+		mergedType := existing.slotType
+		for _, snapshot := range snapshots {
+			updated, ok := snapshot[name]
+			if !ok {
+				continue
+			}
+			mergedType = c.join(span, mergedType, updated.slotType, fmt.Sprintf("incompatible types for %q in loop", name))
+			if c.err != nil {
+				return false
+			}
+		}
+		if c.unifier.Normalize(existing.slotType).String() != c.unifier.Normalize(mergedType).String() {
+			locals[name] = localSlot{slotType: mergedType}
+			widened = true
+		}
+	}
+	return widened
 }
 
 func (c *checker) expect(expression Expression, expected Type, locals map[string]localSlot, context string) {
@@ -1028,134 +892,4 @@ func (c *checker) checkArguments(name string, parameters []Type, returnType Type
 		c.expect(argument, parameters[i], locals, fmt.Sprintf("argument %d to %q", i+1, name))
 	}
 	return returnType
-}
-
-func (c *checker) deferConstraint(constraint deferredConstraint) {
-	if c.err != nil {
-		return
-	}
-	if !c.resolveConstraint(constraint) && c.err == nil {
-		c.constraints = append(c.constraints, constraint)
-	}
-}
-
-func (c *checker) solveConstraints() {
-	for c.err == nil && len(c.constraints) > 0 {
-		progressed := false
-		remaining := c.constraints[:0]
-		for _, constraint := range c.constraints {
-			if c.resolveConstraint(constraint) {
-				progressed = true
-			} else if c.err != nil {
-				return
-			} else {
-				remaining = append(remaining, constraint)
-			}
-		}
-		c.constraints = remaining
-		if !progressed {
-			unresolved := c.constraints[0]
-			c.fail(unresolved.span, "cannot resolve overloaded operation on %s; add an explicit type annotation", c.unifier.Normalize(unresolved.target))
-		}
-	}
-}
-
-func (c *checker) resolveConstraint(constraint deferredConstraint) bool {
-	target := c.unifier.Normalize(constraint.target)
-	if _, isVariable := target.(*TypeVariable); isVariable {
-		return false
-	}
-	_, isList := target.(*List)
-	_, isDict := target.(*Dict)
-	switch constraint.kind {
-	case overloadLen:
-		if isList || isDict || target == TypeString {
-			return true
-		}
-		c.fail(constraint.span, "'len' requires str, list, or dict, got %s", target)
-	case overloadAdd:
-		if isList || target == TypeInt || target == TypeString {
-			return true
-		}
-		c.fail(constraint.span, "'+' requires int, str, or list, got %s", target)
-	case overloadOrder:
-		if target == TypeInt || target == TypeString {
-			return true
-		}
-		c.fail(constraint.span, "ordering comparison requires int or str, got %s", target)
-	case overloadEqual:
-		return c.checkEquatable(target, constraint.span)
-	case overloadIn:
-		var expected Type
-		switch container := target.(type) {
-		case *List:
-			expected = container.Element
-		case *Dict:
-			expected = container.Key
-		default:
-			if target != TypeString {
-				c.fail(constraint.span, "'in' requires str, list, or dict, got %s", target)
-				return false
-			}
-			expected = TypeString
-		}
-		c.assign(constraint.span, constraint.auxiliary, expected, "membership check")
-		return c.err == nil
-	case overloadSlice:
-		if isList || target == TypeString {
-			return true
-		}
-		c.fail(constraint.span, "slicing requires str or list, got %s", target)
-	case overloadGet:
-		var expectedKey, elementType Type
-		switch container := target.(type) {
-		case *List:
-			expectedKey, elementType = TypeInt, container.Element
-		case *Dict:
-			expectedKey, elementType = container.Key, container.Value
-		default:
-			c.fail(constraint.span, "method 'get' requires list or dict, got %s", target)
-			return false
-		}
-		c.assign(constraint.span, constraint.auxiliary, expectedKey, "method 'get' key mismatch")
-		c.unify(constraint.span, constraint.result, c.unifier.MakeNullable(elementType), "method 'get' result")
-		return c.err == nil
-	case overloadMatch:
-		if target == TypeRegex || target == TypePathTemplate {
-			return true
-		}
-		c.fail(constraint.span, "method 'match' requires Regex or PathTemplate, got %s", target)
-	case overloadDictKey:
-		if target == TypeString || target == TypeInt {
-			return true
-		}
-		c.fail(constraint.span, "dict key type must be str or int, got %s", target)
-	default:
-		c.fail(constraint.span, "unknown overload constraint")
-	}
-	return false
-}
-
-func (c *checker) checkEquatable(target Type, span Span) bool {
-	switch value := c.unifier.Normalize(target).(type) {
-	case *TypeVariable:
-		return false
-	case BasicType:
-		if value == TypeBool || value == TypeInt || value == TypeString {
-			return true
-		}
-	case *List:
-		return c.checkEquatable(value.Element, span)
-	case *Dict:
-		return c.checkEquatable(value.Key, span) && c.checkEquatable(value.Value, span)
-	case *Tuple:
-		for _, element := range value.Elements {
-			if !c.checkEquatable(element, span) {
-				return false
-			}
-		}
-		return true
-	}
-	c.fail(span, "equality comparison is not supported for %s", c.unifier.Normalize(target))
-	return false
 }

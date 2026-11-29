@@ -312,6 +312,42 @@ func TestCheckDeferredOverloads(t *testing.T) {
 		}
 	})
 
+	t.Run("append_query_and_fragment resolves deferred len via f-string", func(t *testing.T) {
+		module := moduleOf(
+			&filterlang.ConstantDeclaration{Name: "HOST", Value: stringLiteral("k8s.io")},
+			functionDeclaration("override_host", []filterlang.Parameter{parameter("HOST", nil)},
+				assign("HOST", stringLiteral("example.com")),
+				returnStatement(identifier("HOST")),
+			),
+			functionDeclaration("append_query_and_fragment",
+				[]filterlang.Parameter{parameter("base_url", nil), parameter("raw_query", nil), parameter("fragment", nil)},
+				assign("query_part", stringLiteral("")),
+				ifThen(
+					binary(filterlang.BinaryGreater, call(identifier("len"), identifier("raw_query")), intLiteral(0)),
+					assign("query_part", &filterlang.FStringExpression{Parts: []filterlang.Expression{stringLiteral("?"), identifier("raw_query")}}),
+				),
+				returnStatement(&filterlang.FStringExpression{
+					Parts: []filterlang.Expression{identifier("base_url"), identifier("query_part"), stringLiteral("#"), identifier("fragment")},
+				}),
+			),
+			handleFunction(
+				assign("host", call(identifier("override_host"), identifier("HOST"))),
+				assign("location", call(identifier("append_query_and_fragment"), identifier("host"), attribute(identifier("request"), "raw_query"), stringLiteral("top"))),
+				returnStatement(call(identifier("redirect"), intLiteral(302), identifier("location"))),
+			),
+		)
+		result, err := filterlang.Check(module)
+		if err != nil {
+			t.Fatalf("Check() unexpected error: %v", err)
+		}
+		if got := result.Functions["append_query_and_fragment"].Body.String(); got != "(str, str, str) -> str" {
+			t.Errorf("append_query_and_fragment = %q, want (str, str, str) -> str", got)
+		}
+		if got := result.Functions["override_host"].Body.String(); got != "(str) -> str" {
+			t.Errorf("override_host = %q, want (str) -> str", got)
+		}
+	})
+
 	ambiguousCases := []struct {
 		name     string
 		function *filterlang.FunctionDeclaration
@@ -518,6 +554,26 @@ func TestCheckErrors(t *testing.T) {
 			wantMessage: "does not return on all control-flow paths",
 		},
 		{
+			name: "missing return after while True",
+			module: moduleOf(handleFunction(&filterlang.WhileStatement{
+				Condition: boolLiteral(true),
+				Body:      []filterlang.Statement{returnStatement(call(identifier("next")))},
+			})),
+			wantMessage: "does not return on all control-flow paths",
+		},
+		{
+			name: "for rejects non-list iterable",
+			module: moduleOf(handleFunction(
+				&filterlang.ForStatement{
+					Targets:  []string{"ch"},
+					Iterable: attribute(identifier("request"), "path"),
+					Body:     []filterlang.Statement{&filterlang.PassStatement{}},
+				},
+				returnStatement(call(identifier("next"))),
+			)),
+			wantMessage: "for iterable requires list[",
+		},
+		{
 			name:        "missing handle entry point",
 			module:      moduleOf(functionDeclaration("helper", []filterlang.Parameter{parameter("value", namedType("int"))}, returnStatement(identifier("value")))),
 			wantMessage: "must define entry-point function 'handle'",
@@ -578,6 +634,43 @@ func TestCheckErrors(t *testing.T) {
 				returnStatement(call(identifier("next"))),
 			)),
 			wantMessage: "cannot unify",
+		},
+		{
+			name: "loop widening before continue invalidates earlier non-null use",
+			module: moduleOf(handleFunction(
+				assign("text", stringLiteral("init")),
+				&filterlang.WhileStatement{
+					Condition: boolLiteral(true),
+					Body: []filterlang.Statement{
+						assign("joined", binary(filterlang.BinaryAdd, identifier("text"), stringLiteral("!"))),
+						ifThen(
+							binary(filterlang.BinaryEqual, attribute(identifier("request"), "path"), stringLiteral("/")),
+							assign("text", noneLiteral()),
+							&filterlang.ContinueStatement{},
+						),
+					},
+				},
+				returnStatement(call(identifier("next"))),
+			)),
+			wantMessage: "cannot unify",
+		},
+		{
+			name: "loop widening before break propagates to post-loop locals",
+			module: moduleOf(handleFunction(
+				assign("text", stringLiteral("init")),
+				&filterlang.WhileStatement{
+					Condition: boolLiteral(true),
+					Body: []filterlang.Statement{
+						ifThen(
+							binary(filterlang.BinaryEqual, attribute(identifier("request"), "path"), stringLiteral("/")),
+							assign("text", noneLiteral()),
+							&filterlang.BreakStatement{},
+						),
+					},
+				},
+				returnStatement(call(identifier("redirect"), intLiteral(302), identifier("text"))),
+			)),
+			wantMessage: "requires str, got str | None",
 		},
 		{
 			name: "tuple unpacking arity mismatch",
