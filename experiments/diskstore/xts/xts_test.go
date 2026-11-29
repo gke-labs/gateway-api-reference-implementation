@@ -178,9 +178,87 @@ func TestBufferValidationPanics(t *testing.T) {
 	cipher.Decrypt(shared[0:32], shared[32:64], 1)
 }
 
-// FuzzCipher compares Encrypt and Decrypt with golang.org/x/crypto/xts across
-// random keys, sector numbers, and lengths, including in-place operation where
-// dst and src are the same slice.
+// TestBatchBoundaries checks Encrypt and Decrypt against both the pure Go
+// reference implementation and golang.org/x/crypto/xts across lengths that
+// exercise every remainder modulo the 8-block assembly batch size and across
+// multiple 4 KiB sectors.
+func TestBatchBoundaries(t *testing.T) {
+	lengths := []int{
+		4096,
+		4096 + 16,
+		4096 + 48,
+		4096 + 112,
+		8192,
+		12288,
+		12288 + 112,
+	}
+	for blocks := 1; blocks <= 25; blocks++ {
+		lengths = append(lengths, blocks*aes.BlockSize)
+	}
+
+	for _, keySize := range []int{32, 64} {
+		key := make([]byte, keySize)
+		for i := range key {
+			key[i] = byte(i*17 + keySize)
+		}
+		gotCipher, err := xts.NewCipher(key)
+		if err != nil {
+			t.Fatalf("xts.NewCipher(len=%d): %v", keySize, err)
+		}
+		referenceCipher, err := referencexts.NewCipher(aes.NewCipher, key)
+		if err != nil {
+			t.Fatalf("referencexts.NewCipher(len=%d): %v", keySize, err)
+		}
+
+		for _, length := range lengths {
+			plaintext := make([]byte, length)
+			for i := range plaintext {
+				plaintext[i] = byte(i*29 + length)
+			}
+			sectorNum := uint64(length)*0x9e3779b97f4a7c15 + uint64(keySize)
+
+			gotCiphertext := make([]byte, length)
+			genericCiphertext := make([]byte, length)
+			referenceCiphertext := make([]byte, length)
+			gotCipher.Encrypt(gotCiphertext, plaintext, sectorNum)
+			xts.EncryptGeneric(gotCipher, genericCiphertext, plaintext, sectorNum)
+			referenceCipher.Encrypt(referenceCiphertext, plaintext, sectorNum)
+			if !bytes.Equal(gotCiphertext, genericCiphertext) {
+				t.Fatalf("Encrypt active vs Go mismatch for keyLen=%d len=%d", keySize, length)
+			}
+			if !bytes.Equal(gotCiphertext, referenceCiphertext) {
+				t.Fatalf("Encrypt active vs x/crypto mismatch for keyLen=%d len=%d", keySize, length)
+			}
+
+			gotPlaintext := make([]byte, length)
+			genericPlaintext := make([]byte, length)
+			gotCipher.Decrypt(gotPlaintext, gotCiphertext, sectorNum)
+			xts.DecryptGeneric(gotCipher, genericPlaintext, gotCiphertext, sectorNum)
+			if !bytes.Equal(gotPlaintext, genericPlaintext) {
+				t.Fatalf("Decrypt active vs Go mismatch for keyLen=%d len=%d", keySize, length)
+			}
+			if !bytes.Equal(gotPlaintext, plaintext) {
+				t.Fatalf("Decrypt did not recover plaintext for keyLen=%d len=%d", keySize, length)
+			}
+
+			inPlace := append([]byte(nil), plaintext...)
+			gotCipher.Encrypt(inPlace, inPlace, sectorNum)
+			if !bytes.Equal(inPlace, referenceCiphertext) {
+				t.Fatalf("in-place Encrypt mismatch for keyLen=%d len=%d", keySize, length)
+			}
+			gotCipher.Decrypt(inPlace, inPlace, sectorNum)
+			if !bytes.Equal(inPlace, plaintext) {
+				t.Fatalf("in-place Decrypt mismatch for keyLen=%d len=%d", keySize, length)
+			}
+		}
+	}
+}
+
+// FuzzCipher compares the active Encrypt and Decrypt path against both the pure
+// Go reference code and golang.org/x/crypto/xts across random keys, sector
+// numbers, and lengths from 16 bytes up to several 4 KiB blocks, including
+// lengths that are not a multiple of the assembly batch size and in-place
+// operation where dst and src are the same slice.
 func FuzzCipher(f *testing.F) {
 	seedData := func(length int) []byte {
 		data := make([]byte, length)
@@ -200,9 +278,14 @@ func FuzzCipher(f *testing.F) {
 	f.Add(uint8(0), seedKey(32, 0), uint64(0), seedData(0))
 	f.Add(uint8(0), seedKey(32, 1), uint64(1), seedData(16))
 	f.Add(uint8(0), seedKey(32, 2), uint64(0xff), seedData(48))
-	f.Add(uint8(1), seedKey(64, 3), uint64(0x3333333333), seedData(512))
-	f.Add(uint8(1), seedKey(64, 4), uint64(math.MaxUint64), seedData(4096))
-	f.Add(uint8(1), seedKey(64, 5), uint64(42), seedData(8192))
+	f.Add(uint8(0), seedKey(32, 3), uint64(7), seedData(112))
+	f.Add(uint8(0), seedKey(32, 4), uint64(8), seedData(128))
+	f.Add(uint8(0), seedKey(32, 5), uint64(9), seedData(144))
+	f.Add(uint8(1), seedKey(64, 6), uint64(0x3333333333), seedData(512))
+	f.Add(uint8(1), seedKey(64, 7), uint64(math.MaxUint64), seedData(4096))
+	f.Add(uint8(1), seedKey(64, 8), uint64(4144), seedData(4096+48))
+	f.Add(uint8(1), seedKey(64, 9), uint64(42), seedData(8192))
+	f.Add(uint8(1), seedKey(64, 10), uint64(12400), seedData(12288+112))
 
 	validKeySizes := [2]int{32, 64}
 
@@ -223,24 +306,34 @@ func FuzzCipher(f *testing.F) {
 			t.Fatalf("referencexts.NewCipher(len=%d): %v", len(key), err)
 		}
 
-		// Disjoint buffers.
+		// Disjoint buffers: compare active path, Go reference path, and x/crypto/xts.
 		gotCiphertext := make([]byte, plaintextLength)
+		genericCiphertext := make([]byte, plaintextLength)
 		referenceCiphertext := make([]byte, plaintextLength)
 		gotCipher.Encrypt(gotCiphertext, plaintext, sectorNum)
+		xts.EncryptGeneric(gotCipher, genericCiphertext, plaintext, sectorNum)
 		referenceCipher.Encrypt(referenceCiphertext, plaintext, sectorNum)
+		if !bytes.Equal(gotCiphertext, genericCiphertext) {
+			t.Fatalf("Encrypt mismatch against Go code for keyLen=%d sector=%d len=%d", len(key), sectorNum, plaintextLength)
+		}
 		if !bytes.Equal(gotCiphertext, referenceCiphertext) {
-			t.Fatalf("Encrypt mismatch for keyLen=%d sector=%d len=%d", len(key), sectorNum, plaintextLength)
+			t.Fatalf("Encrypt mismatch against x/crypto for keyLen=%d sector=%d len=%d", len(key), sectorNum, plaintextLength)
 		}
 		if !bytes.Equal(plaintext, originalPlaintext) {
 			t.Fatalf("Encrypt modified src slice")
 		}
 
 		gotPlaintext := make([]byte, plaintextLength)
+		genericPlaintext := make([]byte, plaintextLength)
 		referencePlaintext := make([]byte, plaintextLength)
 		gotCipher.Decrypt(gotPlaintext, gotCiphertext, sectorNum)
+		xts.DecryptGeneric(gotCipher, genericPlaintext, gotCiphertext, sectorNum)
 		referenceCipher.Decrypt(referencePlaintext, referenceCiphertext, sectorNum)
+		if !bytes.Equal(gotPlaintext, genericPlaintext) {
+			t.Fatalf("Decrypt mismatch against Go code for keyLen=%d sector=%d len=%d", len(key), sectorNum, plaintextLength)
+		}
 		if !bytes.Equal(gotPlaintext, referencePlaintext) {
-			t.Fatalf("Decrypt mismatch against reference for keyLen=%d sector=%d len=%d", len(key), sectorNum, plaintextLength)
+			t.Fatalf("Decrypt mismatch against x/crypto for keyLen=%d sector=%d len=%d", len(key), sectorNum, plaintextLength)
 		}
 		if !bytes.Equal(gotPlaintext, originalPlaintext) {
 			t.Fatalf("Decrypt did not recover plaintext for keyLen=%d sector=%d len=%d", len(key), sectorNum, plaintextLength)
@@ -249,12 +342,25 @@ func FuzzCipher(f *testing.F) {
 		// In-place buffers where dst and src are the same slice.
 		inPlace := append([]byte(nil), originalPlaintext...)
 		gotCipher.Encrypt(inPlace, inPlace, sectorNum)
+		if !bytes.Equal(inPlace, genericCiphertext) {
+			t.Fatalf("in-place Encrypt mismatch against Go code for keyLen=%d sector=%d len=%d", len(key), sectorNum, plaintextLength)
+		}
 		if !bytes.Equal(inPlace, referenceCiphertext) {
-			t.Fatalf("in-place Encrypt mismatch for keyLen=%d sector=%d len=%d", len(key), sectorNum, plaintextLength)
+			t.Fatalf("in-place Encrypt mismatch against x/crypto for keyLen=%d sector=%d len=%d", len(key), sectorNum, plaintextLength)
 		}
 		gotCipher.Decrypt(inPlace, inPlace, sectorNum)
 		if !bytes.Equal(inPlace, originalPlaintext) {
 			t.Fatalf("in-place Decrypt mismatch for keyLen=%d sector=%d len=%d", len(key), sectorNum, plaintextLength)
+		}
+
+		genericInPlace := append([]byte(nil), originalPlaintext...)
+		xts.EncryptGeneric(gotCipher, genericInPlace, genericInPlace, sectorNum)
+		if !bytes.Equal(genericInPlace, referenceCiphertext) {
+			t.Fatalf("in-place Go Encrypt mismatch for keyLen=%d sector=%d len=%d", len(key), sectorNum, plaintextLength)
+		}
+		xts.DecryptGeneric(gotCipher, genericInPlace, genericInPlace, sectorNum)
+		if !bytes.Equal(genericInPlace, originalPlaintext) {
+			t.Fatalf("in-place Go Decrypt mismatch for keyLen=%d sector=%d len=%d", len(key), sectorNum, plaintextLength)
 		}
 
 		// Oversized destination buffer must leave trailing bytes untouched.

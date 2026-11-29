@@ -399,3 +399,45 @@ Measures DiskStore `Open` recovery duration before (commit `56c1146`, where `Rec
 
 - Eliminating the second heap pass cuts `Open` recovery time by 43%–55% on the uncompressed configurations, where heap scanning and decryption dominate recovery.
 - On `DiskStore (zstd)` (especially the 4.89 MB JSON heap file) and the unencrypted 64 MB pool JSON run, WAL scanning and block-pool arena allocation represent a larger share of `Open`, so removing the second heap pass reduces total recovery time by 28%–44%.
+
+---
+
+## 8. 4 KiB Block Cipher Microbenchmarks (`BenchmarkBlockCipher4KiB`)
+
+Measures 4 KiB AES-256 block cipher throughput for `experiments/diskstore/xts` (amd64 AES-NI assembly path and pure Go path), `golang.org/x/crypto/xts`, and Go's standard library AES-256-CTR.
+
+### Environment & Commands
+
+- **Date:** 2026-11-29
+- **Machine:** AMD EPYC 9B14 (60 vCPUs, 235 GiB RAM, Linux 6.12.110+ x86_64)
+- **Go Version:** `go1.27.4 linux/amd64`
+- **Runs:** 5 runs per build (`-count=5`); tables report the median across the 5 runs.
+- **Commands:**
+  ```bash
+  # Default build (amd64 AES-NI assembly for experiments/diskstore/xts and crypto/aes)
+  go test -run=^$ -bench=^BenchmarkBlockCipher4KiB$ -benchmem -count=5 ./experiments/diskstore/engine
+
+  # Pure Go build (disables assembly in experiments/diskstore/xts and stdlib crypto/aes)
+  go test -tags purego -run=^$ -bench=^BenchmarkBlockCipher4KiB$ -benchmem -count=5 ./experiments/diskstore/engine
+  ```
+
+### Results (Median of 5 Runs, 4 KiB Blocks)
+
+| Implementation | Build | Median Latency | Median Throughput | Allocations |
+| :--- | :--- | :---: | :---: | :---: |
+| `DiskstoreXTS_Encrypt` (amd64 AES-NI asm) | default | 699.9 ns/op | 5,852.03 MB/s | 0 B/op, 0 allocs/op |
+| `DiskstoreXTS_Decrypt` (amd64 AES-NI asm) | default | 700.3 ns/op | 5,848.89 MB/s | 0 B/op, 0 allocs/op |
+| `DiskstoreXTS_Encrypt` (Go path) | `-tags purego` | 22,085 ns/op | 185.47 MB/s | 0 B/op, 0 allocs/op |
+| `DiskstoreXTS_Decrypt` (Go path) | `-tags purego` | 21,850 ns/op | 187.46 MB/s | 0 B/op, 0 allocs/op |
+| `XTS_Encrypt` (`golang.org/x/crypto/xts`) | default | 11,415 ns/op | 358.83 MB/s | 0 B/op, 0 allocs/op |
+| `XTS_Decrypt` (`golang.org/x/crypto/xts`) | default | 11,307 ns/op | 362.26 MB/s | 0 B/op, 0 allocs/op |
+| `XTS_Encrypt` (`golang.org/x/crypto/xts`) | `-tags purego` | 28,342 ns/op | 144.52 MB/s | 0 B/op, 0 allocs/op |
+| `XTS_Decrypt` (`golang.org/x/crypto/xts`) | `-tags purego` | 28,385 ns/op | 144.30 MB/s | 0 B/op, 0 allocs/op |
+| `AES256_CTR` (`crypto/aes` + `cipher.NewCTR`) | default | 626.9 ns/op | 6,533.91 MB/s | 0 B/op, 0 allocs/op |
+| `AES256_CTR` (`crypto/aes` + `cipher.NewCTR`) | `-tags purego` | 21,452 ns/op | 190.94 MB/s | 0 B/op, 0 allocs/op |
+
+### Observations
+
+- Pipelining 8 AES blocks per loop iteration in `xts_amd64.s` reaches 5,852 MB/s for encryption and 5,849 MB/s for decryption on 4 KiB blocks, about 16x the throughput of `golang.org/x/crypto/xts` (359–362 MB/s) and within 11% of Go's standard library 8-way AES-NI `AES256_CTR` (6,534 MB/s).
+- Building with `-tags purego` disables assembly in both `experiments/diskstore/xts` and Go's standard library `crypto/aes`, so both run software AES (~185–187 MB/s for `DiskstoreXTS` and ~144 MB/s for `golang.org/x/crypto/xts`). On the same machine before adding `xts_amd64.s` (commit `f53b4bf`), the Go XTS loop calling standard library AES-NI single-block `crypto/aes` measured 7,229 ns/op (566.58 MB/s) for encrypt and 7,204 ns/op (568.57 MB/s) for decrypt.
+
