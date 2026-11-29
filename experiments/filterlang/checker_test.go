@@ -179,8 +179,8 @@ func TestCheckInferenceAndHostAPI(t *testing.T) {
 			t.Errorf("Constants[%q] = %q, want %q", name, got, want)
 		}
 	}
-	if got := result.Functions["handle"].Body.String(); got != "(Request) -> Action" {
-		t.Errorf("Functions[handle] = %q, want (Request) -> Action", got)
+	if got := result.Functions["handle"].Body.String(); got != "(const Request) -> Action" {
+		t.Errorf("Functions[handle] = %q, want (const Request) -> Action", got)
 	}
 }
 
@@ -307,8 +307,8 @@ func TestCheckDeferredOverloads(t *testing.T) {
 		if got := result.Functions["inspect_text"].Body.String(); got != "(str, str) -> str" {
 			t.Errorf("inspect_text = %q, want (str, str) -> str", got)
 		}
-		if got := result.Functions["lookup_query"].Body.String(); got != "(dict[str, str], Regex) -> str | None" {
-			t.Errorf("lookup_query = %q, want (dict[str, str], Regex) -> str | None", got)
+		if got := result.Functions["lookup_query"].Body.String(); got != "(const dict[str, str], const Regex) -> str | None" {
+			t.Errorf("lookup_query = %q, want (const dict[str, str], const Regex) -> str | None", got)
 		}
 	})
 

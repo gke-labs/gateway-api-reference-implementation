@@ -226,6 +226,9 @@ func (p *parser) parseStatement() Statement {
 
 func (p *parser) parseAssignStatement() Statement {
 	firstToken := p.consumeNode()
+	if p.check(TokenDot) || p.check(TokenLeftBracket) {
+		return p.parseTargetAssignStatement(firstToken)
+	}
 	targets := []string{firstToken.Literal}
 	var typeAnnotation TypeAnnotation
 	switch p.current().Kind {
@@ -243,6 +246,46 @@ func (p *parser) parseAssignStatement() Statement {
 	value := p.parseExpression(precedenceLowest)
 	p.expect(TokenNewline, "after assignment")
 	return &AssignStatement{Targets: targets, Type: typeAnnotation, Value: value, Span: firstToken.Span.Merge(nodeSpan(value))}
+}
+
+func (p *parser) parseTargetAssignStatement(firstToken Token) Statement {
+	target := Expression(&IdentifierExpression{Name: firstToken.Literal, Span: firstToken.Span})
+	for p.err == nil {
+		switch p.current().Kind {
+		case TokenDot:
+			p.advance()
+			attributeToken := p.expect(TokenIdentifier, "for attribute name")
+			p.countNode(attributeToken.Span)
+			if p.match(TokenAssign) {
+				value := p.parseExpression(precedenceLowest)
+				p.expect(TokenNewline, "after assignment")
+				return &AttributeAssignStatement{
+					Object: target, Attribute: attributeToken.Literal, Value: value,
+					Span: firstToken.Span.Merge(nodeSpan(value)),
+				}
+			}
+			target = &AttributeExpression{
+				Object: target, Attribute: attributeToken.Literal,
+				Span: nodeSpan(target).Merge(attributeToken.Span),
+			}
+		case TokenLeftBracket:
+			p.advance()
+			index := p.parseExpression(precedenceLowest)
+			closeToken := p.expect(TokenRightBracket, "after index expression")
+			p.countNode(closeToken.Span)
+			p.expect(TokenAssign, "in index assignment")
+			value := p.parseExpression(precedenceLowest)
+			p.expect(TokenNewline, "after assignment")
+			return &IndexAssignStatement{
+				Object: target, Index: index, Value: value,
+				Span: firstToken.Span.Merge(nodeSpan(value)),
+			}
+		default:
+			p.fail(p.current().Span, "expected '=' in assignment, got %s", p.current())
+			return nil
+		}
+	}
+	return nil
 }
 
 func (p *parser) parseIfStatement() Statement {

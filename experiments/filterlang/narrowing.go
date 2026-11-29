@@ -131,6 +131,29 @@ func (c *checker) nullableHint(expression Expression, actual, expected Type, loc
 	return localNarrowingHint(expression, locals)
 }
 
+func (c *checker) constHint(actual, expected Type) string {
+	normalizedActual := c.unifier.Normalize(actual)
+	normalizedExpected := c.unifier.Normalize(expected)
+	actualInner, _ := unwrapNullable(normalizedActual)
+	expectedInner, _ := unwrapNullable(normalizedExpected)
+	if _, actualConst := actualInner.(*Const); !actualConst {
+		return ""
+	}
+	if _, expectedConst := expectedInner.(*Const); expectedConst {
+		return ""
+	}
+	if _, expectedInferred := expectedInner.(*inferredConst); expectedInferred {
+		return ""
+	}
+	saved := c.unifier.snapshot()
+	assignableAsConst := c.unifier.Assign(normalizedActual, c.unifier.MakeConst(normalizedExpected)) == nil
+	c.unifier.restore(saved)
+	if !assignableAsConst {
+		return ""
+	}
+	return fmt.Sprintf("this %s value is read-only and cannot be passed where a mutable value is required", plainType(normalizedActual))
+}
+
 func (c *checker) conditionHint(expression Expression, actual Type, locals map[string]localSlot) string {
 	normalizedActual := c.unifier.Normalize(actual)
 	nullable, ok := normalizedActual.(*Nullable)

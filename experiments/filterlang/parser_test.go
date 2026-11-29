@@ -151,6 +151,13 @@ func assertValidSpans(t *testing.T, node filterlang.Node) {
 	case *filterlang.AssignStatement:
 		assertValidSpans(t, typed.Type)
 		assertValidSpans(t, typed.Value)
+	case *filterlang.AttributeAssignStatement:
+		assertValidSpans(t, typed.Object)
+		assertValidSpans(t, typed.Value)
+	case *filterlang.IndexAssignStatement:
+		assertValidSpans(t, typed.Object)
+		assertValidSpans(t, typed.Index)
+		assertValidSpans(t, typed.Value)
 	case *filterlang.IfStatement:
 		for _, branch := range typed.Branches {
 			if !branch.Span.IsValid() {
@@ -525,8 +532,12 @@ return 1`, makeSpan(2, 1, 2, 7), "expected INDENT"},
         pass`, makeSpan(2, 5, 2, 9), "expected statement"},
 		{"bare expression statement", `def f():
     foo(1)`, makeSpan(2, 8, 2, 9), "expected '=', ':', or ','"},
-		{"attribute assignment", `def f():
-    a.b = 1`, makeSpan(2, 6, 2, 7), "expected '=', ':', or ','"},
+		{"bare attribute expression", `def f():
+    a.b`, makeSpan(2, 8, 2, 8), "expected '=' in assignment"},
+		{"bare method call statement", `def f():
+    a.b(1)`, makeSpan(2, 8, 2, 9), "expected '=' in assignment"},
+		{"bare index expression", `def f():
+    a[0]`, makeSpan(2, 9, 2, 9), "expected = in index assignment"},
 		{"annotated tuple assignment", `def f():
     a, b: int = x`, makeSpan(2, 9, 2, 10), "expected = in assignment"},
 		{"trailing comma in assign target", `def f():

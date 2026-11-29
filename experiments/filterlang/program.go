@@ -161,6 +161,10 @@ func (c *patternCompiler) visitStatements(statements []Statement) {
 		switch node := statement.(type) {
 		case *AssignStatement:
 			c.visitExpressions(node.Value)
+		case *AttributeAssignStatement:
+			c.visitExpressions(node.Object, node.Value)
+		case *IndexAssignStatement:
+			c.visitExpressions(node.Object, node.Index, node.Value)
 		case *IfStatement:
 			for _, branch := range node.Branches {
 				c.visitExpressions(branch.Condition)

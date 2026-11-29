@@ -31,7 +31,8 @@ import (
 // ErrInvalidOutput reports an unsafe or invalid HTTP redirect or response action.
 var ErrInvalidOutput = errors.New("invalid HTTP output")
 
-// Request is an immutable HTTP request snapshot passed to Program.Eval.
+// Request is an HTTP request snapshot passed to Program.Eval. Scripts receive
+// it as a read-only const Request enforced by the type checker.
 type Request struct {
 	Method, Scheme, Host, Path, RawQuery string
 	Query, Headers                       map[string]string

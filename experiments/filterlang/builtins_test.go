@@ -218,7 +218,7 @@ def handle(request):
 	}
 	quantified := &filterlang.TypeVariable{ID: firstItemScheme.Variables[0].ID}
 	wantFirstItem := (&filterlang.Function{
-		Parameters: []filterlang.Type{&filterlang.List{Element: quantified}},
+		Parameters: []filterlang.Type{&filterlang.Const{Inner: &filterlang.List{Element: quantified}}},
 		Return:     &filterlang.Nullable{Inner: quantified},
 	}).String()
 	if got := firstItemScheme.Body.String(); got != wantFirstItem {
