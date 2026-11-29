@@ -74,12 +74,13 @@ type InitLimits struct {
 // EvalLimits bounds per-request function evaluation.
 // Zero or negative fields use the corresponding Default* constants.
 type EvalLimits struct {
-	MaxSteps         int
-	MaxCallDepth     int
-	MaxRangeLen      int
-	MaxCollectionLen int
-	MaxStringBytes   int
-	MaxAllocBytes    int
+	MaxSteps             int
+	MaxCallDepth         int
+	MaxRangeLen          int
+	MaxCollectionLen     int
+	MaxStringBytes       int
+	MaxAllocBytes        int
+	AllowedRedirectHosts []string
 }
 
 // Budget tracks and enforces step, call-depth, size, and allocation caps.
@@ -93,6 +94,7 @@ type Budget struct {
 	maxCollectionLen              int
 	maxStringBytes                int
 	maxAllocBytes, allocBytesUsed int
+	allowedRedirectHosts          map[string]struct{}
 }
 
 func newBudget(maxSteps, maxCallDepth, maxRangeLen, maxCollectionLen, maxStringBytes, maxAllocBytes int) *Budget {
