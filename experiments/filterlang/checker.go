@@ -153,7 +153,11 @@ func (c *checker) assign(span Span, source, target Type, context string) {
 		return
 	}
 	if err := c.unifier.Assign(source, target); err != nil {
-		c.fail(span, "%s: %v", context, err)
+		if hint := c.constHint(source, target); hint != "" {
+			c.failWithHint(span, hint, "%s: requires mutable %s, got read-only %s", context, plainType(c.unifier.Normalize(target)), plainType(c.unifier.Normalize(source)))
+			return
+		}
+		c.fail(span, "%s: cannot assign %s to %s", context, plainType(c.unifier.Normalize(source)), plainType(c.unifier.Normalize(target)))
 	}
 }
 
@@ -162,8 +166,12 @@ func (c *checker) assignValue(expression Expression, span Span, source, target T
 		return
 	}
 	if err := c.unifier.Assign(source, target); err != nil {
+		if hint := c.constHint(source, target); hint != "" {
+			c.failWithHint(span, hint, "%s: requires mutable %s, got read-only %s", context, plainType(c.unifier.Normalize(target)), plainType(c.unifier.Normalize(source)))
+			return
+		}
 		hint := c.nullableHint(expression, source, target, locals)
-		c.failWithHint(span, hint, "%s: %v", context, err)
+		c.failWithHint(span, hint, "%s: cannot assign %s to %s", context, plainType(c.unifier.Normalize(source)), plainType(c.unifier.Normalize(target)))
 	}
 }
 
@@ -224,7 +232,7 @@ func (c *checker) checkModule(module *Module) {
 	}
 	for _, constant := range constants {
 		if c.err == nil && len(c.unifier.FreeVariables(c.constants[constant.Name])) > 0 {
-			c.fail(constant.Span, "constant %q has unresolved type %s; add an explicit type annotation", constant.Name, c.unifier.Normalize(c.constants[constant.Name]))
+			c.fail(constant.Span, "constant %q has unresolved type %s; add an explicit type annotation", constant.Name, plainType(c.unifier.Normalize(c.constants[constant.Name])))
 		}
 	}
 	c.checkResolvedNodes(c.constantNodes, nil)
@@ -248,7 +256,7 @@ func (c *checker) checkResolvedNodes(nodes []Expression, allowed map[int]bool) {
 		resolved := c.unifier.Normalize(c.expressions[expression])
 		for id := range c.unifier.FreeVariables(resolved) {
 			if !allowed[id] {
-				c.fail(expression.SourceSpan(), "unresolved type %s; add an explicit type annotation", resolved)
+				c.fail(expression.SourceSpan(), "unresolved type %s; add an explicit type annotation", plainType(resolved))
 				return
 			}
 		}
@@ -272,8 +280,7 @@ func (c *checker) checkConstant(constant *ConstantDeclaration) {
 	resolvedType := valueType
 	if constant.Type != nil {
 		annotatedType := c.resolveAnnotation(constant.Type)
-		c.assign(constant.Span, valueType, annotatedType, fmt.Sprintf("constant %q", constant.Name))
-		resolvedType = annotatedType
+		resolvedType = c.assignAnnotated(constant.Value, constant.Span, valueType, annotatedType, nil, fmt.Sprintf("constant %q", constant.Name))
 	}
 	c.solveConstraints()
 	if c.err == nil {
@@ -282,6 +289,7 @@ func (c *checker) checkConstant(constant *ConstantDeclaration) {
 }
 
 func (c *checker) checkSCC(component []string) {
+	parameterConstIDs := make(map[int]bool)
 	for _, name := range component {
 		declaration := c.declarations[name]
 		parameters := make([]Type, len(declaration.Parameters))
@@ -292,7 +300,30 @@ func (c *checker) checkSCC(component []string) {
 				return
 			}
 			seenParameters[parameter.Name] = true
-			parameters[i] = c.optionalAnnotation(parameter.Type)
+			if name == "handle" && len(declaration.Parameters) == 1 {
+				if parameter.Type == nil {
+					parameters[i] = &Const{Inner: TypeRequest}
+				} else {
+					resolved := c.resolveAnnotation(parameter.Type)
+					if resolved == TypeRequest {
+						parameters[i] = &Const{Inner: TypeRequest}
+					} else {
+						parameters[i] = resolved
+					}
+				}
+				continue
+			}
+			if parameter.Type == nil {
+				parameters[i] = c.unifier.FreshVariable()
+				continue
+			}
+			resolved := c.resolveAnnotation(parameter.Type)
+			constID := c.unifier.freshConstID()
+			wrapped := c.unifier.wrapInferredConst(constID, resolved)
+			if len(c.unifier.collectConstIDs(wrapped)) > 0 {
+				parameterConstIDs[constID] = true
+			}
+			parameters[i] = wrapped
 		}
 		c.sccFunctions[name] = &Function{Parameters: parameters, Return: c.optionalAnnotation(declaration.ReturnType)}
 		if c.err != nil {
@@ -321,20 +352,28 @@ func (c *checker) checkSCC(component []string) {
 			c.fail(declaration.Span, "function %q does not return on all control-flow paths", name)
 			return
 		}
-		if !state.hasReturnType && state.accumulatedType != nil {
-			c.unify(declaration.Span, signature.Return, state.accumulatedType, fmt.Sprintf("function %q return type mismatch", name))
+		if state.accumulatedType != nil {
+			if state.hasReturnType {
+				signature.Return = c.mergeAnnotatedConst(signature.Return, state.accumulatedType)
+			} else {
+				c.unify(declaration.Span, signature.Return, state.accumulatedType, fmt.Sprintf("function %q return type mismatch", name))
+			}
 		}
 		c.functionNodes[name] = state.recordedNodes
 	}
 
 	if handleSignature, ok := c.sccFunctions["handle"]; ok {
-		expected := &Function{Parameters: []Type{TypeRequest}, Return: TypeAction}
-		c.unify(c.declarations["handle"].Span, handleSignature, expected, "entry-point 'handle' must have signature (Request) -> Action")
+		expected := &Function{Parameters: []Type{&Const{Inner: TypeRequest}}, Return: TypeAction}
+		declaration := c.declarations["handle"]
+		if err := c.unifier.Unify(handleSignature, expected); err != nil {
+			c.fail(declaration.Span, "entry-point 'handle' must have signature (Request) -> Action, got %s", plainType(c.unifier.Normalize(handleSignature)))
+		}
 	}
 	c.solveConstraints()
 	if c.err != nil {
 		return
 	}
+	c.finalizeSCCConstQualifiers(component, parameterConstIDs)
 	excluded := make(map[int]bool)
 	for _, constantType := range c.constants {
 		maps.Copy(excluded, c.unifier.FreeVariables(constantType))
@@ -342,6 +381,43 @@ func (c *checker) checkSCC(component []string) {
 	for _, name := range component {
 		c.functions[name] = c.unifier.Generalize(c.sccFunctions[name], excluded)
 		delete(c.sccFunctions, name)
+	}
+}
+
+func (c *checker) finalizeSCCConstQualifiers(component []string, parameterConstIDs map[int]bool) {
+	parameterConstRoots := make(map[int]bool, len(parameterConstIDs))
+	for id := range parameterConstIDs {
+		root, kind := c.unifier.findConstRoot(id)
+		if kind == constUnbound {
+			parameterConstRoots[root] = true
+		}
+	}
+	returnConstRoots := make(map[int]bool)
+	for _, name := range component {
+		maps.Copy(returnConstRoots, c.unifier.collectConstIDs(c.sccFunctions[name].Return))
+	}
+	// Parameter qualifiers that are never mutated and do not flow into the
+	// return type generalize to read-only const parameters.
+	for root := range parameterConstRoots {
+		if !returnConstRoots[root] {
+			c.unifier.setUnboundConst(root, constReadOnly)
+		}
+	}
+	// Any remaining unbound qualifier IDs not linked to a parameter of this SCC
+	// originated from calls with purely mutable inputs and resolve to mutable.
+	for _, name := range component {
+		for root := range c.unifier.collectConstIDs(c.sccFunctions[name]) {
+			if !parameterConstRoots[root] {
+				c.unifier.setUnboundConst(root, constMutable)
+			}
+		}
+		for _, node := range c.functionNodes[name] {
+			for root := range c.unifier.collectConstIDs(c.expressions[node]) {
+				if !parameterConstRoots[root] {
+					c.unifier.setUnboundConst(root, constMutable)
+				}
+			}
+		}
 	}
 }
 
@@ -358,7 +434,7 @@ func (c *checker) resolveAnnotation(annotation TypeAnnotation) Type {
 	}
 	switch node := annotation.(type) {
 	case *NamedType:
-		if basic, ok := basicTypeNames[node.Name]; ok {
+		if basic, ok := c.builtins.Type(node.Name); ok {
 			return basic
 		}
 		c.fail(node.Span, "unknown type %q", node.Name)
@@ -421,6 +497,10 @@ func (c *checker) checkStatement(statement Statement, locals map[string]localSlo
 			}
 			c.bindLocal(node.Targets[0], node.Value, valueType, annotatedType, node.Span, locals)
 		}
+	case *AttributeAssignStatement:
+		c.checkAttributeAssign(node, locals)
+	case *IndexAssignStatement:
+		c.checkIndexAssign(node, locals)
 	case *IfStatement:
 		return c.checkIf(node, locals)
 	case *ForStatement:
@@ -428,8 +508,19 @@ func (c *checker) checkStatement(statement Statement, locals map[string]localSlo
 			c.fail(node.Span, "for loop requires at least one target")
 			return flowResult{}
 		}
+		iterableType := c.checkExpression(node.Iterable, locals)
 		elementType := c.unifier.FreshVariable()
-		c.expect(node.Iterable, &List{Element: elementType}, locals, "for iterable")
+		if c.err == nil {
+			expected := Type(&List{Element: elementType})
+			normalizedIterable := c.unifier.Normalize(iterableType)
+			switch normalizedIterable.(type) {
+			case *Const, *inferredConst, *TypeVariable:
+				expected = &Const{Inner: expected}
+			}
+			if err := c.unifier.Assign(iterableType, expected); err != nil {
+				c.failExpect(node.Iterable, node.Iterable.SourceSpan(), iterableType, expected, locals, "for iterable")
+			}
+		}
 		c.checkLoopBody(node.Body, node.Targets, locals, node.Span, func(loopLocals map[string]localSlot) narrowingSet {
 			if len(node.Targets) == 1 {
 				c.bindLocal(node.Targets[0], nil, c.unifier.Normalize(elementType), nil, node.Span, loopLocals)
@@ -456,7 +547,14 @@ func (c *checker) checkStatement(statement Statement, locals map[string]localSlo
 				if node.Value.SourceSpan().IsValid() {
 					errorSpan = node.Value.SourceSpan()
 				}
-				c.assignValue(node.Value, errorSpan, valueType, c.current.signature.Return, locals, "invalid return value")
+				checkedReturn := c.assignAnnotated(node.Value, errorSpan, valueType, c.current.signature.Return, locals, "invalid return value")
+				if c.err == nil {
+					if c.current.accumulatedType == nil {
+						c.current.accumulatedType = checkedReturn
+					} else {
+						c.current.accumulatedType = c.join(node.Span, c.current.accumulatedType, checkedReturn, "incompatible return types")
+					}
+				}
 			} else if c.unifier.Normalize(valueType) != c.unifier.Normalize(c.current.signature.Return) {
 				if c.current.accumulatedType == nil {
 					c.current.accumulatedType = valueType
@@ -509,11 +607,13 @@ func (c *checker) bindLocal(name string, valueExpression Expression, valueType, 
 		errorSpan = valueExpression.SourceSpan()
 	}
 	if annotatedType != nil {
-		c.assignValue(valueExpression, errorSpan, valueType, annotatedType, locals, fmt.Sprintf("cannot assign to %q", name))
+		effectiveType := c.assignAnnotated(valueExpression, errorSpan, valueType, annotatedType, locals, fmt.Sprintf("cannot assign to %q", name))
 		if exists {
-			c.unify(span, existing.slotType, annotatedType, fmt.Sprintf("conflicting type annotation for %q", name))
+			if _, err := c.unifier.JoinConst(existing.slotType, effectiveType); err != nil {
+				c.fail(span, "conflicting type annotation for %q: %v", name, err)
+			}
 		}
-		locals[name] = localSlot{slotType: annotatedType, narrowedType: valueType, annotated: true}
+		locals[name] = localSlot{slotType: effectiveType, narrowedType: c.narrowedAssignedType(effectiveType, valueType), annotated: true}
 		return
 	}
 	if !exists {
@@ -521,12 +621,195 @@ func (c *checker) bindLocal(name string, valueExpression Expression, valueType, 
 		return
 	}
 	if existing.annotated {
-		c.assignValue(valueExpression, errorSpan, valueType, existing.slotType, locals, fmt.Sprintf("cannot reassign %q", name))
-		locals[name] = localSlot{slotType: existing.slotType, narrowedType: valueType, annotated: true}
+		effectiveType := c.assignAnnotated(valueExpression, errorSpan, valueType, existing.slotType, locals, fmt.Sprintf("cannot reassign %q", name))
+		locals[name] = localSlot{slotType: effectiveType, narrowedType: c.narrowedAssignedType(effectiveType, valueType), annotated: true}
 		return
 	}
 	joined := c.join(span, existing.slotType, valueType, fmt.Sprintf("cannot reassign %q", name))
-	locals[name] = localSlot{slotType: joined, narrowedType: valueType}
+	locals[name] = localSlot{slotType: joined, narrowedType: c.narrowedAssignedType(joined, valueType)}
+}
+
+func (c *checker) assignAnnotated(expression Expression, span Span, valueType, annotatedType Type, locals map[string]localSlot, context string) Type {
+	if c.err != nil {
+		return annotatedType
+	}
+	structuralTarget := c.unifier.MakeConst(annotatedType)
+	c.assignValue(expression, span, valueType, structuralTarget, locals, context)
+	if c.err != nil {
+		return annotatedType
+	}
+	return c.mergeAnnotatedConst(annotatedType, valueType)
+}
+
+func (c *checker) mergeAnnotatedConst(annotatedType, valueType Type) Type {
+	normalizedAnnotated := c.unifier.Normalize(annotatedType)
+	normalizedValue := c.unifier.Normalize(valueType)
+	if annotatedNullable, ok := normalizedAnnotated.(*Nullable); ok {
+		if normalizedValue == TypeNone {
+			return normalizedAnnotated
+		}
+		valueInner, _ := unwrapNullable(normalizedValue)
+		return c.unifier.MakeNullable(c.mergeAnnotatedConst(annotatedNullable.Inner, valueInner))
+	}
+	switch qualified := normalizedValue.(type) {
+	case *Const:
+		return c.unifier.MakeConst(normalizedAnnotated)
+	case *inferredConst:
+		return c.unifier.wrapInferredConst(qualified.ID, normalizedAnnotated)
+	case *List:
+		if annotatedList, ok := normalizedAnnotated.(*List); ok {
+			return &List{Element: c.mergeAnnotatedConst(annotatedList.Element, qualified.Element)}
+		}
+	case *Dict:
+		if annotatedDict, ok := normalizedAnnotated.(*Dict); ok {
+			return &Dict{
+				Key:   c.mergeAnnotatedConst(annotatedDict.Key, qualified.Key),
+				Value: c.mergeAnnotatedConst(annotatedDict.Value, qualified.Value),
+			}
+		}
+	case *Tuple:
+		if annotatedTuple, ok := normalizedAnnotated.(*Tuple); ok && len(annotatedTuple.Elements) == len(qualified.Elements) {
+			elements := make([]Type, len(annotatedTuple.Elements))
+			for i := range annotatedTuple.Elements {
+				elements[i] = c.mergeAnnotatedConst(annotatedTuple.Elements[i], qualified.Elements[i])
+			}
+			return &Tuple{Elements: elements}
+		}
+	}
+	return normalizedAnnotated
+}
+
+func (c *checker) narrowedAssignedType(slotType, valueType Type) Type {
+	normalizedSlot := c.unifier.Normalize(slotType)
+	normalizedValue := c.unifier.Normalize(valueType)
+	if normalizedValue == TypeNone {
+		return TypeNone
+	}
+	if slotNullable, ok := normalizedSlot.(*Nullable); ok {
+		if _, valueNullable := normalizedValue.(*Nullable); !valueNullable {
+			return slotNullable.Inner
+		}
+	}
+	return normalizedSlot
+}
+
+func (c *checker) checkAttributeAssign(node *AttributeAssignStatement, locals map[string]localSlot) {
+	objectType := c.checkExpression(node.Object, locals)
+	if c.err != nil {
+		return
+	}
+	normalizedObject := c.unifier.Normalize(objectType)
+	fields := c.builtins.lookupFields(node.Attribute)
+	if _, isConst := normalizedObject.(*Const); isConst {
+		if _, ok := matchHostField(fields, normalizedObject); !ok {
+			c.fail(node.Span, "type %s has no attribute %q", plainType(normalizedObject), node.Attribute)
+			return
+		}
+		c.failWithHint(node.Span, readOnlyMutationHint(normalizedObject), "cannot assign attribute %q on read-only %s", node.Attribute, plainType(normalizedObject))
+		return
+	}
+	if _, isVariable := normalizedObject.(*TypeVariable); isVariable {
+		if len(fields) == 0 {
+			c.fail(node.Span, "type %s has no attribute %q", normalizedObject, node.Attribute)
+			return
+		}
+		var writable []HostField
+		for _, field := range fields {
+			if field.Writable {
+				writable = append(writable, field)
+			}
+		}
+		if len(writable) == 0 {
+			if fields[0].Receiver == nil {
+				c.fail(node.Span, "host field %q has nil receiver type", node.Attribute)
+				return
+			}
+			c.failWithHint(node.Span, fmt.Sprintf("attribute %q on %s is read-only", node.Attribute, fields[0].Receiver), "cannot assign read-only attribute %q on %s", node.Attribute, fields[0].Receiver)
+			return
+		}
+		valueType := c.checkExpression(node.Value, locals)
+		if c.err != nil {
+			return
+		}
+		if len(writable) == 1 {
+			if writable[0].Receiver == nil {
+				c.fail(node.Span, "host field %q has nil receiver type", node.Attribute)
+				return
+			}
+			if writable[0].Type == nil {
+				c.fail(node.Span, "host field %q has nil type", node.Attribute)
+				return
+			}
+			c.assign(node.Object.SourceSpan(), objectType, writable[0].Receiver, fmt.Sprintf("attribute %q assignment", node.Attribute))
+			valueSpan := node.Span
+			if node.Value != nil && node.Value.SourceSpan().IsValid() {
+				valueSpan = node.Value.SourceSpan()
+			}
+			c.assignValue(node.Value, valueSpan, valueType, writable[0].Type, locals, fmt.Sprintf("attribute %q assignment", node.Attribute))
+			return
+		}
+		valueSpan := node.Span
+		if node.Value != nil && node.Value.SourceSpan().IsValid() {
+			valueSpan = node.Value.SourceSpan()
+		}
+		c.deferConstraint(deferredConstraint{
+			kind: overloadFieldAssign, name: node.Attribute, span: node.Span,
+			target: objectType, auxiliary: valueType, argumentSpans: []Span{valueSpan}, fields: fields,
+		})
+		return
+	}
+	field, ok := matchHostField(fields, normalizedObject)
+	if !ok {
+		c.fail(node.Span, "type %s has no attribute %q", plainType(normalizedObject), node.Attribute)
+		return
+	}
+	if field.Type == nil {
+		c.fail(node.Span, "host field %q has nil type", node.Attribute)
+		return
+	}
+	if !field.Writable {
+		c.failWithHint(node.Span, fmt.Sprintf("attribute %q on %s is read-only", node.Attribute, plainType(normalizedObject)), "cannot assign read-only attribute %q on %s", node.Attribute, plainType(normalizedObject))
+		return
+	}
+	if err := c.unifier.requireMutable(normalizedObject); err != nil {
+		c.failWithHint(node.Span, readOnlyMutationHint(normalizedObject), "cannot assign attribute %q on read-only %s", node.Attribute, plainType(normalizedObject))
+		return
+	}
+	valueType := c.checkExpression(node.Value, locals)
+	if c.err != nil {
+		return
+	}
+	valueSpan := node.Span
+	if node.Value != nil && node.Value.SourceSpan().IsValid() {
+		valueSpan = node.Value.SourceSpan()
+	}
+	c.assignValue(node.Value, valueSpan, valueType, field.Type, locals, fmt.Sprintf("attribute %q assignment", node.Attribute))
+}
+
+func (c *checker) checkIndexAssign(node *IndexAssignStatement, locals map[string]localSlot) {
+	objectType := c.checkExpression(node.Object, locals)
+	if c.err != nil {
+		return
+	}
+	normalizedObject := c.unifier.Normalize(objectType)
+	if constObject, isConst := normalizedObject.(*Const); isConst {
+		switch constObject.Inner.(type) {
+		case *List, *Dict:
+			c.failWithHint(node.Span, readOnlyMutationHint(normalizedObject), "cannot assign index on read-only %s", plainType(normalizedObject))
+		default:
+			c.fail(node.Span, "type %s does not support index assignment", plainType(normalizedObject))
+		}
+		return
+	}
+	unwrappedObject, _ := unwrapQualifier(normalizedObject)
+	switch unwrappedObject.(type) {
+	case *List, *Dict:
+		c.failWithHint(node.Span, "list and dict values are immutable; construct a new value instead", "cannot assign index on immutable type %s", plainType(normalizedObject))
+	case *TypeVariable:
+		c.failWithHint(node.Span, "list and dict values are immutable; construct a new value instead", "index assignment is not supported on %s", plainType(normalizedObject))
+	default:
+		c.fail(node.Span, "type %s does not support index assignment", plainType(normalizedObject))
+	}
 }
 
 func (c *checker) unpackTargets(targets []string, valueType Type, span Span, locals map[string]localSlot) {
@@ -537,7 +820,13 @@ func (c *checker) unpackTargets(targets []string, valueType Type, span Span, loc
 	for i := range targets {
 		elements[i] = c.unifier.FreshVariable()
 	}
-	c.assign(span, valueType, &Tuple{Elements: elements}, fmt.Sprintf("cannot unpack %s into %d targets", c.unifier.Normalize(valueType), len(targets)))
+	expected := Type(&Tuple{Elements: elements})
+	normalized := c.unifier.Normalize(valueType)
+	switch normalized.(type) {
+	case *Const, *inferredConst, *TypeVariable:
+		expected = &Const{Inner: expected}
+	}
+	c.assign(span, valueType, expected, fmt.Sprintf("cannot unpack %s into %d targets", plainType(normalized), len(targets)))
 	for i, target := range targets {
 		c.bindLocal(target, nil, c.unifier.Normalize(elements[i]), nil, span, locals)
 	}
@@ -628,11 +917,12 @@ func (c *checker) checkLoopBody(body []Statement, loopTargets []string, locals m
 		}
 	}
 
-	// Under flat nullability each pre-existing local's slot and narrowed type can
-	// each widen at most once, so at most 2*len(locals)+1 passes reach a fixpoint.
+	// Under flat nullability and const qualification each pre-existing local's
+	// slot and narrowed type can each widen at most twice, so 4*len(locals)+1
+	// passes reach a fixpoint.
 	var lastBreakSnapshots []map[string]localSlot
 	var lastConditionNarrowing narrowingSet
-	maxPasses := 2*len(locals) + 1
+	maxPasses := 4*len(locals) + 1
 	for pass := 0; pass < maxPasses && c.err == nil; pass++ {
 		frame := &loopFrame{}
 		c.current.loops = append(c.current.loops, frame)
@@ -677,6 +967,10 @@ func (c *checker) widenLocalsFromSnapshots(locals map[string]localSlot, snapshot
 				if c.err != nil {
 					return false
 				}
+			} else if joined, err := c.unifier.JoinConst(mergedSlot, updated.slotType); err == nil {
+				mergedSlot = joined
+			} else {
+				mergedSlot = c.mergeAnnotatedConst(mergedSlot, updated.slotType)
 			}
 			mergedNarrowed = c.join(span, mergedNarrowed, updated.currentType(), fmt.Sprintf("incompatible types for %q in loop", name))
 			if c.err != nil {
@@ -699,9 +993,19 @@ func (c *checker) expect(expression Expression, expected Type, locals map[string
 		return
 	}
 	if err := c.unifier.Assign(actual, expected); err != nil {
-		hint := c.nullableHint(expression, actual, expected, locals)
-		c.failWithHint(expression.SourceSpan(), hint, "%s requires %s, got %s", context, c.unifier.Normalize(expected), c.unifier.Normalize(actual))
+		c.failExpect(expression, expression.SourceSpan(), actual, expected, locals, context)
 	}
+}
+
+func (c *checker) failExpect(expression Expression, span Span, actual, expected Type, locals map[string]localSlot, context string) {
+	normalizedActual := c.unifier.Normalize(actual)
+	normalizedExpected := c.unifier.Normalize(expected)
+	if hint := c.constHint(normalizedActual, normalizedExpected); hint != "" {
+		c.failWithHint(span, hint, "%s requires mutable %s, got read-only %s", context, plainType(normalizedExpected), plainType(normalizedActual))
+		return
+	}
+	hint := c.nullableHint(expression, normalizedActual, normalizedExpected, locals)
+	c.failWithHint(span, hint, "%s requires %s, got %s", context, plainType(normalizedExpected), plainType(normalizedActual))
 }
 
 func (c *checker) checkCondition(expression Expression, locals map[string]localSlot, context string) narrowingSet {
@@ -735,7 +1039,7 @@ func (c *checker) checkCondition(expression Expression, locals map[string]localS
 	}
 	if err := c.unifier.Assign(actual, TypeBool); err != nil {
 		hint := c.conditionHint(expression, actual, locals)
-		c.failWithHint(expression.SourceSpan(), hint, "%s requires bool, got %s", context, c.unifier.Normalize(actual))
+		c.failWithHint(expression.SourceSpan(), hint, "%s requires bool, got %s", context, plainType(c.unifier.Normalize(actual)))
 	}
 	return narrowingSet{}
 }
@@ -853,16 +1157,7 @@ func (c *checker) inferExpression(expression Expression, locals map[string]local
 	case *BinaryExpression:
 		return c.checkBinary(node, locals)
 	case *AttributeExpression:
-		fieldType, ok := requestFields[node.Attribute]
-		if !ok {
-			objectType := c.checkExpression(node.Object, locals)
-			if c.err == nil {
-				c.fail(node.Span, "type %s has no attribute %q", c.unifier.Normalize(objectType), node.Attribute)
-			}
-			return nil
-		}
-		c.expect(node.Object, TypeRequest, locals, fmt.Sprintf("attribute %q", node.Attribute))
-		return fieldType
+		return c.checkAttribute(node, locals)
 	case *CallExpression:
 		return c.checkCall(node, locals)
 	case *SliceExpression:
@@ -878,6 +1173,55 @@ func (c *checker) inferExpression(expression Expression, locals map[string]local
 		c.fail(Span{}, "unsupported expression %T", expression)
 	}
 	return nil
+}
+
+func (c *checker) checkAttribute(node *AttributeExpression, locals map[string]localSlot) Type {
+	fields := c.builtins.lookupFields(node.Attribute)
+	if len(fields) == 0 {
+		objectType := c.checkExpression(node.Object, locals)
+		if c.err == nil {
+			c.fail(node.Span, "type %s has no attribute %q", plainType(c.unifier.Normalize(objectType)), node.Attribute)
+		}
+		return nil
+	}
+	if len(fields) == 1 {
+		field := fields[0]
+		if field.Receiver == nil {
+			c.fail(node.Span, "host field %q has nil receiver type", node.Attribute)
+			return nil
+		}
+		if field.Type == nil {
+			c.fail(node.Span, "host field %q has nil type", node.Attribute)
+			return nil
+		}
+		objectType := c.checkExpression(node.Object, locals)
+		if c.err != nil {
+			return nil
+		}
+		expected := flattenConst(field.Receiver)
+		if err := c.unifier.Assign(objectType, expected); err != nil {
+			c.failExpect(node.Object, node.Object.SourceSpan(), objectType, expected, locals, fmt.Sprintf("attribute %q", node.Attribute))
+			return nil
+		}
+		fieldType := field.Type
+		normalizedObject := c.unifier.Normalize(objectType)
+		if _, isConst := normalizedObject.(*Const); isConst {
+			fieldType = c.unifier.MakeConst(fieldType)
+		} else if inferred, isInferred := normalizedObject.(*inferredConst); isInferred {
+			fieldType = c.unifier.wrapInferredConst(inferred.ID, fieldType)
+		}
+		return fieldType
+	}
+	objectType := c.checkExpression(node.Object, locals)
+	if c.err != nil {
+		return nil
+	}
+	resultType := c.unifier.FreshVariable()
+	c.deferConstraint(deferredConstraint{
+		kind: overloadField, name: node.Attribute, span: node.Span,
+		target: objectType, result: resultType, fields: fields,
+	})
+	return resultType
 }
 
 func (c *checker) checkBinary(node *BinaryExpression, locals map[string]localSlot) Type {
@@ -908,12 +1252,12 @@ func (c *checker) checkBinary(node *BinaryExpression, locals map[string]localSlo
 		}
 		if _, isVariable := normalized.(*TypeVariable); isVariable {
 			if err := c.unifier.Unify(normalized, c.unifier.MakeNullable(c.unifier.FreshVariable())); err != nil {
-				c.fail(node.Span, "operator %q requires nullable operand, got %s: %v", node.Operator, normalized, err)
+				c.fail(node.Span, "operator %q requires nullable operand, got %s: %v", node.Operator, plainType(normalized), err)
 				return nil
 			}
 			return TypeBool
 		}
-		c.fail(node.Span, "operator %q requires nullable operand, got %s", node.Operator, normalized)
+		c.fail(node.Span, "operator %q requires nullable operand, got %s", node.Operator, plainType(normalized))
 		return nil
 	}
 
@@ -933,17 +1277,21 @@ func (c *checker) checkBinary(node *BinaryExpression, locals map[string]localSlo
 	case BinaryLess, BinaryLessEqual, BinaryGreater, BinaryGreaterEqual:
 		kind = overloadOrder
 	case BinaryAdd:
-		kind, resultType = overloadAdd, leftType
+		kind = overloadAdd
 	default:
 		c.fail(node.Span, "unsupported binary operator %q", node.Operator)
 		return nil
 	}
-	if err := c.unifier.Unify(leftType, rightType); err != nil {
+	joinedType, err := c.unifier.JoinConst(leftType, rightType)
+	if err != nil {
 		hint := c.binaryHint(node, leftType, rightType, locals)
-		c.failWithHint(node.Span, hint, "operator %q operand mismatch: %v", node.Operator, err)
+		c.failWithHint(node.Span, hint, "operator %q operand mismatch: cannot unify %s with %s", node.Operator, plainType(c.unifier.Normalize(leftType)), plainType(c.unifier.Normalize(rightType)))
 		return nil
 	}
-	c.deferConstraint(deferredConstraint{kind: kind, span: node.Span, target: leftType})
+	if node.Operator == BinaryAdd {
+		resultType = joinedType
+	}
+	c.deferConstraint(deferredConstraint{kind: kind, span: node.Span, target: joinedType})
 	if c.err != nil {
 		if typeError, ok := c.err.(*TypeError); ok && typeError.Hint == "" {
 			typeError.Hint = c.binaryHint(node, leftType, rightType, locals)
@@ -1043,7 +1391,7 @@ func (c *checker) checkMethodCall(attribute *AttributeExpression, arguments []Ex
 	if len(overloads) == 0 {
 		receiverType := c.checkExpression(attribute.Object, locals)
 		if c.err == nil {
-			c.fail(span, "type %s has no method %q", c.unifier.Normalize(receiverType), attribute.Attribute)
+			c.fail(span, "type %s has no method %q", plainType(c.unifier.Normalize(receiverType)), attribute.Attribute)
 		}
 		return nil
 	}
@@ -1069,7 +1417,7 @@ func (c *checker) checkMethodCall(attribute *AttributeExpression, arguments []Ex
 				}
 			}
 			if expectedParameters < 0 {
-				c.fail(span, "type %s has no method %q", normalizedReceiver, attribute.Attribute)
+				c.fail(span, "type %s has no method %q", plainType(normalizedReceiver), attribute.Attribute)
 				return nil
 			}
 			c.fail(span, "method %q expects %d arguments, got %d", attribute.Attribute, expectedParameters, len(arguments))
@@ -1088,8 +1436,27 @@ func (c *checker) checkMethodCall(attribute *AttributeExpression, arguments []Ex
 			c.fail(span, "built-in method %q has nil return type", attribute.Attribute)
 			return nil
 		}
+		receiverType := c.checkExpression(attribute.Object, locals)
+		if c.err != nil {
+			return nil
+		}
+		normalizedReceiver := c.unifier.Normalize(receiverType)
+		if method.Mutates && receiverTypeKey(normalizedReceiver) == receiverTypeKey(method.Receiver) {
+			if err := c.unifier.requireMutable(normalizedReceiver); err != nil {
+				c.failWithHint(span, readOnlyMutationHint(normalizedReceiver), "cannot call mutating method %q on read-only %s", attribute.Attribute, plainType(normalizedReceiver))
+				return nil
+			}
+			receiverType = c.unifier.Normalize(receiverType)
+		}
 		var replacements map[int]Type
-		c.expect(attribute.Object, instantiateTemplate(c.unifier, method.Receiver, &replacements), locals, fmt.Sprintf("method %q receiver", attribute.Attribute))
+		expectedReceiver := instantiateTemplate(c.unifier, method.Receiver, &replacements)
+		if !method.Mutates {
+			expectedReceiver = flattenConst(expectedReceiver)
+		}
+		if err := c.unifier.Assign(receiverType, expectedReceiver); err != nil {
+			c.failExpect(attribute.Object, attribute.Object.SourceSpan(), receiverType, expectedReceiver, locals, fmt.Sprintf("method %q receiver", attribute.Attribute))
+			return nil
+		}
 		for i, argument := range arguments {
 			expected := instantiateTemplate(c.unifier, method.Parameters[i], &replacements)
 			if expected == nil {

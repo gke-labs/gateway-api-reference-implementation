@@ -32,14 +32,14 @@ func buildDefaultBuiltins() *Builtins {
 	nullableString := &Nullable{Inner: TypeString}
 	nullableMatch := &Nullable{Inner: TypeMatch}
 	stringList := &List{Element: TypeString}
-	optionalHeaders := &Nullable{Inner: &Dict{Key: TypeString, Value: TypeString}}
+	optionalHeaders := &Nullable{Inner: &Const{Inner: &Dict{Key: TypeString, Value: TypeString}}}
 
 	defaultFunctions := map[string]BuiltinFunction{
 		"len": {
 			Overloads: []*Function{
 				{Parameters: []Type{TypeString}, Return: TypeInt},
-				{Parameters: []Type{&List{Element: element}}, Return: TypeInt},
-				{Parameters: []Type{&Dict{Key: key, Value: value}}, Return: TypeInt},
+				{Parameters: []Type{&Const{Inner: &List{Element: element}}}, Return: TypeInt},
+				{Parameters: []Type{&Const{Inner: &Dict{Key: key, Value: value}}}, Return: TypeInt},
 			},
 			Eval: evalLen,
 		},
@@ -78,6 +78,9 @@ func buildDefaultBuiltins() *Builtins {
 	}
 	for _, entry := range defaultMethods {
 		builtins.RegisterMethod(entry.name, entry.method)
+	}
+	for name, field := range defaultRequestFields {
+		builtins.RegisterField(name, field)
 	}
 	return builtins
 }

@@ -41,17 +41,33 @@ type BuiltinFunction struct {
 // static signature with an optional runtime implementation.
 //
 // TypeVariable values inside Receiver, Parameters, and Return act as per-call
-// generic type parameters. When Eval is nil, the evaluator delegates to
-// HostObject.CallMethod for HostValue receivers.
+// generic type parameters. When Mutates is false (the default), the method is
+// read-only and may be called on both mutable and Const receivers. When Mutates
+// is true, calling the method on a Const receiver is rejected at compile time.
+// When Eval is nil, the evaluator delegates to HostObject.CallMethod for
+// HostValue receivers.
 type BuiltinMethod struct {
 	Receiver   Type
 	Parameters []Type
 	Return     Type
+	Mutates    bool
 	Eval       MethodFunction
 }
 
-// Builtins maps built-in function and method names to their static signatures
-// and runtime implementations.
+// HostField defines a static attribute on a host receiver type.
+//
+// When Writable is false (the default), assigning to the attribute is rejected
+// at compile time even on a non-const receiver. When Writable is true,
+// assigning to the attribute is allowed on a mutable receiver and rejected on
+// a Const receiver.
+type HostField struct {
+	Receiver Type
+	Type     Type
+	Writable bool
+}
+
+// Builtins maps built-in function, method, host field, and host type names to
+// their static signatures and runtime implementations.
 //
 // Invariants:
 //   - CheckWithBuiltins and NewEvaluatorWithBuiltins treat a nil Builtins as
@@ -61,6 +77,8 @@ type BuiltinMethod struct {
 type Builtins struct {
 	functions map[string]BuiltinFunction
 	methods   map[string][]BuiltinMethod
+	fields    map[string][]HostField
+	types     map[string]BasicType
 }
 
 // NewBuiltins returns an empty built-in registry.
@@ -68,6 +86,8 @@ func NewBuiltins() *Builtins {
 	return &Builtins{
 		functions: make(map[string]BuiltinFunction),
 		methods:   make(map[string][]BuiltinMethod),
+		fields:    make(map[string][]HostField),
+		types:     make(map[string]BasicType),
 	}
 }
 
@@ -76,8 +96,8 @@ func DefaultBuiltins() *Builtins {
 	return defaultBuiltins.Clone()
 }
 
-// Clone returns a copy of b whose function and method maps can be modified
-// independently of b.
+// Clone returns a copy of b whose function, method, field, and type maps can
+// be modified independently of b.
 func (b *Builtins) Clone() *Builtins {
 	cloned := NewBuiltins()
 	if b == nil {
@@ -88,6 +108,12 @@ func (b *Builtins) Clone() *Builtins {
 	}
 	for name, methods := range b.methods {
 		cloned.methods[name] = cloneBuiltinMethods(methods)
+	}
+	for name, fields := range b.fields {
+		cloned.fields[name] = slices.Clone(fields)
+	}
+	for name, target := range b.types {
+		cloned.types[name] = target
 	}
 	return cloned
 }
@@ -119,6 +145,31 @@ func (b *Builtins) RegisterMethod(name string, method BuiltinMethod) {
 	b.methods[name] = append(existing, method)
 }
 
+// RegisterField registers host attribute name for field.Receiver.
+// Re-registering the same name and receiver type replaces the previous entry.
+func (b *Builtins) RegisterField(name string, field HostField) {
+	if b.fields == nil {
+		b.fields = make(map[string][]HostField)
+	}
+	key := receiverTypeKey(field.Receiver)
+	existing := b.fields[name]
+	for i, entry := range existing {
+		if key != "" && receiverTypeKey(entry.Receiver) == key {
+			existing[i] = field
+			return
+		}
+	}
+	b.fields[name] = append(existing, field)
+}
+
+// RegisterType registers a named host BasicType for type annotations.
+func (b *Builtins) RegisterType(name string, target BasicType) {
+	if b.types == nil {
+		b.types = make(map[string]BasicType)
+	}
+	b.types[name] = target
+}
+
 // Function returns the built-in function registered under name.
 func (b *Builtins) Function(name string) (BuiltinFunction, bool) {
 	if b == nil {
@@ -137,6 +188,26 @@ func (b *Builtins) Methods(name string) []BuiltinMethod {
 		return nil
 	}
 	return cloneBuiltinMethods(b.methods[name])
+}
+
+// Fields returns a copy of the host fields registered under name.
+func (b *Builtins) Fields(name string) []HostField {
+	if b == nil {
+		return nil
+	}
+	return slices.Clone(b.fields[name])
+}
+
+// Type returns the named BasicType registered under name, falling back to
+// built-in language and host types.
+func (b *Builtins) Type(name string) (BasicType, bool) {
+	if b != nil {
+		if target, ok := b.types[name]; ok {
+			return target, true
+		}
+	}
+	target, ok := basicTypeNames[name]
+	return target, ok
 }
 
 func cloneFunction(signature *Function) *Function {
@@ -249,8 +320,35 @@ func (b *Builtins) lookupMethod(receiverType, name string, argumentCount int) (m
 	return BuiltinMethod{}, false, false
 }
 
+func (b *Builtins) lookupFields(name string) []HostField {
+	var registered []HostField
+	if b != nil {
+		registered = b.fields[name]
+	}
+	defaultField, hasDefault := defaultRequestFields[name]
+	if !hasDefault {
+		return registered
+	}
+	for _, entry := range registered {
+		if receiverTypeKey(entry.Receiver) == string(TypeRequest) {
+			return registered
+		}
+	}
+	if len(registered) == 0 {
+		return []HostField{defaultField}
+	}
+	combined := make([]HostField, len(registered)+1)
+	copy(combined, registered)
+	combined[len(registered)] = defaultField
+	return combined
+}
+
 func receiverTypeKey(target Type) string {
 	switch value := target.(type) {
+	case *Const:
+		return receiverTypeKey(value.Inner)
+	case *inferredConst:
+		return receiverTypeKey(value.Inner)
 	case BasicType:
 		return string(value)
 	case *List:
@@ -275,7 +373,7 @@ func instantiateTemplate(unifier *Unifier, target Type, replacements *map[int]Ty
 		fresh := unifier.FreshVariable()
 		(*replacements)[variable.ID] = fresh
 		return fresh
-	}, flattenNullable)
+	}, flattenNullable, flattenConst, flattenInferredConst)
 }
 
 type overloadKind int
@@ -289,6 +387,8 @@ const (
 	overloadDictKey
 	overloadFunction
 	overloadMethod
+	overloadField
+	overloadFieldAssign
 )
 
 type deferredConstraint struct {
@@ -300,6 +400,7 @@ type deferredConstraint struct {
 	argumentSpans             []Span
 	functions                 []*Function
 	methods                   []BuiltinMethod
+	fields                    []HostField
 }
 
 var basicTypeNames = map[string]BasicType{
@@ -308,10 +409,18 @@ var basicTypeNames = map[string]BasicType{
 	"Match": TypeMatch, "Action": TypeAction,
 }
 
-var requestFields = map[string]Type{
-	"method": TypeString, "scheme": TypeString, "host": TypeString,
-	"path": TypeString, "raw_query": TypeString,
-	"query": &Dict{Key: TypeString, Value: TypeString}, "headers": &Dict{Key: TypeString, Value: TypeString},
+var defaultRequestFields = map[string]HostField{
+	"method":    {Receiver: TypeRequest, Type: TypeString},
+	"scheme":    {Receiver: TypeRequest, Type: TypeString},
+	"host":      {Receiver: TypeRequest, Type: TypeString},
+	"path":      {Receiver: TypeRequest, Type: TypeString},
+	"raw_query": {Receiver: TypeRequest, Type: TypeString},
+	"query":     {Receiver: TypeRequest, Type: &Dict{Key: TypeString, Value: TypeString}},
+	"headers":   {Receiver: TypeRequest, Type: &Dict{Key: TypeString, Value: TypeString}},
+}
+
+func readOnlyMutationHint(target Type) string {
+	return fmt.Sprintf("this %s value is read-only and cannot be mutated", plainType(target))
 }
 
 func (c *checker) deferConstraint(constraint deferredConstraint) {
@@ -339,60 +448,65 @@ func (c *checker) solveConstraints() {
 		c.constraints = remaining
 		if !progressed {
 			unresolved := c.constraints[0]
-			c.fail(unresolved.span, "cannot resolve overloaded operation on %s; add an explicit type annotation", c.unifier.Normalize(unresolved.target))
+			c.fail(unresolved.span, "cannot resolve overloaded operation on %s; add an explicit type annotation", plainType(c.unifier.Normalize(unresolved.target)))
 		}
 	}
 }
 
 func (c *checker) resolveConstraint(constraint deferredConstraint) bool {
 	target := c.unifier.Normalize(constraint.target)
-	if _, isVariable := target.(*TypeVariable); isVariable {
+	unwrapped, _ := unwrapQualifier(target)
+	if _, isVariable := unwrapped.(*TypeVariable); isVariable {
 		return false
 	}
-	_, isList := target.(*List)
+	_, isList := unwrapped.(*List)
 	switch constraint.kind {
 	case overloadAdd:
-		if isList || target == TypeInt || target == TypeString {
+		if isList || unwrapped == TypeInt || unwrapped == TypeString {
 			return true
 		}
-		c.fail(constraint.span, "'+' requires int, str, or list, got %s", target)
+		c.fail(constraint.span, "'+' requires int, str, or list, got %s", plainType(target))
 	case overloadOrder:
-		if target == TypeInt || target == TypeString {
+		if unwrapped == TypeInt || unwrapped == TypeString {
 			return true
 		}
-		c.fail(constraint.span, "ordering comparison requires int or str, got %s", target)
+		c.fail(constraint.span, "ordering comparison requires int or str, got %s", plainType(target))
 	case overloadEqual:
 		return c.checkEquatable(target, constraint.span)
 	case overloadIn:
 		var expected Type
-		switch container := target.(type) {
+		switch container := unwrapped.(type) {
 		case *List:
 			expected = container.Element
 		case *Dict:
 			expected = container.Key
 		default:
-			if target != TypeString {
-				c.fail(constraint.span, "'in' requires str, list, or dict, got %s", target)
+			if unwrapped != TypeString {
+				c.fail(constraint.span, "'in' requires str, list, or dict, got %s", plainType(target))
 				return false
 			}
 			expected = TypeString
 		}
-		c.assign(constraint.span, constraint.auxiliary, expected, "membership check")
+		c.assign(constraint.span, constraint.auxiliary, flattenConst(expected), "membership check")
 		return c.err == nil
 	case overloadSlice:
-		if isList || target == TypeString {
+		if isList || unwrapped == TypeString {
 			return true
 		}
-		c.fail(constraint.span, "slicing requires str or list, got %s", target)
+		c.fail(constraint.span, "slicing requires str or list, got %s", plainType(target))
 	case overloadDictKey:
-		if target == TypeString || target == TypeInt {
+		if unwrapped == TypeString || unwrapped == TypeInt {
 			return true
 		}
-		c.fail(constraint.span, "dict key type must be str or int, got %s", target)
+		c.fail(constraint.span, "dict key type must be str or int, got %s", plainType(target))
 	case overloadFunction:
 		return c.resolveOverloadedFunction(constraint, target)
 	case overloadMethod:
 		return c.resolveOverloadedMethod(constraint, target)
+	case overloadField:
+		return c.resolveOverloadedField(constraint, target)
+	case overloadFieldAssign:
+		return c.resolveOverloadedFieldAssign(constraint, target)
 	default:
 		c.fail(constraint.span, "unknown overload constraint")
 	}
@@ -418,7 +532,7 @@ func (c *checker) resolveOverloadedFunction(constraint deferredConstraint, targe
 		c.unify(constraint.span, constraint.result, returnType, fmt.Sprintf("%q result", constraint.name))
 		return c.err == nil
 	}
-	c.fail(constraint.span, "%q does not support %s", constraint.name, target)
+	c.fail(constraint.span, "%q does not support %s", constraint.name, plainType(target))
 	return false
 }
 
@@ -432,8 +546,19 @@ func (c *checker) resolveOverloadedMethod(constraint deferredConstraint, target 
 			c.fail(constraint.span, "built-in method %q has nil return type", constraint.name)
 			return false
 		}
+		if method.Mutates {
+			if err := c.unifier.requireMutable(target); err != nil {
+				c.failWithHint(constraint.span, readOnlyMutationHint(target), "cannot call mutating method %q on read-only %s", constraint.name, plainType(target))
+				return false
+			}
+			target = c.unifier.Normalize(target)
+		}
 		var replacements map[int]Type
-		c.assign(constraint.span, target, instantiateTemplate(c.unifier, method.Receiver, &replacements), fmt.Sprintf("method %q receiver", constraint.name))
+		expectedReceiver := instantiateTemplate(c.unifier, method.Receiver, &replacements)
+		if !method.Mutates {
+			expectedReceiver = flattenConst(expectedReceiver)
+		}
+		c.assign(constraint.span, target, expectedReceiver, fmt.Sprintf("method %q receiver", constraint.name))
 		for i, argumentType := range constraint.argumentTypes {
 			expected := instantiateTemplate(c.unifier, method.Parameters[i], &replacements)
 			c.assign(constraint.argumentSpans[i], argumentType, expected, fmt.Sprintf("argument %d to method %q", i+1, constraint.name))
@@ -442,14 +567,81 @@ func (c *checker) resolveOverloadedMethod(constraint deferredConstraint, target 
 		c.unify(constraint.span, constraint.result, returnType, fmt.Sprintf("method %q result", constraint.name))
 		return c.err == nil
 	}
-	c.fail(constraint.span, "type %s has no method %q", target, constraint.name)
+	c.fail(constraint.span, "type %s has no method %q", plainType(target), constraint.name)
 	return false
+}
+
+func (c *checker) resolveOverloadedField(constraint deferredConstraint, target Type) bool {
+	field, ok := matchHostField(constraint.fields, target)
+	if !ok {
+		c.fail(constraint.span, "type %s has no attribute %q", plainType(target), constraint.name)
+		return false
+	}
+	if field.Type == nil {
+		c.fail(constraint.span, "host field %q has nil type", constraint.name)
+		return false
+	}
+	fieldType := field.Type
+	if _, isConst := target.(*Const); isConst {
+		fieldType = c.unifier.MakeConst(fieldType)
+	} else if inferred, isInferred := target.(*inferredConst); isInferred {
+		fieldType = c.unifier.wrapInferredConst(inferred.ID, fieldType)
+	}
+	c.unify(constraint.span, constraint.result, fieldType, fmt.Sprintf("attribute %q", constraint.name))
+	return c.err == nil
+}
+
+func (c *checker) resolveOverloadedFieldAssign(constraint deferredConstraint, target Type) bool {
+	field, ok := matchHostField(constraint.fields, target)
+	if !ok {
+		c.fail(constraint.span, "type %s has no attribute %q", plainType(target), constraint.name)
+		return false
+	}
+	if field.Type == nil {
+		c.fail(constraint.span, "host field %q has nil type", constraint.name)
+		return false
+	}
+	if _, isConst := target.(*Const); isConst {
+		c.failWithHint(constraint.span, readOnlyMutationHint(target), "cannot assign attribute %q on read-only %s", constraint.name, plainType(target))
+		return false
+	}
+	if !field.Writable {
+		c.failWithHint(constraint.span, fmt.Sprintf("attribute %q on %s is read-only", constraint.name, plainType(target)), "cannot assign read-only attribute %q on %s", constraint.name, plainType(target))
+		return false
+	}
+	if err := c.unifier.requireMutable(target); err != nil {
+		c.failWithHint(constraint.span, readOnlyMutationHint(target), "cannot assign attribute %q on read-only %s", constraint.name, plainType(target))
+		return false
+	}
+	valueSpan := constraint.span
+	if len(constraint.argumentSpans) > 0 {
+		valueSpan = constraint.argumentSpans[0]
+	}
+	c.assign(valueSpan, constraint.auxiliary, field.Type, fmt.Sprintf("attribute %q assignment", constraint.name))
+	return c.err == nil
+}
+
+func matchHostField(fields []HostField, target Type) (HostField, bool) {
+	key := receiverTypeKey(target)
+	if key == "" {
+		return HostField{}, false
+	}
+	for _, field := range fields {
+		if receiverTypeKey(field.Receiver) == key {
+			return field, true
+		}
+	}
+	return HostField{}, false
 }
 
 func (c *checker) checkEquatable(target Type, span Span) bool {
 	switch value := c.unifier.Normalize(target).(type) {
 	case *TypeVariable:
 		return false
+	case *Const:
+		return c.checkEquatable(value.Inner, span)
+	case *inferredConst:
+		return c.checkEquatable(value.Inner, span)
 	case BasicType:
 		if value == TypeBool || value == TypeInt || value == TypeString {
 			return true
@@ -466,6 +658,6 @@ func (c *checker) checkEquatable(target Type, span Span) bool {
 		}
 		return true
 	}
-	c.fail(span, "equality comparison is not supported for %s", c.unifier.Normalize(target))
+	c.fail(span, "equality comparison is not supported for %s", plainType(c.unifier.Normalize(target)))
 	return false
 }

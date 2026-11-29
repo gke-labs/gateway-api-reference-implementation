@@ -43,6 +43,15 @@ type HostObject interface {
 	CallMethod(budget *Budget, name string, args []Value) (Value, bool, error)
 }
 
+// MutableHostObject is an optional extension of HostObject for host values
+// that expose writable attributes (declared via HostField{Writable: true}).
+// Objects that do not implement MutableHostObject (such as Request) cannot
+// be mutated at runtime.
+type MutableHostObject interface {
+	HostObject
+	SetAttribute(name string, value Value) error
+}
+
 // NoneValue represents the filterlang None value.
 type NoneValue struct{}
 

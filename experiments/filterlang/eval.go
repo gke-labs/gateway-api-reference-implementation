@@ -213,6 +213,30 @@ func (s *evalState) execStatementInner(statement Statement, locals map[string]Va
 			return nil, signalNone, err
 		}
 		return nil, signalNone, s.assignTargets(node.Targets, value, locals)
+	case *AttributeAssignStatement:
+		object, err := s.evalExpression(node.Object, locals)
+		if err != nil {
+			return nil, signalNone, err
+		}
+		value, err := s.evalExpression(node.Value, locals)
+		if err != nil {
+			return nil, signalNone, err
+		}
+		host, ok := object.(HostValue)
+		if !ok || host.Object == nil {
+			return nil, signalNone, fmt.Errorf("cannot assign attribute %q on %s", node.Attribute, valueTypeName(object))
+		}
+		mutable, ok := host.Object.(MutableHostObject)
+		if !ok {
+			return nil, signalNone, fmt.Errorf("cannot assign attribute %q on read-only %s", node.Attribute, host.TypeName())
+		}
+		return nil, signalNone, mutable.SetAttribute(node.Attribute, value)
+	case *IndexAssignStatement:
+		object, err := s.evalExpression(node.Object, locals)
+		if err != nil {
+			return nil, signalNone, err
+		}
+		return nil, signalNone, fmt.Errorf("cannot assign index on immutable %s", valueTypeName(object))
 	case *IfStatement:
 		for _, branch := range node.Branches {
 			condition, err := s.evalBool(branch.Condition, locals)

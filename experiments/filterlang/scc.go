@@ -110,6 +110,10 @@ func collectFunctionCalls(statements []Statement, functions map[string]*Function
 		switch node := statement.(type) {
 		case *AssignStatement:
 			walk(node.Value)
+		case *AttributeAssignStatement:
+			walk(node.Object, node.Value)
+		case *IndexAssignStatement:
+			walk(node.Object, node.Index, node.Value)
 		case *IfStatement:
 			for _, branch := range node.Branches {
 				walk(branch.Condition)

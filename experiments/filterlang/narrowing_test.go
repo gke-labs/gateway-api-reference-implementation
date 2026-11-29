@@ -377,8 +377,8 @@ func TestNarrowingPolymorphicHelpers(t *testing.T) {
 			t.Errorf("%s signature = %s, want (?a | None, ?a) -> ?a", name, functionType)
 		}
 	}
-	if got := result.Functions["capture"].Body.String(); got != "(Match | None, str) -> str | None" {
-		t.Errorf("capture = %q, want (Match | None, str) -> str | None", got)
+	if got := result.Functions["capture"].Body.String(); got != "(const Match | None, str) -> str | None" {
+		t.Errorf("capture = %q, want (const Match | None, str) -> str | None", got)
 	}
 	if got := result.Expressions[unwrappedString].String(); got != "str" {
 		t.Errorf("unwrap_or string call = %q, want str", got)

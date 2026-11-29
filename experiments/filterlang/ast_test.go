@@ -27,6 +27,8 @@ var (
 	_ filterlang.Declaration = (*filterlang.FunctionDeclaration)(nil)
 
 	_ filterlang.Statement = (*filterlang.AssignStatement)(nil)
+	_ filterlang.Statement = (*filterlang.AttributeAssignStatement)(nil)
+	_ filterlang.Statement = (*filterlang.IndexAssignStatement)(nil)
 	_ filterlang.Statement = (*filterlang.IfStatement)(nil)
 	_ filterlang.Statement = (*filterlang.ForStatement)(nil)
 	_ filterlang.Statement = (*filterlang.WhileStatement)(nil)

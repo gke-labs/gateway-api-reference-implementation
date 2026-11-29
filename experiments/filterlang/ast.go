@@ -82,6 +82,20 @@ type AssignStatement struct {
 	Span    Span
 }
 
+// AttributeAssignStatement assigns Value to Object.Attribute.
+type AttributeAssignStatement struct {
+	Object    Expression
+	Attribute string
+	Value     Expression
+	Span      Span
+}
+
+// IndexAssignStatement assigns Value to Object[Index].
+type IndexAssignStatement struct {
+	Object, Index, Value Expression
+	Span                 Span
+}
+
 // IfBranch holds one if or elif condition and its body statements.
 type IfBranch struct {
 	Condition Expression
@@ -280,48 +294,52 @@ type NullableType struct {
 	Span  Span
 }
 
-func (n *Module) SourceSpan() Span               { return n.Span }
-func (n *ConstantDeclaration) SourceSpan() Span  { return n.Span }
-func (n *FunctionDeclaration) SourceSpan() Span  { return n.Span }
-func (n *AssignStatement) SourceSpan() Span      { return n.Span }
-func (n *IfStatement) SourceSpan() Span          { return n.Span }
-func (n *ForStatement) SourceSpan() Span         { return n.Span }
-func (n *WhileStatement) SourceSpan() Span       { return n.Span }
-func (n *ReturnStatement) SourceSpan() Span      { return n.Span }
-func (n *BreakStatement) SourceSpan() Span       { return n.Span }
-func (n *ContinueStatement) SourceSpan() Span    { return n.Span }
-func (n *PassStatement) SourceSpan() Span        { return n.Span }
-func (n *BoolLiteral) SourceSpan() Span          { return n.Span }
-func (n *IntLiteral) SourceSpan() Span           { return n.Span }
-func (n *StringLiteral) SourceSpan() Span        { return n.Span }
-func (n *NoneLiteral) SourceSpan() Span          { return n.Span }
-func (n *FStringExpression) SourceSpan() Span    { return n.Span }
-func (n *ListLiteral) SourceSpan() Span          { return n.Span }
-func (n *DictLiteral) SourceSpan() Span          { return n.Span }
-func (n *TupleLiteral) SourceSpan() Span         { return n.Span }
-func (n *IdentifierExpression) SourceSpan() Span { return n.Span }
-func (n *UnaryExpression) SourceSpan() Span      { return n.Span }
-func (n *BinaryExpression) SourceSpan() Span     { return n.Span }
-func (n *CallExpression) SourceSpan() Span       { return n.Span }
-func (n *AttributeExpression) SourceSpan() Span  { return n.Span }
-func (n *SliceExpression) SourceSpan() Span      { return n.Span }
-func (n *NamedType) SourceSpan() Span            { return n.Span }
-func (n *ListType) SourceSpan() Span             { return n.Span }
-func (n *DictType) SourceSpan() Span             { return n.Span }
-func (n *TupleType) SourceSpan() Span            { return n.Span }
-func (n *NullableType) SourceSpan() Span         { return n.Span }
+func (n *Module) SourceSpan() Span                   { return n.Span }
+func (n *ConstantDeclaration) SourceSpan() Span      { return n.Span }
+func (n *FunctionDeclaration) SourceSpan() Span      { return n.Span }
+func (n *AssignStatement) SourceSpan() Span          { return n.Span }
+func (n *AttributeAssignStatement) SourceSpan() Span { return n.Span }
+func (n *IndexAssignStatement) SourceSpan() Span     { return n.Span }
+func (n *IfStatement) SourceSpan() Span              { return n.Span }
+func (n *ForStatement) SourceSpan() Span             { return n.Span }
+func (n *WhileStatement) SourceSpan() Span           { return n.Span }
+func (n *ReturnStatement) SourceSpan() Span          { return n.Span }
+func (n *BreakStatement) SourceSpan() Span           { return n.Span }
+func (n *ContinueStatement) SourceSpan() Span        { return n.Span }
+func (n *PassStatement) SourceSpan() Span            { return n.Span }
+func (n *BoolLiteral) SourceSpan() Span              { return n.Span }
+func (n *IntLiteral) SourceSpan() Span               { return n.Span }
+func (n *StringLiteral) SourceSpan() Span            { return n.Span }
+func (n *NoneLiteral) SourceSpan() Span              { return n.Span }
+func (n *FStringExpression) SourceSpan() Span        { return n.Span }
+func (n *ListLiteral) SourceSpan() Span              { return n.Span }
+func (n *DictLiteral) SourceSpan() Span              { return n.Span }
+func (n *TupleLiteral) SourceSpan() Span             { return n.Span }
+func (n *IdentifierExpression) SourceSpan() Span     { return n.Span }
+func (n *UnaryExpression) SourceSpan() Span          { return n.Span }
+func (n *BinaryExpression) SourceSpan() Span         { return n.Span }
+func (n *CallExpression) SourceSpan() Span           { return n.Span }
+func (n *AttributeExpression) SourceSpan() Span      { return n.Span }
+func (n *SliceExpression) SourceSpan() Span          { return n.Span }
+func (n *NamedType) SourceSpan() Span                { return n.Span }
+func (n *ListType) SourceSpan() Span                 { return n.Span }
+func (n *DictType) SourceSpan() Span                 { return n.Span }
+func (n *TupleType) SourceSpan() Span                { return n.Span }
+func (n *NullableType) SourceSpan() Span             { return n.Span }
 
 func (*ConstantDeclaration) declarationNode() {}
 func (*FunctionDeclaration) declarationNode() {}
 
-func (*AssignStatement) statementNode()   {}
-func (*IfStatement) statementNode()       {}
-func (*ForStatement) statementNode()      {}
-func (*WhileStatement) statementNode()    {}
-func (*ReturnStatement) statementNode()   {}
-func (*BreakStatement) statementNode()    {}
-func (*ContinueStatement) statementNode() {}
-func (*PassStatement) statementNode()     {}
+func (*AssignStatement) statementNode()          {}
+func (*AttributeAssignStatement) statementNode() {}
+func (*IndexAssignStatement) statementNode()     {}
+func (*IfStatement) statementNode()              {}
+func (*ForStatement) statementNode()             {}
+func (*WhileStatement) statementNode()           {}
+func (*ReturnStatement) statementNode()          {}
+func (*BreakStatement) statementNode()           {}
+func (*ContinueStatement) statementNode()        {}
+func (*PassStatement) statementNode()            {}
 
 func (*BoolLiteral) expressionNode()          {}
 func (*IntLiteral) expressionNode()           {}
@@ -350,6 +368,8 @@ var (
 	_ = (*ConstantDeclaration).declarationNode
 	_ = (*FunctionDeclaration).declarationNode
 	_ = (*AssignStatement).statementNode
+	_ = (*AttributeAssignStatement).statementNode
+	_ = (*IndexAssignStatement).statementNode
 	_ = (*IfStatement).statementNode
 	_ = (*ForStatement).statementNode
 	_ = (*WhileStatement).statementNode
