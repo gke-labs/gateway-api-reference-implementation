@@ -17,6 +17,7 @@ package engine
 import (
 	"bytes"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -484,5 +485,389 @@ func TestExternalLog_CleanReopen(t *testing.T) {
 			t.Fatalf("leaked %d open file descriptors after unclean-shutdown rejection", openCount)
 		}
 		assertNoWALFiles(t, dir)
+	})
+}
+
+type inMemoryExternalStream struct {
+	records         []Record
+	durableLSN      atomic.Uint64
+	lastStartLSN    atomic.Uint64
+	yieldAllRecords bool
+	lastIterator    *sliceExternalLogIterator
+}
+
+type sliceExternalLogIterator struct {
+	records []Record
+	index   int
+	closed  bool
+}
+
+func (it *sliceExternalLogIterator) Next() (Record, error) {
+	if it.index >= len(it.records) {
+		return Record{}, io.EOF
+	}
+	record := it.records[it.index]
+	it.index++
+	return record, nil
+}
+
+func (it *sliceExternalLogIterator) Close() error {
+	it.closed = true
+	return nil
+}
+
+func (stream *inMemoryExternalStream) applyPut(store *Engine, table, key string, payload []byte, lsn uint64) error {
+	stream.records = append(stream.records, Record{
+		Type:    RecordTypePut,
+		LSN:     lsn,
+		Table:   table,
+		Key:     key,
+		Payload: bytes.Clone(payload),
+	})
+	stream.durableLSN.Store(lsn)
+	return store.ApplyPut(table, key, payload, lsn)
+}
+
+func (stream *inMemoryExternalStream) applyDelete(store *Engine, table, key string, lsn uint64) error {
+	stream.records = append(stream.records, Record{
+		Type:  RecordTypeDelete,
+		LSN:   lsn,
+		Table: table,
+		Key:   key,
+	})
+	stream.durableLSN.Store(lsn)
+	return store.ApplyDelete(table, key, lsn)
+}
+
+func (stream *inMemoryExternalStream) openReplay(startLSN uint64) (LogIterator, error) {
+	stream.lastStartLSN.Store(startLSN)
+	var selected []Record
+	for _, record := range stream.records {
+		if stream.yieldAllRecords || record.LSN >= startLSN {
+			selected = append(selected, record)
+		}
+	}
+	iterator := &sliceExternalLogIterator{records: selected}
+	stream.lastIterator = iterator
+	return iterator, nil
+}
+
+func (stream *inMemoryExternalStream) config() ExternalLogConfig {
+	return ExternalLogConfig{
+		DurableLSN: stream.durableLSN.Load,
+		OpenReplay: stream.openReplay,
+	}
+}
+
+func TestExternalLog_CrashRecoveryReplay(t *testing.T) {
+	t.Run("inline-multiblock-oversize-and-deletes", func(t *testing.T) {
+		var encryptionKey [32]byte
+		copy(encryptionKey[:], "external-log-replay-test-key-32b")
+
+		for _, mode := range []struct {
+			name  string
+			extra []Option
+		}{
+			{name: "unencrypted"},
+			{name: "encrypted", extra: []Option{WithEncryptionKey(encryptionKey[:])}},
+		} {
+			t.Run(mode.name, func(t *testing.T) {
+				memFS := NewMemFS()
+				dir := "external_crash_replay_" + mode.name
+				stream := &inMemoryExternalStream{}
+				multiBlock := bytes.Repeat([]byte("m"), 6000)
+				oversize := bytes.Repeat([]byte("o"), MaxMultiBlockCount*BlockUsableSize)
+
+				baseOptions := append([]Option{WithFS(memFS), WithCompressionCodec(CodecNone)}, mode.extra...)
+				store := openExternalStore(t, dir, stream.config(), baseOptions...)
+				mustNoErrors(t, "writes before crash",
+					stream.applyPut(store, "t", "k1", []byte("v1-old"), 10),
+					stream.applyPut(store, "t", "kDel", []byte("delete-me"), 15),
+					store.Checkpoint(),
+					stream.applyPut(store, "t", "k1", []byte("v1-new"), 20),
+					stream.applyPut(store, "t", "k2", []byte("v2"), 25),
+					stream.applyPut(store, "t", "kMulti", multiBlock, 30),
+					stream.applyPut(store, "t", "kOversize", oversize, 35),
+					stream.applyDelete(store, "t", "kDel", 40),
+				)
+
+				// Snapshot before Close to simulate an unclean crash with unflushed dirty pages.
+				crashedFS := cloneMemFS(memFS)
+				mustNoErrors(t, "close original store", store.Close())
+
+				// Remove any unreferenced/unflushed oversize files so replay proves it writes them.
+				oversizeDir := filepath.Join(dir, "oversize")
+				if entries, err := crashedFS.ReadDir(oversizeDir); err == nil {
+					for _, entry := range entries {
+						if strings.HasSuffix(entry.Name(), ".obj") {
+							mustNoErrors(t, "remove oversize before replay", crashedFS.Remove(filepath.Join(oversizeDir, entry.Name())))
+						}
+					}
+				}
+
+				reopenOptions := append([]Option{WithFS(crashedFS), WithDir(dir), WithCompressionCodec(CodecNone), WithExternalLog(stream.config())}, mode.extra...)
+				reopened, err := Open(reopenOptions...)
+				if err != nil {
+					t.Fatalf("reopen after crash: %v", err)
+				}
+				if stream.lastStartLSN.Load() != 10 {
+					t.Fatalf("OpenReplay startLSN = %d, want 10", stream.lastStartLSN.Load())
+				}
+				if stream.lastIterator == nil || !stream.lastIterator.closed {
+					t.Fatalf("expected external replay iterator to be closed")
+				}
+				if reopened.Position() != 40 || reopened.WALBytesWritten() != 0 {
+					t.Fatalf("Position=%d WALBytesWritten=%d, want 40/0", reopened.Position(), reopened.WALBytesWritten())
+				}
+				if _, found, err := reopened.Get("t", "kDel"); err != nil || found {
+					t.Fatalf("Get deleted kDel = (found=%v, err=%v)", found, err)
+				}
+				for key, want := range map[string][]byte{
+					"k1":        []byte("v1-new"),
+					"k2":        []byte("v2"),
+					"kMulti":    multiBlock,
+					"kOversize": oversize,
+				} {
+					if got, found, err := reopened.Get("t", key); err != nil || !found || !bytes.Equal(got, want) {
+						t.Fatalf("Get %s = (found=%v, len=%d, err=%v)", key, found, len(got), err)
+					}
+				}
+				if err := reopened.ApplyPut("t", "k3", []byte("v3"), 40); !errors.Is(err, ErrNonMonotonicLSN) {
+					t.Fatalf("ApplyPut lsn=40 = %v, want ErrNonMonotonicLSN", err)
+				}
+				mustNoErrors(t, "post-recovery write and close",
+					stream.applyPut(reopened, "t", "k3", []byte("v3"), 50),
+					reopened.Close(),
+				)
+			})
+		}
+	})
+
+	t.Run("superseded-pages", func(t *testing.T) {
+		memFS := NewMemFS()
+		dir := "external_crash_superseded"
+		stream := &inMemoryExternalStream{}
+		movedValue := bytes.Repeat([]byte("m"), 6000)
+		otherValue := bytes.Repeat([]byte("x"), 6000)
+
+		store := openExternalStore(t, dir, stream.config(), WithFS(memFS), WithCompressionCodec(CodecNone), WithNumPoolBlocks(3))
+		mustNoErrors(t, "initial checkpoint",
+			stream.applyPut(store, "t", "kStay", []byte("stay"), 5),
+			stream.applyPut(store, "t", "kMove", []byte("old-inline"), 10),
+			store.Checkpoint(),
+		)
+		// Move kMove from slotted page 1 to a new 2-block page, leaving page 1 dirty in memory.
+		mustNoErrors(t, "move key", stream.applyPut(store, "t", "kMove", movedValue, 20))
+		// Keep page 1 MRU so the next 2-block write evicts page 2 (LSN 20) while page 1 (LSN 10 on disk) stays dirty.
+		if _, found, err := store.Get("t", "kStay"); err != nil || !found {
+			t.Fatalf("Get kStay = (found=%v, err=%v)", found, err)
+		}
+		mustNoErrors(t, "trigger eviction of newer page", stream.applyPut(store, "t", "kOther", otherValue, 30))
+
+		crashedFS := cloneMemFS(memFS)
+		mustNoErrors(t, "close original store", store.Close())
+
+		// Verify the crash snapshot genuinely has a superseded copy of kMove on disk.
+		checkFS := cloneMemFS(crashedFS)
+		heapFile, err := checkFS.Open(filepath.Join(dir, "heap.db"))
+		if err != nil {
+			t.Fatalf("open crashed heap.db: %v", err)
+		}
+		metaFile, err := checkFS.Open(filepath.Join(dir, "meta.db"))
+		if err != nil {
+			t.Fatalf("open crashed meta.db: %v", err)
+		}
+		var dbID [16]byte
+		if _, err := metaFile.ReadAt(dbID[:], 16); err != nil {
+			t.Fatalf("read dbID from meta.db: %v", err)
+		}
+		recoveryCheck, err := Recover(checkFS, heapFile, dir, filepath.Join(dir, "wal"), dbID, RecoveryOptions{ExternalLog: true, RecoveryStartLSN: 5})
+		mustNoErrors(t, "close check files", heapFile.Close(), metaFile.Close())
+		if err != nil {
+			t.Fatalf("Recover precondition check: %v", err)
+		}
+		if len(recoveryCheck.SupersededPages[qualifyKey("t", "kMove")]) == 0 {
+			t.Fatalf("expected superseded page entry for kMove in crash snapshot")
+		}
+
+		reopened, err := Open(WithFS(crashedFS), WithDir(dir), WithCompressionCodec(CodecNone), WithNumPoolBlocks(4), WithExternalLog(stream.config()))
+		if err != nil {
+			t.Fatalf("reopen with superseded page: %v", err)
+		}
+		if got, found, err := reopened.Get("t", "kMove"); err != nil || !found || !bytes.Equal(got, movedValue) {
+			t.Fatalf("Get kMove = (found=%v, len=%d, err=%v)", found, len(got), err)
+		}
+		// Deleting kMove and reopening must not resurrect the stale copy from page 1.
+		mustNoErrors(t, "delete moved key", stream.applyDelete(reopened, "t", "kMove", 40), reopened.Close())
+
+		reopenedAgain, err := Open(WithFS(crashedFS), WithDir(dir), WithCompressionCodec(CodecNone), WithNumPoolBlocks(4), WithExternalLog(stream.config()))
+		if err != nil {
+			t.Fatalf("second reopen: %v", err)
+		}
+		if _, found, err := reopenedAgain.Get("t", "kMove"); err != nil || found {
+			t.Fatalf("Get deleted kMove after reopen = (found=%v, err=%v), stale superseded page resurrected", found, err)
+		}
+		mustNoErrors(t, "close second reopen", reopenedAgain.Close())
+	})
+
+	t.Run("compacted-at-checkpoint-and-clean-reopen", func(t *testing.T) {
+		// Unclean crash with log compacted at checkpoint boundary (MaxHeapLSN == recoveryStartLSN).
+		memFS := NewMemFS()
+		dir := "external_compacted_boundary"
+		stream := &inMemoryExternalStream{}
+		store := openExternalStore(t, dir, stream.config(), WithFS(memFS), WithCompressionCodec(CodecNone))
+		mustNoErrors(t, "double checkpoint",
+			stream.applyPut(store, "t", "k1", []byte("v1"), 10),
+			store.Checkpoint(),
+			store.Checkpoint(),
+		)
+		crashedFS := cloneMemFS(memFS)
+		mustNoErrors(t, "close original", store.Close())
+
+		stream.records = nil // Compacted through checkpoint boundary 10.
+		reopened, err := Open(WithFS(crashedFS), WithDir(dir), WithCompressionCodec(CodecNone), WithExternalLog(stream.config()))
+		if err != nil {
+			t.Fatalf("reopen compacted-at-checkpoint store: %v", err)
+		}
+		if reopened.Position() != 10 || reopened.RecoveryPosition() != 10 {
+			t.Fatalf("Position=%d RecoveryPosition=%d, want 10/10", reopened.Position(), reopened.RecoveryPosition())
+		}
+		if got, found, err := reopened.Get("t", "k1"); err != nil || !found || string(got) != "v1" {
+			t.Fatalf("Get k1 = (found=%v, val=%q, err=%v)", found, got, err)
+		}
+		mustNoErrors(t, "close compacted reopen", reopened.Close())
+
+		// Cleanly closed store with heap ahead of meta (single checkpoint in Close) and empty OpenReplay.
+		cleanFS := NewMemFS()
+		cleanDir := "external_clean_empty_replay"
+		cleanStream := &inMemoryExternalStream{}
+		cleanStore := openExternalStore(t, cleanDir, cleanStream.config(), WithFS(cleanFS), WithCompressionCodec(CodecNone))
+		mustNoErrors(t, "clean writes and close",
+			cleanStream.applyPut(cleanStore, "t", "k1", []byte("v1"), 10),
+			cleanStream.applyPut(cleanStore, "t", "k2", []byte("v2"), 20),
+			cleanStore.Close(),
+		)
+		cleanStream.records = nil
+		reopenedClean, err := Open(WithFS(cleanFS), WithDir(cleanDir), WithCompressionCodec(CodecNone), WithExternalLog(cleanStream.config()))
+		if err != nil {
+			t.Fatalf("reopen cleanly closed store with empty replay: %v", err)
+		}
+		if reopenedClean.Position() != 20 {
+			t.Fatalf("reopenedClean.Position() = %d, want 20", reopenedClean.Position())
+		}
+		mustNoErrors(t, "close clean reopen", reopenedClean.Close())
+	})
+}
+
+func TestExternalLog_LostTailDetection(t *testing.T) {
+	t.Run("heap-ahead-of-meta-truncated-stream", func(t *testing.T) {
+		memFS := NewMemFS()
+		dir := "external_lost_tail_heap"
+		stream := &inMemoryExternalStream{}
+		store := openExternalStore(t, dir, stream.config(), WithFS(memFS), WithCompressionCodec(CodecNone), WithNumPoolBlocks(2))
+		mustNoErrors(t, "flush heap beyond meta",
+			stream.applyPut(store, "t", "k1", bytes.Repeat([]byte("a"), 2500), 10),
+			store.Checkpoint(),
+			stream.applyPut(store, "t", "k2", bytes.Repeat([]byte("b"), 2500), 20),
+			stream.applyPut(store, "t", "k3", bytes.Repeat([]byte("c"), 2500), 30),
+			stream.applyPut(store, "t", "k4", bytes.Repeat([]byte("d"), 2500), 40),
+		)
+		crashedFS := cloneMemFS(memFS)
+		mustNoErrors(t, "close original", store.Close())
+
+		for _, testCase := range []struct {
+			name       string
+			durableLSN uint64
+			records    []Record
+		}{
+			{name: "watermark-lags-heap", durableLSN: 15, records: stream.records},
+			{name: "replay-truncated-below-heap", durableLSN: 40, records: stream.records[:1]},
+			{name: "replay-empty-below-heap", durableLSN: 40, records: nil},
+		} {
+			t.Run(testCase.name, func(t *testing.T) {
+				trackedFS := &openCountFS{FS: cloneMemFS(crashedFS)}
+				candidate := &inMemoryExternalStream{records: testCase.records}
+				candidate.durableLSN.Store(testCase.durableLSN)
+				if _, err := Open(WithFS(trackedFS), WithDir(dir), WithCompressionCodec(CodecNone), WithExternalLog(candidate.config())); !errors.Is(err, ErrCorruptStore) {
+					t.Fatalf("Open = %v, want ErrCorruptStore", err)
+				}
+				if openCount := trackedFS.openCount.Load(); openCount != 0 {
+					t.Fatalf("leaked %d open file descriptors", openCount)
+				}
+			})
+		}
+	})
+
+	t.Run("meta-ahead-of-heap-and-non-monotonic-replay", func(t *testing.T) {
+		memFS := NewMemFS()
+		dir := "external_lost_tail_meta"
+		stream := &inMemoryExternalStream{}
+		store := openExternalStore(t, dir, stream.config(), WithFS(memFS), WithCompressionCodec(CodecNone))
+		mustNoErrors(t, "advance meta past heap",
+			stream.applyPut(store, "t", "k1", []byte("v1"), 10),
+			store.Checkpoint(),
+			stream.applyDelete(store, "t", "missing", 30),
+			store.Checkpoint(),
+			store.Checkpoint(),
+		)
+		crashedFS := cloneMemFS(memFS)
+		mustNoErrors(t, "close original", store.Close())
+
+		// Watermark below meta.db recoveryStartLSN (30).
+		trackedFS := &openCountFS{FS: cloneMemFS(crashedFS)}
+		lagStream := &inMemoryExternalStream{records: stream.records[:1]}
+		lagStream.durableLSN.Store(25)
+		if _, err := Open(WithFS(trackedFS), WithDir(dir), WithCompressionCodec(CodecNone), WithExternalLog(lagStream.config())); !errors.Is(err, ErrCorruptStore) {
+			t.Fatalf("Open with lagging watermark = %v, want ErrCorruptStore", err)
+		}
+		if openCount := trackedFS.openCount.Load(); openCount != 0 {
+			t.Fatalf("leaked %d open file descriptors", openCount)
+		}
+
+		// Replay yields records starting before recoveryStartLSN and ends below 30.
+		trackedFS = &openCountFS{FS: cloneMemFS(crashedFS)}
+		shortStream := &inMemoryExternalStream{records: stream.records[:1], yieldAllRecords: true}
+		shortStream.durableLSN.Store(30)
+		if _, err := Open(WithFS(trackedFS), WithDir(dir), WithCompressionCodec(CodecNone), WithExternalLog(shortStream.config())); !errors.Is(err, ErrCorruptStore) {
+			t.Fatalf("Open with short replay below recoveryStartLSN = %v, want ErrCorruptStore", err)
+		}
+		if openCount := trackedFS.openCount.Load(); openCount != 0 {
+			t.Fatalf("leaked %d open file descriptors", openCount)
+		}
+
+		// Non-monotonic LSN and unsupported internal RecordTypePutPointer from external replay fail cleanly.
+		for _, invalidCase := range []struct {
+			name    string
+			records []Record
+		}{
+			{
+				name: "non-monotonic-lsn",
+				records: []Record{
+					{Type: RecordTypePut, LSN: 35, Table: "t", Key: "k2", Payload: []byte("v2")},
+					{Type: RecordTypePut, LSN: 30, Table: "t", Key: "k3", Payload: []byte("v3")},
+				},
+			},
+			{
+				name: "unsupported-put-pointer",
+				records: []Record{
+					{Type: RecordTypePutPointer, LSN: 35, Table: "t", Key: "k2", Payload: []byte("ptr")},
+				},
+			},
+		} {
+			t.Run(invalidCase.name, func(t *testing.T) {
+				trackedFS := &openCountFS{FS: cloneMemFS(crashedFS)}
+				badStream := &inMemoryExternalStream{records: invalidCase.records}
+				badStream.durableLSN.Store(35)
+				if _, err := Open(WithFS(trackedFS), WithDir(dir), WithCompressionCodec(CodecNone), WithExternalLog(badStream.config())); !errors.Is(err, ErrCorruptStore) {
+					t.Fatalf("Open = %v, want ErrCorruptStore", err)
+				}
+				if badStream.lastIterator == nil || !badStream.lastIterator.closed {
+					t.Fatalf("expected invalid replay iterator to be closed")
+				}
+				if openCount := trackedFS.openCount.Load(); openCount != 0 {
+					t.Fatalf("leaked %d open file descriptors", openCount)
+				}
+			})
+		}
 	})
 }

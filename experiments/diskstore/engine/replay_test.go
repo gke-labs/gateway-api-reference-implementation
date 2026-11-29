@@ -86,7 +86,7 @@ func TestReplay_NonWALIterator(t *testing.T) {
 	it := &memLogIterator{records: records}
 	superseded := make(map[string][]KeyIndexEntry)
 
-	if err := store.replay(it, superseded); err != nil {
+	if _, err := store.replay(it, 0, superseded); err != nil {
 		t.Fatalf("replay failed: %v", err)
 	}
 
@@ -175,7 +175,7 @@ func TestReplay_NonWALIterator_SkipsOlderRecords(t *testing.T) {
 			{Type: RecordTypePut, LSN: 50, Key: k, Payload: encodeNonePayload([]byte("val-new"))},
 		},
 	}
-	if err := store.replay(it1, make(map[string][]KeyIndexEntry)); err != nil {
+	if _, err := store.replay(it1, 0, make(map[string][]KeyIndexEntry)); err != nil {
 		t.Fatalf("replay it1 failed: %v", err)
 	}
 
@@ -186,7 +186,7 @@ func TestReplay_NonWALIterator_SkipsOlderRecords(t *testing.T) {
 			{Type: RecordTypePut, LSN: 50, Key: k, Payload: encodeNonePayload([]byte("val-old-50"))},
 		},
 	}
-	if err := store.replay(it2, make(map[string][]KeyIndexEntry)); err != nil {
+	if _, err := store.replay(it2, 0, make(map[string][]KeyIndexEntry)); err != nil {
 		t.Fatalf("replay it2 failed: %v", err)
 	}
 
@@ -227,7 +227,7 @@ func TestReplay_NonWALIterator_SupersededPages(t *testing.T) {
 			{Type: RecordTypePut, LSN: 5, Key: kOld, Payload: encodeNonePayload(rawMulti)},
 		},
 	}
-	if err := store.replay(it1, make(map[string][]KeyIndexEntry)); err != nil {
+	if _, err := store.replay(it1, 0, make(map[string][]KeyIndexEntry)); err != nil {
 		t.Fatalf("replay it1 failed: %v", err)
 	}
 	store.keyMu.RLock()
@@ -240,7 +240,7 @@ func TestReplay_NonWALIterator_SupersededPages(t *testing.T) {
 			{Type: RecordTypePut, LSN: 25, Key: kWin, Payload: encodeNonePayload(rawMulti)},
 		},
 	}
-	if err := store.replay(it2, make(map[string][]KeyIndexEntry)); err != nil {
+	if _, err := store.replay(it2, 0, make(map[string][]KeyIndexEntry)); err != nil {
 		t.Fatalf("replay it2 failed: %v", err)
 	}
 	store.keyMu.RLock()
@@ -274,7 +274,7 @@ func TestReplay_NonWALIterator_SupersededPages(t *testing.T) {
 			{Type: RecordTypePut, LSN: 15, Key: kSup, Payload: encodeNonePayload([]byte("v-intermediate"))},
 		},
 	}
-	if err := store.replay(it3, superseded); err != nil {
+	if _, err := store.replay(it3, 0, superseded); err != nil {
 		t.Fatalf("replay it3 failed: %v", err)
 	}
 
@@ -307,7 +307,7 @@ func TestReplay_NonWALIterator_Errors(t *testing.T) {
 		defer store.Close()
 
 		it := &memLogIterator{tailErr: io.EOF}
-		if err := store.replay(it, make(map[string][]KeyIndexEntry)); err != nil {
+		if _, err := store.replay(it, 0, make(map[string][]KeyIndexEntry)); err != nil {
 			t.Fatalf("expected nil error on io.EOF, got: %v", err)
 		}
 		if !it.closed {
@@ -330,7 +330,7 @@ func TestReplay_NonWALIterator_Errors(t *testing.T) {
 			tailErr: fmt.Errorf("%w: bad CRC in segment 0", ErrCorruptWAL),
 		}
 
-		err = store.replay(it, make(map[string][]KeyIndexEntry))
+		_, err = store.replay(it, 0, make(map[string][]KeyIndexEntry))
 		if err == nil {
 			t.Fatalf("expected ErrCorruptWAL error, got nil")
 		}
@@ -355,7 +355,7 @@ func TestReplay_NonWALIterator_Errors(t *testing.T) {
 			tailErr: expectedErr,
 		}
 
-		err = store.replay(it, make(map[string][]KeyIndexEntry))
+		_, err = store.replay(it, 0, make(map[string][]KeyIndexEntry))
 		if err == nil {
 			t.Fatalf("expected error, got nil")
 		}

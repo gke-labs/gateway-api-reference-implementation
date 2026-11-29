@@ -870,8 +870,8 @@ func Open(opts ...Option) (_ *Engine, err error) {
 		return nil, fmt.Errorf("database does not exist: %w", os.ErrNotExist)
 	}
 
-	if !isNewStore && options.ExternalLog != nil && !closedCleanly {
-		return nil, errors.New("reopening an existing store after unclean shutdown is not supported in external-log mode")
+	if !isNewStore && options.ExternalLog != nil && !closedCleanly && options.ExternalLog.OpenReplay == nil {
+		return nil, errors.New("external log OpenReplay callback is required to reopen after an unclean shutdown")
 	}
 
 	if options.Create || wiped {
@@ -1119,16 +1119,35 @@ func Open(opts ...Option) (_ *Engine, err error) {
 		s.cp = NewCheckpointer(s.bp, heapFile, s.wal, s.metaFile, activePageIndex, pageCounter)
 		s.cp.recoveryStartLSN.Store(recoveryStartLSN)
 
+		shouldReplay := recoveryRes.RedoStartLSN <= recoveryRes.MaxLSN
 		if options.ExternalLog != nil {
-			s.recordAppliedLSN(max(recoveryRes.MaxHeapLSN, recoveryStartLSN))
-		} else {
-			// Replay WAL records from redo start LSN through write path apply functions.
-			if recoveryRes.RedoStartLSN <= recoveryRes.MaxLSN {
-				if err := s.replayWAL(recoveryRes.RedoStartLSN, recoveryRes.RedoStartPosition, recoveryRes.SupersededPages); err != nil {
-					closeErr := errors.Join(s.bp.Close(), s.wal.Close(), heapFile.Close())
-					return nil, errors.Join(fmt.Errorf("WAL replay failed: %w", err), closeErr)
-				}
+			shouldReplay = options.ExternalLog.OpenReplay != nil
+		}
+		var replayedMaxLSN uint64
+		if shouldReplay {
+			replayedMaxLSN, err = s.replayLog(recoveryRes.RedoStartLSN, recoveryRes.RedoStartPosition, recoveryRes.SupersededPages)
+			if err != nil {
+				closeErr := errors.Join(s.bp.Close(), s.wal.Close(), heapFile.Close())
+				return nil, errors.Join(fmt.Errorf("log replay failed: %w", err), closeErr)
 			}
+		}
+		if options.ExternalLog != nil {
+			requiredLSN := max(recoveryRes.MaxHeapLSN, recoveryStartLSN)
+			// Invariant: Open verifies that after an unclean shutdown, whenever the heap
+			// holds pages beyond meta.db's recoveryStartLSN, external replay reaches at
+			// least MaxHeapLSN; whenever replay yields any record, it reaches requiredLSN.
+			// Cleanly closed stores and logs compacted at a checkpoint boundary
+			// (MaxHeapLSN <= recoveryStartLSN) may yield zero records.
+			if shouldReplay && ((!closedCleanly && recoveryRes.MaxHeapLSN > recoveryStartLSN && replayedMaxLSN < recoveryRes.MaxHeapLSN) ||
+				(replayedMaxLSN > 0 && replayedMaxLSN < requiredLSN)) {
+				closeErr := errors.Join(s.bp.Close(), s.wal.Close(), heapFile.Close())
+				return nil, errors.Join(
+					fmt.Errorf("%w: external log replay ended at LSN %d below required store LSN %d", ErrCorruptStore, replayedMaxLSN, requiredLSN),
+					closeErr,
+				)
+			}
+			s.recordAppliedLSN(max(requiredLSN, replayedMaxLSN))
+		} else {
 			s.recordAppliedLSN(max(recoveryRes.MaxLSN, recoveryStartLSN))
 		}
 
@@ -1743,6 +1762,38 @@ func (s *Engine) ApplyPut(tableName, key string, payload []byte, lsn uint64) err
 	return s.put(tableName, key, payload, lsn)
 }
 
+// prepareOversizeFile selects a file name, writes storedPayload to the oversize
+// directory unless an identical unencrypted file is already indexed for qualifiedKey,
+// and returns the file name, encoded pointer payload, and whether the file is registered in flight.
+func (s *Engine) prepareOversizeFile(qualifiedKey string, storedPayload []byte) (fileName string, pointerPayload []byte, registered bool, err error) {
+	encrypted := len(s.encryptionKey) > 0
+	if encrypted {
+		fileName, err = randomOversizeFileName()
+		if err != nil {
+			return "", nil, false, err
+		}
+	} else {
+		fileName = OversizeFileName(qualifiedKey, storedPayload)
+	}
+	checksum := sha256.Sum256(storedPayload)
+
+	var skipWrite bool
+	if !encrypted {
+		s.keyMu.RLock()
+		existing, inIndex := s.keyIndex[qualifiedKey]
+		s.keyMu.RUnlock()
+		skipWrite = inIndex && existing.IsOversize && existing.OversizeFileName == fileName
+	}
+	if !skipWrite {
+		if err := s.writeOversizeValueFile(fileName, storedPayload); err != nil {
+			return "", nil, false, err
+		}
+		registered = true
+	}
+	pointerPayload = EncodeOversizePointer(uint64(len(storedPayload)), checksum, fileName)
+	return fileName, pointerPayload, registered, nil
+}
+
 func (s *Engine) put(tableName, key string, payload []byte, externalLSN uint64) error {
 	qKey := qualifyKey(tableName, key)
 
@@ -1779,36 +1830,15 @@ func (s *Engine) put(tableName, key string, payload []byte, externalLSN uint64) 
 	// Handle oversize object: records exceeding 512-block multi-block capacity persist to disk under oversize directory
 	if !fitsInMultiBlockPage(len(qKey), len(toStore)) {
 		isOversize = true
-		encrypted := len(s.encryptionKey) > 0
-		var fileName string
-		if encrypted {
-			var err error
-			fileName, err = randomOversizeFileName()
-			if err != nil {
-				return err
-			}
-		} else {
-			fileName = OversizeFileName(qKey, toStore)
-		}
-		checksum := sha256.Sum256(toStore)
-
-		var skipWrite bool
-		if !encrypted {
-			s.keyMu.RLock()
-			existing, inIndex := s.keyIndex[qKey]
-			s.keyMu.RUnlock()
-			skipWrite = inIndex && existing.IsOversize && existing.OversizeFileName == fileName
-		}
-		if !skipWrite {
-			if err := s.writeOversizeValueFile(fileName, toStore); err != nil {
-				return err
-			}
+		fileName, pointerPayload, registered, err := s.prepareOversizeFile(qKey, toStore)
+		if err != nil {
+			return err
 		}
 
 		s.writerMu.Lock()
 		defer s.writerMu.Unlock()
 
-		if !skipWrite {
+		if registered {
 			defer s.unregisterInFlight(fileName)
 		}
 
@@ -1825,7 +1855,7 @@ func (s *Engine) put(tableName, key string, payload []byte, externalLSN uint64) 
 
 		// Re-check the skip decision under writerMu lock.
 		// If the index changed while waiting for the lock, write the file now.
-		if skipWrite && (!inIndex || !existing.IsOversize || existing.OversizeFileName != fileName) {
+		if !registered && (!inIndex || !existing.IsOversize || existing.OversizeFileName != fileName) {
 			if err := s.writeOversizeValueFile(fileName, toStore); err != nil {
 				return err
 			}
@@ -1836,11 +1866,10 @@ func (s *Engine) put(tableName, key string, payload []byte, externalLSN uint64) 
 			oldOversizeFile = existing.OversizeFileName
 		}
 
-		ptrPayload := EncodeOversizePointer(uint64(len(toStore)), checksum, fileName)
 		rec = Record{
 			Type:    RecordTypePutPointer,
 			Key:     qKey,
-			Payload: ptrPayload,
+			Payload: pointerPayload,
 		}
 	} else {
 		s.writerMu.Lock()
