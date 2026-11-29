@@ -372,7 +372,7 @@ func validateResponseHeaders(value Value) (map[string]string, error) {
 		if !isValidHeaderName(name) {
 			return nil, fmt.Errorf("%w: invalid response header name %q", ErrInvalidOutput, name)
 		}
-		if containsForbiddenHeaderChar(text) {
+		if containsForbiddenHeaderByte(text) {
 			return nil, fmt.Errorf("%w: response header %q contains CR, LF, or NUL", ErrInvalidOutput, name)
 		}
 		headers[name] = text
@@ -388,17 +388,20 @@ func evalNext(_ *Budget, arguments []Value) (Value, error) {
 }
 
 // validateRedirectLocation enforces HTTP redirect output safety invariants:
-//   - Location never contains CR, LF, or NUL bytes.
-//   - Relative locations start with "/" and reject "//" and "/" prefixes.
+//   - Location never contains ASCII control bytes (< 0x20 or 0x7f), including CR, LF, NUL, and TAB.
+//   - Relative locations start with "/" and reject "//" and "/\" prefixes.
 //   - Absolute locations use an explicit "http://" or "https://" scheme with a
 //     non-empty host, and obey allowedHosts when configured.
 func validateRedirectLocation(location string, allowedHosts map[string]struct{}) error {
-	if containsForbiddenHeaderChar(location) {
-		return fmt.Errorf("%w: redirect location contains CR, LF, or NUL", ErrInvalidOutput)
+	if containsASCIIControlByte(location) {
+		return fmt.Errorf("%w: redirect location contains ASCII control byte", ErrInvalidOutput)
 	}
 	if strings.HasPrefix(location, "/") {
 		if len(location) >= 2 && (location[1] == '/' || location[1] == 0x5c) {
 			return fmt.Errorf("%w: redirect location %q has protocol-relative prefix", ErrInvalidOutput, location)
+		}
+		if _, err := url.Parse(location); err != nil {
+			return fmt.Errorf("%w: invalid redirect path %q", ErrInvalidOutput, location)
 		}
 		return nil
 	}
@@ -433,10 +436,19 @@ func buildAllowedHosts(hosts []string) map[string]struct{} {
 	return allowed
 }
 
-var forbiddenHeaderChars = string([]byte{0x0d, 0x0a, 0x00})
+var forbiddenHeaderBytes = string([]byte{0x0d, 0x0a, 0x00})
 
-func containsForbiddenHeaderChar(value string) bool {
-	return strings.ContainsAny(value, forbiddenHeaderChars)
+func containsForbiddenHeaderByte(value string) bool {
+	return strings.ContainsAny(value, forbiddenHeaderBytes)
+}
+
+func containsASCIIControlByte(value string) bool {
+	for i := range len(value) {
+		if value[i] < 0x20 || value[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // isValidHeaderName validates an RFC 9110 Section 5.6.2 token (1*tchar).

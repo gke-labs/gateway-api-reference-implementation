@@ -178,12 +178,12 @@ def handle(request):
 
 func TestCompileTimePatternValidationAndLimits(t *testing.T) {
 	cases := []struct {
-		name        string
-		source      string
-		options     filterlang.CompileOptions
-		wantSubstr  string
-		wantCaret   string
-		wantErrType error
+		name          string
+		source        string
+		options       filterlang.CompileOptions
+		wantSubstring string
+		wantCaret     string
+		wantErrType   error
 	}{
 		{
 			name: "invalid regex in constant",
@@ -191,8 +191,8 @@ func TestCompileTimePatternValidationAndLimits(t *testing.T) {
 def handle(request):
     return next()
 `,
-			wantSubstr: "invalid regex",
-			wantCaret:  "^^^^^^^^^^",
+			wantSubstring: "invalid regex",
+			wantCaret:     "^^^^^^^^^^",
 		},
 		{
 			name: "invalid regex inside function body",
@@ -201,8 +201,8 @@ def handle(request):
         m = re_compile(r"[unclosed").match(request.path)
     return next()
 `,
-			wantSubstr: "invalid regex",
-			wantCaret:  "^^^^^^^^^^^^",
+			wantSubstring: "invalid regex",
+			wantCaret:     "^^^^^^^^^^^^",
 		},
 		{
 			name: "invalid path template",
@@ -210,8 +210,8 @@ def handle(request):
 def handle(request):
     return next()
 `,
-			wantSubstr: "invalid path template",
-			wantCaret:  "^^^^^^^^^^^^^^^^^^^^^^",
+			wantSubstring: "invalid path template",
+			wantCaret:     "^^^^^^^^^^^^^^^^^^^^^^",
 		},
 		{
 			name: "MaxCompiledPatterns exceeded",
@@ -221,10 +221,10 @@ P3 = re_compile(r"^/b$")
 def handle(request):
     return next()
 `,
-			options:     filterlang.CompileOptions{MaxCompiledPatterns: 2},
-			wantSubstr:  "compiled pattern limit of 2 exceeded",
-			wantCaret:   "^^^^^^^^^^^^^^^^^^^",
-			wantErrType: filterlang.ErrBudgetExceeded,
+			options:       filterlang.CompileOptions{MaxCompiledPatterns: 2},
+			wantSubstring: "compiled pattern limit of 2 exceeded",
+			wantCaret:     "^^^^^^^^^^^^^^^^^^^",
+			wantErrType:   filterlang.ErrBudgetExceeded,
 		},
 	}
 
@@ -242,7 +242,7 @@ def handle(request):
 				t.Errorf("error = %v, want errors.Is(_, %v)", err, testCase.wantErrType)
 			}
 			message := err.Error()
-			if !strings.Contains(message, "routes.fl:") || !strings.Contains(message, testCase.wantSubstr) || !strings.Contains(message, testCase.wantCaret) {
+			if !strings.Contains(message, "routes.fl:") || !strings.Contains(message, testCase.wantSubstring) || !strings.Contains(message, testCase.wantCaret) {
 				t.Errorf("formatted error missing expected parts: %s", message)
 			}
 		})
@@ -315,7 +315,9 @@ func TestHTTPOutputSafetyValidation(t *testing.T) {
 	lf := string([]byte{0x0a})
 	nul := string([]byte{0x00})
 	tab := string([]byte{0x09})
-	slashBackslash := string([]byte{'/', 0x5c})
+	del := string([]byte{0x7f})
+	backslash := string([]byte{0x5c})
+	slashBackslash := "/" + backslash
 
 	rejectedRedirects := []struct {
 		name   string
@@ -328,6 +330,9 @@ func TestHTTPOutputSafetyValidation(t *testing.T) {
 		{"bare relative path", map[string]string{"target": "docs/page"}, filterlang.EvalLimits{}},
 		{"protocol-relative double slash", map[string]string{"target": "//evil.example/p"}, filterlang.EvalLimits{}},
 		{"protocol-relative slash backslash", map[string]string{"target": slashBackslash + "evil.example/p"}, filterlang.EvalLimits{}},
+		{"protocol-relative tab slash bypass", map[string]string{"target": "/" + tab + "/evil.example"}, filterlang.EvalLimits{}},
+		{"protocol-relative tab backslash bypass", map[string]string{"target": "/" + tab + backslash + "evil.example"}, filterlang.EvalLimits{}},
+		{"DEL control byte", map[string]string{"target": "/ok" + del + "tail"}, filterlang.EvalLimits{}},
 		{"javascript scheme", map[string]string{"target": "javascript:alert(1)"}, filterlang.EvalLimits{}},
 		{"ftp scheme", map[string]string{"target": "ftp://example.com/file"}, filterlang.EvalLimits{}},
 		{"empty host URL", map[string]string{"target": "https:///only-path"}, filterlang.EvalLimits{}},
