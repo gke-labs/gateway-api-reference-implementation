@@ -118,9 +118,6 @@ func TestExternalLog_ModeAndMonotonicLSN(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if _, err := Open(WithDir(dir), WithExternalLog(ExternalLogConfig{DurableLSN: func() uint64 { return 100 }})); err == nil {
-		t.Fatalf("reopening existing store with WithExternalLog succeeded, want error")
-	}
 	assertNoWALFiles(t, dir)
 }
 
@@ -301,4 +298,191 @@ func TestExternalLog_OversizeUnlinkGating(t *testing.T) {
 			t.Fatalf("expected immediate unlink when DurableLSN >= lsn, found %s", entry.Name())
 		}
 	}
+}
+
+type openCountFS struct {
+	FS
+	openCount atomic.Int64
+}
+
+type trackedOpenFile struct {
+	File
+	counter *atomic.Int64
+	closed  atomic.Bool
+}
+
+func (f *trackedOpenFile) Close() error {
+	if f.closed.CompareAndSwap(false, true) {
+		f.counter.Add(-1)
+	}
+	return f.File.Close()
+}
+
+func (c *openCountFS) wrap(file File, err error) (File, error) {
+	if err != nil {
+		return nil, err
+	}
+	c.openCount.Add(1)
+	return &trackedOpenFile{File: file, counter: &c.openCount}, nil
+}
+
+func (c *openCountFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
+	return c.wrap(c.FS.OpenFile(name, flag, perm))
+}
+
+func (c *openCountFS) Create(name string) (File, error) { return c.wrap(c.FS.Create(name)) }
+func (c *openCountFS) Open(name string) (File, error)   { return c.wrap(c.FS.Open(name)) }
+
+func mustNoErrors(t *testing.T, phase string, errs ...error) {
+	t.Helper()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatalf("%s: %v", phase, err)
+		}
+	}
+}
+
+func TestExternalLog_CleanReopen(t *testing.T) {
+	t.Run("checkpoints-and-continued-writes", func(t *testing.T) {
+		dir := t.TempDir()
+		config := ExternalLogConfig{DurableLSN: func() uint64 { return 100 }}
+		multiBlock := bytes.Repeat([]byte("m"), 6000)
+		oversize := bytes.Repeat([]byte("o"), MaxMultiBlockCount*BlockUsableSize)
+
+		store := openExternalStore(t, dir, config)
+		mustNoErrors(t, "initial writes",
+			store.ApplyPut("t", "k1", []byte("v1"), 10),
+			store.ApplyPut("t", "k2", multiBlock, 20),
+			store.ApplyPut("t", "k3", oversize, 30),
+			store.ApplyDelete("t", "k1", 40),
+			store.Checkpoint(),
+			store.Checkpoint(),
+			store.ApplyPut("t", "k4", []byte("v4"), 50),
+			store.Close(),
+		)
+
+		reopened, err := Open(WithDir(dir), WithCompressionCodec(CodecNone), WithExternalLog(config))
+		if err != nil {
+			t.Fatalf("clean reopen: %v", err)
+		}
+		if reopened.Position() != 50 || reopened.RecoveryPosition() != 50 || reopened.WALBytesWritten() != 0 {
+			t.Fatalf("Position=%d RecoveryPosition=%d WALBytesWritten=%d, want 50/50/0",
+				reopened.Position(), reopened.RecoveryPosition(), reopened.WALBytesWritten())
+		}
+		if _, found, err := reopened.Get("t", "k1"); err != nil || found {
+			t.Fatalf("Get deleted k1 = (found=%v, err=%v)", found, err)
+		}
+		for key, want := range map[string][]byte{"k2": multiBlock, "k3": oversize, "k4": []byte("v4")} {
+			if got, found, err := reopened.Get("t", key); err != nil || !found || !bytes.Equal(got, want) {
+				t.Fatalf("Get %s = (found=%v, len=%d, err=%v)", key, found, len(got), err)
+			}
+		}
+		if err := reopened.Put("t", "k5", []byte("v5")); !errors.Is(err, ErrExternalLogMode) {
+			t.Fatalf("Put after reopen = %v, want ErrExternalLogMode", err)
+		}
+		if err := reopened.ApplyPut("t", "k5", []byte("v5"), 50); !errors.Is(err, ErrNonMonotonicLSN) {
+			t.Fatalf("ApplyPut lsn=50 = %v, want ErrNonMonotonicLSN", err)
+		}
+		if err := reopened.ApplyDelete("t", "k4", 45); !errors.Is(err, ErrNonMonotonicLSN) {
+			t.Fatalf("ApplyDelete lsn=45 = %v, want ErrNonMonotonicLSN", err)
+		}
+		mustNoErrors(t, "continued writes",
+			reopened.ApplyPut("t", "k5", []byte("v5"), 55),
+			reopened.ApplyDelete("t", "k4", 60),
+			reopened.Checkpoint(),
+			reopened.Close(),
+		)
+
+		reopenedAgain, err := Open(WithDir(dir), WithCompressionCodec(CodecNone), WithExternalLog(config))
+		if err != nil {
+			t.Fatalf("second clean reopen: %v", err)
+		}
+		if reopenedAgain.Position() != 60 {
+			t.Fatalf("second reopen Position = %d, want 60", reopenedAgain.Position())
+		}
+		if _, found, err := reopenedAgain.Get("t", "k4"); err != nil || found {
+			t.Fatalf("Get deleted k4 = (found=%v, err=%v)", found, err)
+		}
+		if got, found, err := reopenedAgain.Get("t", "k5"); err != nil || !found || !bytes.Equal(got, []byte("v5")) {
+			t.Fatalf("Get k5 = (found=%v, val=%q, err=%v)", found, got, err)
+		}
+		mustNoErrors(t, "second close", reopenedAgain.Close())
+		assertNoWALFiles(t, dir)
+	})
+
+	t.Run("watermark-lag-and-position-max", func(t *testing.T) {
+		for _, testCase := range []struct {
+			name                 string
+			setup                func(*Engine) []error
+			lagLSN               uint64
+			wantPosition         uint64
+			wantRecoveryPosition uint64
+		}{
+			{
+				name: "heap-ahead-of-meta",
+				setup: func(store *Engine) []error {
+					return []error{store.ApplyPut("t", "k1", []byte("v1"), 10), store.ApplyPut("t", "k2", []byte("v2"), 20)}
+				},
+				lagLSN: 15, wantPosition: 20, wantRecoveryPosition: 10,
+			},
+			{
+				name: "meta-ahead-of-heap",
+				setup: func(store *Engine) []error {
+					return []error{store.ApplyPut("t", "k1", []byte("v1"), 10), store.Checkpoint(), store.ApplyDelete("t", "missing", 30)}
+				},
+				lagLSN: 25, wantPosition: 30, wantRecoveryPosition: 30,
+			},
+		} {
+			t.Run(testCase.name, func(t *testing.T) {
+				dir := t.TempDir()
+				trackedFS := &openCountFS{FS: NewOSFS()}
+				var durable atomic.Uint64
+				durable.Store(100)
+				store := openExternalStore(t, dir, ExternalLogConfig{DurableLSN: durable.Load}, WithFS(trackedFS))
+				mustNoErrors(t, "setup", append(testCase.setup(store), store.Close())...)
+
+				durable.Store(testCase.lagLSN)
+				if _, err := Open(WithDir(dir), WithFS(trackedFS), WithExternalLog(ExternalLogConfig{DurableLSN: durable.Load})); !errors.Is(err, ErrCorruptStore) {
+					t.Fatalf("reopen with lagging watermark = %v, want ErrCorruptStore", err)
+				}
+				if openCount := trackedFS.openCount.Load(); openCount != 0 {
+					t.Fatalf("leaked %d open file descriptors after watermark-lag rejection", openCount)
+				}
+
+				durable.Store(testCase.wantPosition)
+				reopened, err := Open(WithDir(dir), WithFS(trackedFS), WithExternalLog(ExternalLogConfig{DurableLSN: durable.Load}))
+				if err != nil {
+					t.Fatalf("reopen once durable watermark catches up: %v", err)
+				}
+				if reopened.Position() != testCase.wantPosition || reopened.RecoveryPosition() != testCase.wantRecoveryPosition {
+					t.Fatalf("Position=%d RecoveryPosition=%d, want %d/%d",
+						reopened.Position(), reopened.RecoveryPosition(), testCase.wantPosition, testCase.wantRecoveryPosition)
+				}
+				if err := reopened.ApplyPut("t", "k3", []byte("v3"), testCase.wantPosition); !errors.Is(err, ErrNonMonotonicLSN) {
+					t.Fatalf("ApplyPut at reopened Position = %v, want ErrNonMonotonicLSN", err)
+				}
+				durable.Store(testCase.wantPosition + 1)
+				mustNoErrors(t, "post-reopen write", reopened.ApplyPut("t", "k3", []byte("v3"), testCase.wantPosition+1), reopened.Close())
+				assertNoWALFiles(t, dir)
+			})
+		}
+	})
+
+	t.Run("unclean-shutdown-rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		trackedFS := &openCountFS{FS: NewOSFS()}
+		config := ExternalLogConfig{DurableLSN: func() uint64 { return 100 }}
+		store := openExternalStore(t, dir, config, WithFS(trackedFS))
+		mustNoErrors(t, "setup", store.ApplyPut("t", "k1", []byte("v1"), 10), store.Close())
+		if err := os.Remove(filepath.Join(dir, cleanMarkerFilename)); err != nil {
+			t.Fatalf("remove clean marker: %v", err)
+		}
+		if _, err := Open(WithDir(dir), WithFS(trackedFS), WithExternalLog(config)); err == nil {
+			t.Fatalf("reopen after unclean shutdown succeeded, want error")
+		}
+		if openCount := trackedFS.openCount.Load(); openCount != 0 {
+			t.Fatalf("leaked %d open file descriptors after unclean-shutdown rejection", openCount)
+		}
+		assertNoWALFiles(t, dir)
+	})
 }

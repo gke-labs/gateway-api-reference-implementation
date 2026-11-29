@@ -870,8 +870,8 @@ func Open(opts ...Option) (_ *Engine, err error) {
 		return nil, fmt.Errorf("database does not exist: %w", os.ErrNotExist)
 	}
 
-	if !isNewStore && options.ExternalLog != nil {
-		return nil, errors.New("reopening an existing store in external-log mode is not supported")
+	if !isNewStore && options.ExternalLog != nil && !closedCleanly {
+		return nil, errors.New("reopening an existing store after unclean shutdown is not supported in external-log mode")
 	}
 
 	if options.Create || wiped {
@@ -889,8 +889,9 @@ func Open(opts ...Option) (_ *Engine, err error) {
 
 	var s *Engine
 	var sMetaFile File
+	openSucceeded := false
 	defer func() {
-		if s == nil && sMetaFile != nil {
+		if !openSucceeded && sMetaFile != nil {
 			if closeErr := sMetaFile.Close(); closeErr != nil {
 				err = errors.Join(err, closeErr)
 			}
@@ -1039,17 +1040,33 @@ func Open(opts ...Option) (_ *Engine, err error) {
 		})
 		s.cp = NewCheckpointer(s.bp, heapFile, s.wal, s.metaFile, 0, 1)
 	} else {
-		// Existing store: perform crash recovery scan and WAL redo replay
+		// Existing store: perform recovery scan and replay when using a local WAL.
 		recoveryRes, err := Recover(options.FS, heapFile, dir, walDir, dbID, RecoveryOptions{
 			Quarantine:       options.Quarantine,
 			HeapCipher:       heapCipher,
 			ClosedCleanly:    closedCleanly,
 			EncryptionKey:    options.EncryptionKey,
 			RecoveryStartLSN: recoveryStartLSN,
+			ExternalLog:      options.ExternalLog != nil,
 		})
 		if err != nil {
 			closeErr := heapFile.Close()
 			return nil, errors.Join(fmt.Errorf("recovery failed: %w", err), closeErr)
+		}
+
+		if options.ExternalLog != nil {
+			// Invariant: Open verifies that the external log's durable watermark covers
+			// both MaxHeapLSN and meta.db's recoveryStartLSN before removing the clean
+			// marker or accepting writes, so a store never runs ahead of durable history.
+			requiredLSN := max(recoveryRes.MaxHeapLSN, recoveryStartLSN)
+			durableLSN := options.ExternalLog.DurableLSN()
+			if durableLSN < requiredLSN {
+				closeErr := heapFile.Close()
+				return nil, errors.Join(
+					fmt.Errorf("%w: external log durable LSN %d lags behind store LSN %d", ErrCorruptStore, durableLSN, requiredLSN),
+					closeErr,
+				)
+			}
 		}
 
 		if closedCleanly {
@@ -1075,36 +1092,45 @@ func Open(opts ...Option) (_ *Engine, err error) {
 			s.nextLogicalPage = 1
 		}
 
-		// Item 1: LSNs continue from recovered maximum, new segment starts at maxLSN + 1
-		wal, err := OpenWAL(options.FS, walDir, dbID, recoveryRes.MaxLSN, WALOptions{
-			MaxSegmentSize: options.WALMaxSegmentSize,
-			OnFailure:      s.setFailed,
-			Clock:          options.Clock,
-			Quarantine:     walQuarantine,
-			EncryptionKey:  options.EncryptionKey,
-		})
-		if err != nil {
-			closeErr := heapFile.Close()
-			return nil, errors.Join(fmt.Errorf("failed to open WAL: %w", err), closeErr)
+		if options.ExternalLog != nil {
+			s.externalLog = newExternalLog(*options.ExternalLog, s.Position)
+			s.wal = s.externalLog
+		} else {
+			// Item 1: LSNs continue from recovered maximum, new segment starts at maxLSN + 1
+			wal, err := OpenWAL(options.FS, walDir, dbID, recoveryRes.MaxLSN, WALOptions{
+				MaxSegmentSize: options.WALMaxSegmentSize,
+				OnFailure:      s.setFailed,
+				Clock:          options.Clock,
+				Quarantine:     walQuarantine,
+				EncryptionKey:  options.EncryptionKey,
+			})
+			if err != nil {
+				closeErr := heapFile.Close()
+				return nil, errors.Join(fmt.Errorf("failed to open WAL: %w", err), closeErr)
+			}
+			s.wal = wal
 		}
-		s.wal = wal
 
-		s.bp = NewBlockPool(heapFile, wal, s.buddy, dbID, BlockPoolOptions{
+		s.bp = NewBlockPool(heapFile, s.wal, s.buddy, dbID, BlockPoolOptions{
 			NumPoolBlocks: options.NumPoolBlocks,
 			HeapCipher:    heapCipher,
 		})
 		s.bp.LoadPageDescs(recoveryRes.PageDescs)
-		s.cp = NewCheckpointer(s.bp, heapFile, wal, s.metaFile, activePageIndex, pageCounter)
+		s.cp = NewCheckpointer(s.bp, heapFile, s.wal, s.metaFile, activePageIndex, pageCounter)
 		s.cp.recoveryStartLSN.Store(recoveryStartLSN)
 
-		// Replay WAL records from redo start LSN through write path apply functions.
-		if recoveryRes.RedoStartLSN <= recoveryRes.MaxLSN {
-			if err := s.replayWAL(recoveryRes.RedoStartLSN, recoveryRes.RedoStartPosition, recoveryRes.SupersededPages); err != nil {
-				closeErr := errors.Join(s.bp.Close(), s.wal.Close(), heapFile.Close())
-				return nil, errors.Join(fmt.Errorf("WAL replay failed: %w", err), closeErr)
+		if options.ExternalLog != nil {
+			s.recordAppliedLSN(max(recoveryRes.MaxHeapLSN, recoveryStartLSN))
+		} else {
+			// Replay WAL records from redo start LSN through write path apply functions.
+			if recoveryRes.RedoStartLSN <= recoveryRes.MaxLSN {
+				if err := s.replayWAL(recoveryRes.RedoStartLSN, recoveryRes.RedoStartPosition, recoveryRes.SupersededPages); err != nil {
+					closeErr := errors.Join(s.bp.Close(), s.wal.Close(), heapFile.Close())
+					return nil, errors.Join(fmt.Errorf("WAL replay failed: %w", err), closeErr)
+				}
 			}
+			s.recordAppliedLSN(max(recoveryRes.MaxLSN, recoveryStartLSN))
 		}
-		s.recordAppliedLSN(max(recoveryRes.MaxLSN, recoveryStartLSN))
 
 		// Track empty logical pages recovered from disk only after WAL replay completes,
 		// so replayed historical mutations never reuse an empty page whose durable copy
@@ -1150,6 +1176,7 @@ func Open(opts ...Option) (_ *Engine, err error) {
 	}
 
 	s.bp.SetOnFailure(s.setFailed)
+	openSucceeded = true
 	return s, nil
 }
 
