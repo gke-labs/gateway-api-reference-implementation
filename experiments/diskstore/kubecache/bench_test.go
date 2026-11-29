@@ -28,9 +28,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -878,4 +880,123 @@ func TestDiskStore_Versus_BBolt_MeasurementSuite(t *testing.T) {
 	runCorpusBenchmark(t, "TLS Material (x509 PEM)", "tls-material", 2500)
 	runCorpusBenchmark(t, "Random Incompressible Bytes", "random-bytes", 2500)
 	runCorpusBenchmark(t, "Mixed Realistic Corpus", "mixed", 10000)
+}
+
+func TestDiskStore_ConcurrentReadersDuringWrites(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping concurrent read/write measurement in short mode")
+	}
+
+	const (
+		numPoolBlocks = 256 // 1 MiB pool so 8 KiB writes continuously force eviction flushes
+		hotKeyCount   = 16
+		writeKeyCount = 500
+		numWrites     = 10000
+		numReaders    = 4
+	)
+
+	dir := t.TempDir()
+	openOptions := []engine.Option{
+		engine.WithDir(dir),
+		engine.WithNumPoolBlocks(numPoolBlocks),
+		engine.WithCompressionCodec(engine.CodecNone),
+		engine.WithCreate(),
+	}
+	if benchmarkEncryptionEnabled(t) {
+		key, err := engine.NewEncryptionKey()
+		if err != nil {
+			t.Fatalf("NewEncryptionKey failed: %v", err)
+		}
+		openOptions = append(openOptions, engine.WithEncryptionKey(key))
+	}
+
+	store, err := engine.Open(openOptions...)
+	if err != nil {
+		t.Fatalf("engine.Open failed: %v", err)
+	}
+	defer func() {
+		if closeErr := store.Close(); closeErr != nil {
+			t.Errorf("store.Close failed: %v", closeErr)
+		}
+	}()
+
+	hotKeys := make([]string, hotKeyCount)
+	hotPayload := make([]byte, 1024)
+	for i := range hotKeys {
+		hotKeys[i] = fmt.Sprintf("hot-%02d", i)
+		hotPayload[0] = byte(i)
+		if err := store.Put("hot", hotKeys[i], hotPayload); err != nil {
+			t.Fatalf("seed Put(%s) failed: %v", hotKeys[i], err)
+		}
+	}
+
+	writeKeys := make([]string, writeKeyCount)
+	for i := range writeKeys {
+		writeKeys[i] = fmt.Sprintf("write-%04d", i)
+	}
+	writePayload := make([]byte, 8192)
+
+	var writerDone atomic.Bool
+	var readersReady, readersWG sync.WaitGroup
+	samples := make([][]time.Duration, numReaders)
+	readerErrors := make([]error, numReaders)
+	readersReady.Add(numReaders)
+	readersWG.Add(numReaders)
+
+	for readerIndex := 0; readerIndex < numReaders; readerIndex++ {
+		go func(id int) {
+			defer readersWG.Done()
+			local := make([]time.Duration, 0, 16384)
+			readersReady.Done()
+			for i := 0; !writerDone.Load(); i++ {
+				key := hotKeys[(i+id)%hotKeyCount]
+				readStart := time.Now()
+				_, exists, getErr := store.Get("hot", key)
+				elapsed := time.Since(readStart)
+				if getErr != nil || !exists {
+					readerErrors[id] = fmt.Errorf("reader %d Get(%s): exists=%v err=%v", id, key, exists, getErr)
+					return
+				}
+				local = append(local, elapsed)
+			}
+			samples[id] = local
+		}(readerIndex)
+	}
+
+	readersReady.Wait()
+	writeStart := time.Now()
+	for i := 0; i < numWrites; i++ {
+		writePayload[0] = byte(i)
+		if err := store.Put("cold", writeKeys[i%writeKeyCount], writePayload); err != nil {
+			writerDone.Store(true)
+			readersWG.Wait()
+			t.Fatalf("Put(%d) failed: %v", i, err)
+		}
+	}
+	writeDuration := time.Since(writeStart)
+	writerDone.Store(true)
+	readersWG.Wait()
+
+	heapInfo, err := os.Stat(filepath.Join(dir, "heap.db"))
+	if err != nil || heapInfo.Size() == 0 {
+		t.Fatalf("expected writes to force heap flushes, heap.db stat: info=%v err=%v", heapInfo, err)
+	}
+
+	var allLatencies []time.Duration
+	for id, readerErr := range readerErrors {
+		if readerErr != nil {
+			t.Fatalf("reader %d failed: %v", id, readerErr)
+		}
+		allLatencies = append(allLatencies, samples[id]...)
+	}
+	if len(allLatencies) == 0 {
+		t.Fatalf("expected concurrent reads during writes, got 0")
+	}
+	slices.Sort(allLatencies)
+	p50 := allLatencies[len(allLatencies)/2]
+	p99 := allLatencies[(len(allLatencies)*99)/100]
+	writeThroughput := float64(numWrites) / writeDuration.Seconds()
+
+	fmt.Printf("CONCURRENT_RW: pool=%d blocks, writers=1 (%d x 8KiB), readers=%d (%d reads), heap=%.2fMB, write_dur=%.3fs, write_throughput=%.0f op/s, read_p50=%s, read_p99=%s\n",
+		numPoolBlocks, numWrites, numReaders, len(allLatencies), float64(heapInfo.Size())/(1024*1024), writeDuration.Seconds(), writeThroughput, p50, p99)
 }

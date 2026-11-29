@@ -480,3 +480,89 @@ This section compares DiskStore write throughput and recovery time with block-le
 - Switching to `experiments/diskstore/xts` with the amd64 AES-NI assembly path cuts encrypted `Open` recovery time by 39%–66% across all twelve configurations, bringing encrypted recovery close to unencrypted recovery times.
 - Write throughput increases by 13%–66% on uncompressed and incompressible workloads, where XTS encryption previously accounted for a large share of write CPU time.
 - On compressed JSON and PEM workloads, zstd shrinks the encrypted byte volume, so serialization and compression dominate write time and throughput improves by 3%–5%.
+
+---
+
+## 10. Block Pool Lock Held Across Flush (Measured & Rejected)
+
+This experiment measures keeping `BlockPool.mu` held across the staging copy, WAL sync (`wal.SyncThrough`), and direct I/O write in `flushBlockRunMayUnlock` (then `flushBlockRunUnlocked`), compared against releasing and re-acquiring `bp.mu` around the flush (baseline commit `2a86ffa1`).
+
+**Decision:** Rejected. Holding `bp.mu` across flush I/O caused a ~46× regression in concurrent reader p99 latency (`45.8 µs` -> `2.11 ms`), a ~19× drop in completed reads during active writes, and a 21% drop in write throughput. `BlockPool` continues to release `bp.mu` across WAL sync and direct I/O. Helpers that may release and re-acquire `bp.mu` now use the `...MayUnlock` suffix and document that callers must re-check pool state after they return.
+
+### Environment & Commands
+
+- **Date:** 2026-11-29
+- **Baseline Commit:** `2a86ffa1` (PR #1653 head)
+- **Machine:** AMD EPYC 9B14 (60 vCPUs, 235 GiB RAM, Linux 6.12.110+ x86_64)
+- **Go Version:** `go1.27.4 linux/amd64`
+- **Runs:** 3 runs each before and after; tables report the median and full min–max range across the 3 runs.
+- **Commands:**
+  ```bash
+  # Measurement 1: storage & recompute suite (3 runs each)
+  GOTOOLCHAIN=auto go test -v -count=1 -timeout=15m -run=^TestDiskStore_Versus_BBolt_MeasurementSuite$ ./experiments/diskstore/kubecache
+
+  # Measurement 2: concurrent readers during writes with small block pool forcing flushes (3 runs each)
+  GOTOOLCHAIN=auto go test -v -count=1 -run=^TestDiskStore_ConcurrentReadersDuringWrites$ ./experiments/diskstore/kubecache
+  ```
+
+### Measurement 1: `TestDiskStore_Versus_BBolt_MeasurementSuite` (3 Runs Each, Encryption ON)
+
+#### Write Throughput (Median and Min–Max Spread)
+
+| Corpus | Storage Engine | Before (Median, Range) | After (Median, Range) | Delta |
+| :--- | :--- | :---: | :---: | :---: |
+| **Configuration Text (JSON)** (2,500 objs) | DiskStore (None) | 4,915 op/s (4,902–4,915) | 4,872 op/s (4,797–4,886) | -0.9% |
+| | DiskStore (zstd) | 6,648 op/s (6,477–6,665) | 6,625 op/s (6,568–6,644) | -0.3% |
+| | DiskStore (None, 64 MB pool) | 5,118 op/s (5,111–5,156) | 5,074 op/s (5,072–5,134) | -0.9% |
+| **TLS Material (x509 PEM)** (2,500 objs) | DiskStore (None) | 3,778 op/s (3,760–3,782) | 3,743 op/s (3,691–3,798) | -0.9% |
+| | DiskStore (zstd) | 4,481 op/s (4,439–4,486) | 4,437 op/s (4,345–4,478) | -1.0% |
+| | DiskStore (None, 64 MB pool) | 3,928 op/s (3,921–3,942) | 3,938 op/s (3,882–4,054) | +0.3% |
+| **Random Incompressible Bytes** (2,500 objs) | DiskStore (None) | 8,394 op/s (8,285–8,485) | 8,578 op/s (8,222–8,627) | +2.2% |
+| | DiskStore (zstd) | 7,834 op/s (7,773–7,961) | 7,862 op/s (7,405–7,919) | +0.4% |
+| | DiskStore (None, 64 MB pool) | 8,832 op/s (8,731–8,876) | 8,920 op/s (8,808–8,962) | +1.0% |
+| **Mixed Realistic Corpus** (10,000 objs) | DiskStore (None) | 4,661 op/s (4,604–4,751) | 4,649 op/s (4,620–4,702) | -0.3% |
+| | DiskStore (zstd) | 4,913 op/s (4,912–4,946) | 4,933 op/s (4,916–4,941) | +0.4% |
+| | DiskStore (None, 64 MB pool) | 3,948 op/s (3,935–3,949) | 3,944 op/s (3,917–3,944) | -0.1% |
+
+#### Recovery & 1,000-Ref Recompute Latency (Median and Min–Max Spread)
+
+| Corpus | Storage Engine | Recovery Before | Recovery After | 1,000-Ref Cold (Before / After) | 1,000-Ref Warm (Before / After) |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **Configuration Text (JSON)** | DiskStore (None) | 219 ms (218–233) | 213 ms (213–216) | 300 ms (299–330) / 288 ms (286–311) | 312 ms (296–361) / 289 ms (289–300) |
+| | DiskStore (zstd) | 45 ms (44–48) | 45 ms (44–45) | 15 ms (14–18) / 15 ms (13–15) | 14 ms (13–14) / 13 ms (13–13) |
+| | DiskStore (None, 64 MB pool) | 231 ms (231–249) | 232 ms (230–233) | 6.3 ms (6.2–6.6) / 6.4 ms (6.3–8.7) | 8.6 ms (8.0–11.0) / 9.4 ms (8.8–12.0) |
+| **TLS Material (x509 PEM)** | DiskStore (None) | 218 ms (216–228) | 214 ms (213–217) | 308 ms (306–313) / 301 ms (289–310) | 314 ms (309–322) / 299 ms (292–316) |
+| | DiskStore (zstd) | 77 ms (74–81) | 72 ms (71–74) | 160 ms (153–183) / 164 ms (154–177) | 19 ms (18–19) / 19 ms (19–19) |
+| | DiskStore (None, 64 MB pool) | 230 ms (226–236) | 240 ms (233–278) | 6.8 ms (6.5–7.1) / 6.9 ms (6.4–7.0) | 7.5 ms (7.1–8.8) / 7.4 ms (7.4–8.3) |
+| **Random Incompressible Bytes** | DiskStore (None) | 221 ms (220–225) | 217 ms (210–220) | 322 ms (311–329) / 322 ms (297–336) | 325 ms (309–329) / 322 ms (298–330) |
+| | DiskStore (zstd) | 216 ms (212–218) | 217 ms (213–228) | 325 ms (325–328) / 325 ms (313–377) | 328 ms (322–336) / 325 ms (309–368) |
+| | DiskStore (None, 64 MB pool) | 237 ms (230–238) | 232 ms (228–248) | 6.4 ms (6.4–6.5) / 6.1 ms (5.7–6.7) | 6.5 ms (5.8–6.8) / 6.0 ms (5.9–6.2) |
+| **Mixed Realistic Corpus** | DiskStore (None) | 731 ms (711–732) | 722 ms (706–739) | 420 ms (402–439) / 415 ms (409–428) | 428 ms (406–432) / 417 ms (415–419) |
+| | DiskStore (zstd) | 497 ms (491–506) | 494 ms (493–501) | 368 ms (352–380) / 361 ms (360–364) | 14 ms (14–14) / 14 ms (13–14) |
+| | DiskStore (None, 64 MB pool) | 741 ms (737–765) | 725 ms (723–733) | 469 ms (468–476) / 471 ms (466–478) | 7.4 ms (6.7–7.5) / 21.0 ms (12.0–21.0) |
+
+### Measurement 2: `TestDiskStore_ConcurrentReadersDuringWrites` (3 Runs Each, Encryption ON)
+
+Runs 1 writer performing 10,000 × 8 KiB `Put`s across 500 keys (`CodecNone`, AES-256-XTS encryption enabled) against a 256-block (1 MiB) block pool so writes continuously force eviction flushes (~191 MB `heap.db`), while 4 concurrent readers loop calling `Get` on 16 resident 1 KiB hot keys.
+
+| Variant | Run | Write Throughput | Reads Completed | Read Latency p50 | Read Latency p99 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Before** (unlock `bp.mu` during flush) | 1 | 7,933 op/s | 1,645,604 | 860 ns | 47.2 µs |
+| | 2 | 7,530 op/s | 1,949,876 | 790 ns | 45.8 µs |
+| | 3 | 7,431 op/s | 1,963,669 | 790 ns | 45.5 µs |
+| **Before (Median, Spread)** | - | **7,530 op/s** (7,431–7,933) | **1,949,876** (1.65M–1.96M) | **790 ns** (790–860 ns) | **45.8 µs** (45.5–47.2 µs) |
+| **After** (hold `bp.mu` across flush) | 1 | 6,912 op/s | 95,824 | 510 ns | 2.11 ms |
+| | 2 | 5,915 op/s | 103,095 | 490 ns | 2.26 ms |
+| | 3 | 5,670 op/s | 121,487 | 450 ns | 1.93 ms |
+| **After (Median, Spread)** | - | **5,915 op/s** (5,670–6,912) | **103,095** (95.8K–121.5K) | **490 ns** (450–510 ns) | **2.11 ms** (1.93–2.26 ms) |
+
+### Observations & Outcome
+
+- **Single-threaded / sequential suite (`TestDiskStore_Versus_BBolt_MeasurementSuite`):** Holding `bp.mu` across flushes had negligible effect on write throughput (all 12 rows within `-1.0%` to `+2.2%`, inside run-to-run variance) and recovery time, because writes and recompute reads run in separate phases with no concurrent readers during flushes.
+- **Concurrent readers during forced flushes (`TestDiskStore_ConcurrentReadersDuringWrites`):** Holding `bp.mu` across WAL sync and direct I/O writes severely degraded concurrent read tail latency and throughput when writes forced flushes:
+  - **Read p99 latency** rose from **45.8 µs** (45.5–47.2 µs) to **2.11 ms** (1.93–2.26 ms, ~46× higher), because readers pinning resident hot pages stalled on `bp.mu` for the full duration of each flush's WAL fsync and direct I/O write.
+  - **Concurrent reads completed** during the write phase dropped ~19× (from ~1.95M to ~103K).
+  - **Write throughput** dropped **-21%** (from 7,530 op/s to 5,915 op/s), as parked readers contended on `bp.mu` (triggering mutex starvation handoffs) with the writer's subsequent `AllocateNewPage`/`MarkDirty` calls.
+  - **Read p50 latency** decreased from 790 ns to 490 ns between flushes because the slower writer acquired `bp.mu` less frequently during non-flush intervals, while the 99th percentile captured the multi-millisecond flush stalls.
+- **Outcome:** We rejected holding `bp.mu` across flushes because of the ~46× reader p99 regression and ~19× drop in completed reads. `BlockPool` keeps releasing `bp.mu` during flush I/O. Helpers that may temporarily release `bp.mu` now use the `...MayUnlock` suffix and document that callers must re-check pool state after they return.
+

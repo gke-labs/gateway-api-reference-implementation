@@ -222,9 +222,9 @@ func TestRegression_Item11_ReuseRuleFlushedAfterSyncStartsNotFreed(t *testing.T)
 		t.Fatalf("second Put k1 failed: %v", err)
 	}
 	store.bp.mu.Lock()
-	if err := store.bp.FlushPageLocked(desc); err != nil {
+	if err := store.bp.FlushPageMayUnlock(desc); err != nil {
 		store.bp.mu.Unlock()
-		t.Fatalf("FlushPageLocked failed: %v", err)
+		t.Fatalf("FlushPageMayUnlock failed: %v", err)
 	}
 	loc2 := desc.PhysicalBlock
 	store.bp.mu.Unlock()
