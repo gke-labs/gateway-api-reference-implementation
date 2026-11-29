@@ -949,8 +949,9 @@ func (o *localWALOpener) PrepareRecovery(fs FS, storeDir string) error {
 	return syncWALDir(fs, filepath.Join(storeDir, "wal"))
 }
 
-func (o *localWALOpener) VerifyRecovery(fs FS, storeDir string, dbID [16]byte, redoStartLSN, maxHeapLSN, _ uint64) (logRecoveryState, error) {
-	maxWAL_LSN, redoStartPosition, err := scanLocalWAL(fs, filepath.Join(storeDir, "wal"), dbID, redoStartLSN, maxHeapLSN, o.encryptionKey)
+func (o *localWALOpener) VerifyRecovery(fs FS, storeDir string, dbID [16]byte, redoStartLSN, maxHeapLSN, recoveryStartLSN uint64) (logRecoveryState, error) {
+	requiredLSN := max(maxHeapLSN, recoveryStartLSN)
+	maxWAL_LSN, redoStartPosition, err := scanLocalWAL(fs, filepath.Join(storeDir, "wal"), dbID, redoStartLSN, requiredLSN, o.encryptionKey)
 	if err != nil {
 		return logRecoveryState{}, err
 	}

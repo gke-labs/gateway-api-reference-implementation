@@ -82,10 +82,13 @@ type Log interface {
 	// NewIterator creates an iterator to read records forward in sequence starting
 	// from startLSN. When startPosition is non-nil, the iterator begins directly at
 	// that previously validated record boundary instead of scanning from the start
-	// of the segment. The iterator yields normalized engine records (qualified Key,
-	// codec-framed Payload or oversize pointer) in increasing LSN order. Logs without
-	// a configured replay iterator return ErrExternalLogMode. Unacknowledged torn
-	// writes in the active log tail are treated as end-of-log (io.EOF), whereas
+	// of the segment. Implementations may still yield records with LSN < startLSN
+	// in increasing LSN order (for example, external logs that replay from an earlier
+	// offset) so Engine.replay can observe the highest LSN for tail-coverage checks
+	// before skipping them; all records with LSN >= startLSN are yielded as normalized
+	// engine records (qualified Key, codec-framed Payload or oversize pointer). Logs
+	// without a configured replay iterator return ErrExternalLogMode. Unacknowledged
+	// torn writes in the active log tail are treated as end-of-log (io.EOF), whereas
 	// corruption or unexpected gaps in earlier completed segments return ErrCorruptWAL.
 	NewIterator(startLSN uint64, startPosition *LogPosition) (LogIterator, error)
 
@@ -285,6 +288,9 @@ func (l *externalLog) Close() error { return nil }
 // externalReplayIterator normalizes logical external-log records into engine-internal
 // records (validated monotonic LSNs, qualified keys, and codec-framed payloads) so
 // Engine.replay consumes local WAL and external logs through a single code path.
+// Records with LSN < startLSN are still yielded after monotonic-LSN validation
+// without key qualification or payload compression so Engine.replay can observe
+// their LSN for tail-coverage verification and skip applying them.
 type externalReplayIterator struct {
 	inner    LogIterator
 	startLSN uint64
@@ -295,35 +301,35 @@ type externalReplayIterator struct {
 var _ LogIterator = (*externalReplayIterator)(nil)
 
 func (it *externalReplayIterator) Next() (Record, error) {
-	rec, err := it.inner.Next()
+	record, err := it.inner.Next()
 	if err != nil {
 		return Record{}, err
 	}
-	if rec.LSN == 0 || rec.LSN <= it.lastLSN {
-		return Record{}, fmt.Errorf("%w: non-monotonic external log LSN %d after %d", ErrCorruptStore, rec.LSN, it.lastLSN)
+	if record.LSN == 0 || record.LSN <= it.lastLSN {
+		return Record{}, fmt.Errorf("%w: non-monotonic external log LSN %d after %d", ErrCorruptStore, record.LSN, it.lastLSN)
 	}
-	it.lastLSN = rec.LSN
-	if rec.LSN < it.startLSN {
-		return rec, nil
+	it.lastLSN = record.LSN
+	if record.LSN < it.startLSN {
+		return record, nil
 	}
-	if rec.Type != RecordTypePut && rec.Type != RecordTypeDelete {
-		return Record{}, fmt.Errorf("%w: unsupported external record type %d at LSN %d", ErrCorruptStore, rec.Type, rec.LSN)
+	if record.Type != RecordTypePut && record.Type != RecordTypeDelete {
+		return Record{}, fmt.Errorf("%w: unsupported external record type %d at LSN %d", ErrCorruptStore, record.Type, record.LSN)
 	}
-	rec.Key = qualifyKey(rec.Table, rec.Key)
-	rec.Table = ""
-	if rec.Type == RecordTypePut {
-		if len(rec.Key) > 65535 {
+	record.Key = qualifyKey(record.Table, record.Key)
+	record.Table = ""
+	if record.Type == RecordTypePut {
+		if len(record.Key) > 65535 {
 			return Record{}, ErrObjectOversize
 		}
 		if it.compress != nil {
-			storedPayload, err := it.compress(rec.Payload)
+			storedPayload, err := it.compress(record.Payload)
 			if err != nil {
 				return Record{}, err
 			}
-			rec.Payload = storedPayload
+			record.Payload = storedPayload
 		}
 	}
-	return rec, nil
+	return record, nil
 }
 
 func (it *externalReplayIterator) Close() error {

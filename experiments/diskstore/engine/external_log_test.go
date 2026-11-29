@@ -973,17 +973,17 @@ func TestLog_UnifiedContract(t *testing.T) {
 			}
 		})
 
-		oversizeLen := MaxMultiBlockCount * BlockUsableSize
+		oversizeLength := MaxMultiBlockCount * BlockUsableSize
 		oversizeDir := filepath.Join(dir, "oversize")
 
 		// Invalid Put and stale ApplyPut must fail before writing any oversize file.
-		if err := store.Put("t", "big", bytes.Repeat([]byte("x"), oversizeLen)); !errors.Is(err, ErrExternalLogMode) {
+		if err := store.Put("t", "big", bytes.Repeat([]byte("x"), oversizeLength)); !errors.Is(err, ErrExternalLogMode) {
 			t.Fatalf("Put oversize = %v, want ErrExternalLogMode", err)
 		}
-		if err := store.ApplyPut("t", "big", bytes.Repeat([]byte("a"), oversizeLen), 1); err != nil {
+		if err := store.ApplyPut("t", "big", bytes.Repeat([]byte("a"), oversizeLength), 1); err != nil {
 			t.Fatalf("ApplyPut v1: %v", err)
 		}
-		if err := store.ApplyPut("t", "big", bytes.Repeat([]byte("z"), oversizeLen), 1); !errors.Is(err, ErrNonMonotonicLSN) {
+		if err := store.ApplyPut("t", "big", bytes.Repeat([]byte("z"), oversizeLength), 1); !errors.Is(err, ErrNonMonotonicLSN) {
 			t.Fatalf("stale ApplyPut oversize = %v, want ErrNonMonotonicLSN", err)
 		}
 		entries, err := os.ReadDir(oversizeDir)
@@ -992,7 +992,7 @@ func TestLog_UnifiedContract(t *testing.T) {
 		}
 
 		// Overwriting oversize while DurableLSN < lsn must leave old file for quarantine without calling WaitDurable.
-		if err := store.ApplyPut("t", "big", bytes.Repeat([]byte("b"), oversizeLen), 2); err != nil {
+		if err := store.ApplyPut("t", "big", bytes.Repeat([]byte("b"), oversizeLength), 2); err != nil {
 			t.Fatalf("ApplyPut v2: %v", err)
 		}
 		if waitCalls.Load() != 0 {
@@ -1004,6 +1004,104 @@ func TestLog_UnifiedContract(t *testing.T) {
 		}
 		if store.Err() != nil {
 			t.Fatalf("store.Err() = %v, want nil", store.Err())
+		}
+	})
+
+	t.Run("local-wal-lags-recovery-start-lsn", func(t *testing.T) {
+		dir := t.TempDir()
+		store, err := Open(
+			WithDir(dir),
+			WithCreate(),
+			WithCompressionCodec(CodecNone),
+			WithWALMaxSegmentSize(int64(WALBlockSize)),
+		)
+		if err != nil {
+			t.Fatalf("Open local: %v", err)
+		}
+		if err := store.Put("t", "k1", bytes.Repeat([]byte("a"), 3000)); err != nil {
+			t.Fatalf("Put k1: %v", err)
+		}
+		if err := store.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint 1: %v", err)
+		}
+
+		walDir := filepath.Join(dir, "wal")
+		segment1Path := filepath.Join(walDir, "00000000000000000001.wal")
+		segment1Data, err := os.ReadFile(segment1Path)
+		if err != nil {
+			t.Fatalf("ReadFile segment 1: %v", err)
+		}
+
+		// Advance WAL and meta.db recoveryStartLSN to LSN 2 without dirtying any heap page
+		// so recoveryStartLSN (2) > maxHeapLSN (1).
+		if _, err := store.wal.AppendRecord(&Record{
+			Type:    RecordTypePut,
+			Key:     qualifyKey("t", "wal-only"),
+			Payload: bytes.Repeat([]byte("b"), 3000),
+		}); err != nil {
+			t.Fatalf("AppendRecord LSN 2: %v", err)
+		}
+		mustNoErrors(t, "checkpoint and close", store.Checkpoint(), store.Close())
+
+		// Simulate losing segment 2 while keeping segment 1 (maxWAL_LSN=1 == maxHeapLSN < recoveryStartLSN=2).
+		walEntries, err := os.ReadDir(walDir)
+		if err != nil {
+			t.Fatalf("ReadDir wal: %v", err)
+		}
+		for _, entry := range walEntries {
+			if strings.HasSuffix(entry.Name(), ".wal") {
+				mustNoErrors(t, "remove wal segment", os.Remove(filepath.Join(walDir, entry.Name())))
+			}
+		}
+		if err := os.WriteFile(segment1Path, segment1Data, StoreFileMode); err != nil {
+			t.Fatalf("WriteFile restored segment 1: %v", err)
+		}
+
+		trackedFS := &openCountFS{FS: NewOSFS()}
+		if _, err := Open(WithDir(dir), WithFS(trackedFS), WithCompressionCodec(CodecNone)); !errors.Is(err, ErrCorruptWAL) {
+			t.Fatalf("Open with WAL below recoveryStartLSN = %v, want ErrCorruptWAL", err)
+		}
+		if openCount := trackedFS.openCount.Load(); openCount != 0 {
+			t.Fatalf("leaked %d open file descriptors after WAL recoveryStartLSN mismatch", openCount)
+		}
+	})
+
+	t.Run("local-wal-scan-error-closes-fd", func(t *testing.T) {
+		dir := t.TempDir()
+		store, err := Open(
+			WithDir(dir),
+			WithCreate(),
+			WithCompressionCodec(CodecNone),
+			WithWALMaxSegmentSize(int64(WALBlockSize)),
+		)
+		if err != nil {
+			t.Fatalf("Open local: %v", err)
+		}
+		mustNoErrors(t, "write two segments",
+			store.Put("t", "k1", bytes.Repeat([]byte("a"), 3000)),
+			store.Put("t", "k2", bytes.Repeat([]byte("b"), 3000)),
+			store.Sync(),
+		)
+		// Corrupt completed segment 1 after closing so scanLocalWAL hits ErrCorruptWAL mid-scan.
+		mustNoErrors(t, "close store", store.Close())
+
+		segment1Path := filepath.Join(dir, "wal", "00000000000000000001.wal")
+		segment1Data, err := os.ReadFile(segment1Path)
+		if err != nil {
+			t.Fatalf("ReadFile segment 1: %v", err)
+		}
+		segment1Data[SegmentHeaderSize+RecordHeaderSize] ^= 0xff
+		if err := os.WriteFile(segment1Path, segment1Data, StoreFileMode); err != nil {
+			t.Fatalf("WriteFile corrupted segment 1: %v", err)
+		}
+
+		trackedFS := &openCountFS{FS: NewOSFS()}
+		_, openErr := Open(WithDir(dir), WithFS(trackedFS), WithCompressionCodec(CodecNone))
+		if !errors.Is(openErr, ErrCorruptWAL) || !strings.Contains(openErr.Error(), "error during WAL scan") {
+			t.Fatalf("Open with corrupted completed WAL segment = %v, want WAL scan ErrCorruptWAL", openErr)
+		}
+		if openCount := trackedFS.openCount.Load(); openCount != 0 {
+			t.Fatalf("leaked %d open file descriptors after WAL scan error", openCount)
 		}
 	})
 }
