@@ -24,6 +24,7 @@ import (
 type TypeError struct {
 	Span    Span
 	Message string
+	Hint    string
 }
 
 // Error formats e with its source location when the span is valid.
@@ -34,6 +35,16 @@ func (e *TypeError) Error() string {
 	return "type error: " + e.Message
 }
 
+// Format renders e with sourceName, the offending source line, a caret
+// underline, and any corrective hint.
+func (e *TypeError) Format(sourceName, source string) string {
+	return Diagnostic{
+		Span:    e.Span,
+		Message: "type error: " + e.Message,
+		Hint:    e.Hint,
+	}.Format(sourceName, source)
+}
+
 // CheckResult holds the resolved static types produced by Check.
 type CheckResult struct {
 	Constants   map[string]Type
@@ -42,8 +53,16 @@ type CheckResult struct {
 }
 
 type localSlot struct {
-	slotType  Type
-	annotated bool
+	slotType     Type
+	narrowedType Type
+	annotated    bool
+}
+
+func (s localSlot) currentType() Type {
+	if s.narrowedType != nil {
+		return s.narrowedType
+	}
+	return s.slotType
 }
 
 type flowResult struct{ returns, exits bool }
@@ -112,8 +131,12 @@ func Check(module *Module) (*CheckResult, error) {
 }
 
 func (c *checker) fail(span Span, format string, arguments ...any) {
+	c.failWithHint(span, "", format, arguments...)
+}
+
+func (c *checker) failWithHint(span Span, hint, format string, arguments ...any) {
 	if c.err == nil {
-		c.err = &TypeError{Span: span, Message: fmt.Sprintf(format, arguments...)}
+		c.err = &TypeError{Span: span, Message: fmt.Sprintf(format, arguments...), Hint: hint}
 	}
 }
 
@@ -123,6 +146,16 @@ func (c *checker) assign(span Span, source, target Type, context string) {
 	}
 	if err := c.unifier.Assign(source, target); err != nil {
 		c.fail(span, "%s: %v", context, err)
+	}
+}
+
+func (c *checker) assignValue(expression Expression, span Span, source, target Type, locals map[string]localSlot, context string) {
+	if c.err != nil {
+		return
+	}
+	if err := c.unifier.Assign(source, target); err != nil {
+		hint := c.nullableHint(expression, source, target, locals)
+		c.failWithHint(span, hint, "%s: %v", context, err)
 	}
 }
 
@@ -263,7 +296,11 @@ func (c *checker) checkSCC(component []string) {
 		declaration, signature := c.declarations[name], c.sccFunctions[name]
 		locals := make(map[string]localSlot, len(declaration.Parameters))
 		for i, parameter := range declaration.Parameters {
-			locals[parameter.Name] = localSlot{slotType: signature.Parameters[i], annotated: parameter.Type != nil}
+			locals[parameter.Name] = localSlot{
+				slotType:     signature.Parameters[i],
+				narrowedType: signature.Parameters[i],
+				annotated:    parameter.Type != nil,
+			}
 		}
 		c.current = &functionState{signature: signature, hasReturnType: declaration.ReturnType != nil}
 		flow := c.checkBlock(declaration.Body, locals)
@@ -374,7 +411,7 @@ func (c *checker) checkStatement(statement Statement, locals map[string]localSlo
 			if node.Type != nil {
 				annotatedType = c.resolveAnnotation(node.Type)
 			}
-			c.bindLocal(node.Targets[0], valueType, annotatedType, node.Span, locals)
+			c.bindLocal(node.Targets[0], node.Value, valueType, annotatedType, node.Span, locals)
 		}
 	case *IfStatement:
 		return c.checkIf(node, locals)
@@ -385,16 +422,19 @@ func (c *checker) checkStatement(statement Statement, locals map[string]localSlo
 		}
 		elementType := c.unifier.FreshVariable()
 		c.expect(node.Iterable, &List{Element: elementType}, locals, "for iterable")
-		c.checkLoopBody(node.Body, locals, node.Span, func(loopLocals map[string]localSlot) {
+		c.checkLoopBody(node.Body, node.Targets, locals, node.Span, func(loopLocals map[string]localSlot) narrowingSet {
 			if len(node.Targets) == 1 {
-				c.bindLocal(node.Targets[0], c.unifier.Normalize(elementType), nil, node.Span, loopLocals)
+				c.bindLocal(node.Targets[0], nil, c.unifier.Normalize(elementType), nil, node.Span, loopLocals)
 			} else {
 				c.unpackTargets(node.Targets, c.unifier.Normalize(elementType), node.Span, loopLocals)
 			}
+			return narrowingSet{}
 		})
 	case *WhileStatement:
-		c.checkLoopBody(node.Body, locals, node.Span, func(loopLocals map[string]localSlot) {
-			c.expect(node.Condition, TypeBool, loopLocals, "while condition")
+		c.checkLoopBody(node.Body, nil, locals, node.Span, func(loopLocals map[string]localSlot) narrowingSet {
+			conditionNarrowing := c.checkCondition(node.Condition, loopLocals, "while condition")
+			applyNarrowingsInPlace(loopLocals, conditionNarrowing.whenTrue)
+			return conditionNarrowing
 		})
 	case *ReturnStatement:
 		if node.Value == nil {
@@ -404,7 +444,11 @@ func (c *checker) checkStatement(statement Statement, locals map[string]localSlo
 		valueType := c.checkExpression(node.Value, locals)
 		if c.err == nil {
 			if c.current.hasReturnType {
-				c.assign(node.Span, valueType, c.current.signature.Return, "invalid return value")
+				errorSpan := node.Span
+				if node.Value.SourceSpan().IsValid() {
+					errorSpan = node.Value.SourceSpan()
+				}
+				c.assignValue(node.Value, errorSpan, valueType, c.current.signature.Return, locals, "invalid return value")
 			} else if c.unifier.Normalize(valueType) != c.unifier.Normalize(c.current.signature.Return) {
 				if c.current.accumulatedType == nil {
 					c.current.accumulatedType = valueType
@@ -437,7 +481,7 @@ func (c *checker) checkStatement(statement Statement, locals map[string]localSlo
 	return flowResult{}
 }
 
-func (c *checker) bindLocal(name string, valueType, annotatedType Type, span Span, locals map[string]localSlot) {
+func (c *checker) bindLocal(name string, valueExpression Expression, valueType, annotatedType Type, span Span, locals map[string]localSlot) {
 	if c.err != nil {
 		return
 	}
@@ -452,23 +496,29 @@ func (c *checker) bindLocal(name string, valueType, annotatedType Type, span Spa
 			return
 		}
 	}
+	errorSpan := span
+	if valueExpression != nil && valueExpression.SourceSpan().IsValid() {
+		errorSpan = valueExpression.SourceSpan()
+	}
 	if annotatedType != nil {
-		c.assign(span, valueType, annotatedType, fmt.Sprintf("cannot assign to %q", name))
+		c.assignValue(valueExpression, errorSpan, valueType, annotatedType, locals, fmt.Sprintf("cannot assign to %q", name))
 		if exists {
 			c.unify(span, existing.slotType, annotatedType, fmt.Sprintf("conflicting type annotation for %q", name))
 		}
-		locals[name] = localSlot{slotType: annotatedType, annotated: true}
+		locals[name] = localSlot{slotType: annotatedType, narrowedType: valueType, annotated: true}
 		return
 	}
 	if !exists {
-		locals[name] = localSlot{slotType: valueType}
+		locals[name] = localSlot{slotType: valueType, narrowedType: valueType}
 		return
 	}
 	if existing.annotated {
-		c.assign(span, valueType, existing.slotType, fmt.Sprintf("cannot reassign %q", name))
+		c.assignValue(valueExpression, errorSpan, valueType, existing.slotType, locals, fmt.Sprintf("cannot reassign %q", name))
+		locals[name] = localSlot{slotType: existing.slotType, narrowedType: valueType, annotated: true}
 		return
 	}
-	locals[name] = localSlot{slotType: c.join(span, existing.slotType, valueType, fmt.Sprintf("cannot reassign %q", name))}
+	joined := c.join(span, existing.slotType, valueType, fmt.Sprintf("cannot reassign %q", name))
+	locals[name] = localSlot{slotType: joined, narrowedType: valueType}
 }
 
 func (c *checker) unpackTargets(targets []string, valueType Type, span Span, locals map[string]localSlot) {
@@ -481,7 +531,7 @@ func (c *checker) unpackTargets(targets []string, valueType Type, span Span, loc
 	}
 	c.assign(span, valueType, &Tuple{Elements: elements}, fmt.Sprintf("cannot unpack %s into %d targets", c.unifier.Normalize(valueType), len(targets)))
 	for i, target := range targets {
-		c.bindLocal(target, c.unifier.Normalize(elements[i]), nil, span, locals)
+		c.bindLocal(target, nil, c.unifier.Normalize(elements[i]), nil, span, locals)
 	}
 }
 
@@ -493,9 +543,9 @@ func (c *checker) checkIf(statement *IfStatement, locals map[string]localSlot) f
 	hasElse := len(statement.Else) > 0
 	allReturn, allExit := hasElse, hasElse
 	var fallthroughLocals []map[string]localSlot
+	remainingLocals := maps.Clone(locals)
 
-	checkBranch := func(body []Statement) {
-		branchLocals := maps.Clone(locals)
+	checkBranch := func(body []Statement, branchLocals map[string]localSlot) {
 		branchFlow := c.checkBlock(body, branchLocals)
 		allReturn = allReturn && branchFlow.returns
 		allExit = allExit && branchFlow.exits
@@ -504,13 +554,15 @@ func (c *checker) checkIf(statement *IfStatement, locals map[string]localSlot) f
 		}
 	}
 	for _, branch := range statement.Branches {
-		c.expect(branch.Condition, TypeBool, locals, "condition")
-		checkBranch(branch.Body)
+		conditionNarrowing := c.checkCondition(branch.Condition, remainingLocals, "condition")
+		thenLocals := applyNarrowings(remainingLocals, conditionNarrowing.whenTrue)
+		checkBranch(branch.Body, thenLocals)
+		applyNarrowingsInPlace(remainingLocals, conditionNarrowing.whenFalse)
 	}
 	if hasElse {
-		checkBranch(statement.Else)
+		checkBranch(statement.Else, remainingLocals)
 	} else {
-		fallthroughLocals = append(fallthroughLocals, maps.Clone(locals))
+		fallthroughLocals = append(fallthroughLocals, remainingLocals)
 	}
 	if c.err == nil && len(fallthroughLocals) > 0 {
 		c.mergeBranchLocals(locals, fallthroughLocals, statement.Span)
@@ -528,11 +580,19 @@ func (c *checker) mergeBranchLocals(target map[string]localSlot, branches []map[
 				presentEverywhere = false
 				break
 			}
-			joined := c.join(span, slot.slotType, otherSlot.slotType, fmt.Sprintf("incompatible types for %q across branches", name))
+			joinedSlot := c.join(span, slot.slotType, otherSlot.slotType, fmt.Sprintf("incompatible types for %q across branches", name))
 			if c.err != nil {
 				return
 			}
-			slot = localSlot{slotType: joined, annotated: slot.annotated || otherSlot.annotated}
+			joinedNarrowed := c.join(span, slot.currentType(), otherSlot.currentType(), fmt.Sprintf("incompatible types for %q across branches", name))
+			if c.err != nil {
+				return
+			}
+			slot = localSlot{
+				slotType:     joinedSlot,
+				narrowedType: joinedNarrowed,
+				annotated:    slot.annotated || otherSlot.annotated,
+			}
 		}
 		if presentEverywhere {
 			merged[name] = slot
@@ -542,19 +602,34 @@ func (c *checker) mergeBranchLocals(target map[string]localSlot, branches []map[
 	maps.Copy(target, merged)
 }
 
-func (c *checker) checkLoopBody(body []Statement, locals map[string]localSlot, span Span, prepare func(map[string]localSlot)) {
+func (c *checker) checkLoopBody(body []Statement, loopTargets []string, locals map[string]localSlot, span Span, prepare func(map[string]localSlot) narrowingSet) {
 	if c.err != nil {
 		return
 	}
-	// Under flat nullability each pre-existing local can widen at most once
-	// (on fallthrough or before continue), so at most len(locals)+1 passes
-	// reach a fixpoint. Break snapshots merge into post-loop locals on exit.
+	// Reset narrowings for locals reassigned inside the loop before running the
+	// fixpoint passes so iterations cannot rely on invalidated pre-loop narrowings.
+	assigned := make(map[string]bool)
+	for _, target := range loopTargets {
+		assigned[target] = true
+	}
+	collectAssignedNames(body, assigned)
+	for name := range assigned {
+		if slot, ok := locals[name]; ok {
+			slot.narrowedType = slot.slotType
+			locals[name] = slot
+		}
+	}
+
+	// Under flat nullability each pre-existing local's slot and narrowed type can
+	// each widen at most once, so at most 2*len(locals)+1 passes reach a fixpoint.
 	var lastBreakSnapshots []map[string]localSlot
-	for pass := 0; pass <= len(locals) && c.err == nil; pass++ {
+	var lastConditionNarrowing narrowingSet
+	maxPasses := 2*len(locals) + 1
+	for pass := 0; pass < maxPasses && c.err == nil; pass++ {
 		frame := &loopFrame{}
 		c.current.loops = append(c.current.loops, frame)
 		loopLocals := maps.Clone(locals)
-		prepare(loopLocals)
+		lastConditionNarrowing = prepare(loopLocals)
 		bodyFlow := c.checkBlock(body, loopLocals)
 		c.current.loops = c.current.loops[:len(c.current.loops)-1]
 		if c.err != nil {
@@ -569,7 +644,11 @@ func (c *checker) checkLoopBody(body []Statement, locals map[string]localSlot, s
 			break
 		}
 	}
-	if c.err == nil && len(lastBreakSnapshots) > 0 {
+	if c.err != nil {
+		return
+	}
+	applyNarrowingsInPlace(locals, lastConditionNarrowing.whenFalse)
+	if len(lastBreakSnapshots) > 0 {
 		c.widenLocalsFromSnapshots(locals, lastBreakSnapshots, span)
 	}
 }
@@ -578,22 +657,28 @@ func (c *checker) widenLocalsFromSnapshots(locals map[string]localSlot, snapshot
 	widened := false
 	for _, name := range slices.Sorted(maps.Keys(locals)) {
 		existing := locals[name]
-		if existing.annotated {
-			continue
-		}
-		mergedType := existing.slotType
+		mergedSlot := existing.slotType
+		mergedNarrowed := existing.currentType()
 		for _, snapshot := range snapshots {
 			updated, ok := snapshot[name]
 			if !ok {
 				continue
 			}
-			mergedType = c.join(span, mergedType, updated.slotType, fmt.Sprintf("incompatible types for %q in loop", name))
+			if !existing.annotated {
+				mergedSlot = c.join(span, mergedSlot, updated.slotType, fmt.Sprintf("incompatible types for %q in loop", name))
+				if c.err != nil {
+					return false
+				}
+			}
+			mergedNarrowed = c.join(span, mergedNarrowed, updated.currentType(), fmt.Sprintf("incompatible types for %q in loop", name))
 			if c.err != nil {
 				return false
 			}
 		}
-		if c.unifier.Normalize(existing.slotType).String() != c.unifier.Normalize(mergedType).String() {
-			locals[name] = localSlot{slotType: mergedType}
+		slotChanged := c.unifier.Normalize(existing.slotType).String() != c.unifier.Normalize(mergedSlot).String()
+		narrowedChanged := c.unifier.Normalize(existing.currentType()).String() != c.unifier.Normalize(mergedNarrowed).String()
+		if slotChanged || narrowedChanged {
+			locals[name] = localSlot{slotType: mergedSlot, narrowedType: mergedNarrowed, annotated: existing.annotated}
 			widened = true
 		}
 	}
@@ -606,7 +691,67 @@ func (c *checker) expect(expression Expression, expected Type, locals map[string
 		return
 	}
 	if err := c.unifier.Assign(actual, expected); err != nil {
-		c.fail(expression.SourceSpan(), "%s requires %s, got %s", context, c.unifier.Normalize(expected), c.unifier.Normalize(actual))
+		hint := c.nullableHint(expression, actual, expected, locals)
+		c.failWithHint(expression.SourceSpan(), hint, "%s requires %s, got %s", context, c.unifier.Normalize(expected), c.unifier.Normalize(actual))
+	}
+}
+
+func (c *checker) checkCondition(expression Expression, locals map[string]localSlot, context string) narrowingSet {
+	if c.err != nil {
+		return narrowingSet{}
+	}
+	switch node := expression.(type) {
+	case *UnaryExpression:
+		if node.Operator == UnaryNot {
+			inner := c.checkCondition(node.Operand, locals, "'not' operand")
+			c.recordExpression(node, TypeBool)
+			return narrowingSet{whenTrue: inner.whenFalse, whenFalse: inner.whenTrue}
+		}
+	case *BinaryExpression:
+		if node.Operator == BinaryAnd || node.Operator == BinaryOr {
+			narrowing := c.checkLogicalBinary(node, locals)
+			c.recordExpression(node, TypeBool)
+			return narrowing
+		}
+		if node.Operator == BinaryIs || node.Operator == BinaryIsNot {
+			c.checkExpression(node, locals)
+			if c.err != nil {
+				return narrowingSet{}
+			}
+			return c.extractNullNarrowing(node, locals)
+		}
+	}
+	actual := c.checkExpression(expression, locals)
+	if c.err != nil {
+		return narrowingSet{}
+	}
+	if err := c.unifier.Assign(actual, TypeBool); err != nil {
+		hint := c.conditionHint(expression, actual, locals)
+		c.failWithHint(expression.SourceSpan(), hint, "%s requires bool, got %s", context, c.unifier.Normalize(actual))
+	}
+	return narrowingSet{}
+}
+
+func (c *checker) checkLogicalBinary(node *BinaryExpression, locals map[string]localSlot) narrowingSet {
+	context := fmt.Sprintf("operator %q", node.Operator)
+	left := c.checkCondition(node.Left, locals, context)
+	if node.Operator == BinaryAnd {
+		right := c.checkCondition(node.Right, applyNarrowings(locals, left.whenTrue), context)
+		return narrowingSet{whenTrue: combineNarrowings(left.whenTrue, right.whenTrue)}
+	}
+	right := c.checkCondition(node.Right, applyNarrowings(locals, left.whenFalse), context)
+	return narrowingSet{whenFalse: combineNarrowings(left.whenFalse, right.whenFalse)}
+}
+
+func (c *checker) recordExpression(expression Expression, resolved Type) {
+	if c.err != nil {
+		return
+	}
+	c.expressions[expression] = resolved
+	if c.current != nil {
+		c.current.recordedNodes = append(c.current.recordedNodes, expression)
+	} else {
+		c.constantNodes = append(c.constantNodes, expression)
 	}
 }
 
@@ -622,12 +767,7 @@ func (c *checker) checkExpression(expression Expression, locals map[string]local
 	if c.err != nil {
 		return nil
 	}
-	c.expressions[expression] = resolved
-	if c.current != nil {
-		c.current.recordedNodes = append(c.current.recordedNodes, expression)
-	} else {
-		c.constantNodes = append(c.constantNodes, expression)
-	}
+	c.recordExpression(expression, resolved)
 	return resolved
 }
 
@@ -681,7 +821,7 @@ func (c *checker) inferExpression(expression Expression, locals map[string]local
 		return &Tuple{Elements: elements}
 	case *IdentifierExpression:
 		if slot, ok := locals[node.Name]; ok {
-			return slot.slotType
+			return slot.currentType()
 		}
 		if constantType, ok := c.constants[node.Name]; ok {
 			return constantType
@@ -694,7 +834,7 @@ func (c *checker) inferExpression(expression Expression, locals map[string]local
 	case *UnaryExpression:
 		switch node.Operator {
 		case UnaryNot:
-			c.expect(node.Operand, TypeBool, locals, "'not' operand")
+			c.checkCondition(node.Operand, locals, "'not' operand")
 			return TypeBool
 		case UnaryNegate:
 			c.expect(node.Operand, TypeInt, locals, "unary '-' operand")
@@ -735,9 +875,7 @@ func (c *checker) inferExpression(expression Expression, locals map[string]local
 func (c *checker) checkBinary(node *BinaryExpression, locals map[string]localSlot) Type {
 	switch node.Operator {
 	case BinaryAnd, BinaryOr:
-		context := fmt.Sprintf("operator %q", node.Operator)
-		c.expect(node.Left, TypeBool, locals, context)
-		c.expect(node.Right, TypeBool, locals, context)
+		c.checkLogicalBinary(node, locals)
 		return TypeBool
 	case BinarySubtract, BinaryMultiply, BinaryFloorDivide, BinaryModulo:
 		context := fmt.Sprintf("operator %q", node.Operator)
@@ -792,8 +930,18 @@ func (c *checker) checkBinary(node *BinaryExpression, locals map[string]localSlo
 		c.fail(node.Span, "unsupported binary operator %q", node.Operator)
 		return nil
 	}
-	c.unify(node.Span, leftType, rightType, fmt.Sprintf("operator %q operand mismatch", node.Operator))
+	if err := c.unifier.Unify(leftType, rightType); err != nil {
+		hint := c.binaryHint(node, leftType, rightType, locals)
+		c.failWithHint(node.Span, hint, "operator %q operand mismatch: %v", node.Operator, err)
+		return nil
+	}
 	c.deferConstraint(deferredConstraint{kind: kind, span: node.Span, target: leftType})
+	if c.err != nil {
+		if typeError, ok := c.err.(*TypeError); ok && typeError.Hint == "" {
+			typeError.Hint = c.binaryHint(node, leftType, rightType, locals)
+		}
+		return nil
+	}
 	return resultType
 }
 
