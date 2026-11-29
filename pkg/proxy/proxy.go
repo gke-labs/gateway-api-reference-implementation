@@ -1839,6 +1839,10 @@ func backendMissingClientCert(backend state.InternalBackend) bool {
 }
 
 func (p *Proxy) buildBackendTLSConfig(backend state.InternalBackend) *tls.Config {
+	return buildBackendTLSConfigWithCache(backend, p.getClientSessionCache())
+}
+
+func buildBackendTLSConfigWithCache(backend state.InternalBackend, baseCache *sni.LRUClientSessionCache) *tls.Config {
 	var clientCertKey string
 	if backend.TLSConfig != nil {
 		if backend.TLSConfig.ClientCertID != "" {
@@ -1848,7 +1852,10 @@ func (p *Proxy) buildBackendTLSConfig(backend state.InternalBackend) *tls.Config
 			clientCertKey = hex.EncodeToString(h[:])
 		}
 	}
-	sessionCache := sni.NewPrefixedClientSessionCache("client-cert:"+clientCertKey+":", p.getClientSessionCache())
+	var sessionCache tls.ClientSessionCache
+	if baseCache != nil {
+		sessionCache = sni.NewPrefixedClientSessionCache("client-cert:"+clientCertKey+":", baseCache)
+	}
 
 	if backend.TLSConfig == nil {
 		return &tls.Config{
