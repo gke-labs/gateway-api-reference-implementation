@@ -119,6 +119,8 @@ func runClientCLI(args []string) {
 	expectFail := fs.Bool("expect-fail", false, "Expect request / TLS connection to fail/be closed")
 	http3Flag := fs.Bool("http3", false, "Use HTTP/3 (QUIC) protocol")
 	tlsHandshakeOnly := fs.Bool("tls-handshake-only", false, "Only perform TLS handshake and verify peer certificates")
+	noRedirect := fs.Bool("no-redirect", false, "Do not follow HTTP redirects")
+	expectedStatus := fs.Int("expected-status", http.StatusOK, "Expected HTTP status code for retry loop")
 	timeout := fs.Duration("timeout", 10*time.Second, "Request timeout")
 	retries := fs.Int("retries", 30, "Number of retries for request on failure")
 	retryInterval := fs.Duration("retry-interval", 1*time.Second, "Interval between retries")
@@ -287,6 +289,11 @@ func runClientCLI(args []string) {
 		Transport: transport,
 		Timeout:   *timeout,
 	}
+	if *noRedirect {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
 
 	log.Printf("Sending request to %s (Host: %s, ConnectTo: %s, SNI: %s, HTTP3: %v)", targetURL, *hostHeader, *connectTo, *sni, *http3Flag)
 
@@ -324,11 +331,11 @@ func runClientCLI(args []string) {
 		}
 
 		if err == nil {
-			if resp.StatusCode == http.StatusOK {
+			if resp.StatusCode == *expectedStatus {
 				lastErr = nil
 				break
 			}
-			// If not 200 and we have attempts remaining, retry
+			// If status does not match expected and we have attempts remaining, retry
 			if attempt < maxAttempts {
 				closeBody(resp.Body)
 				lastErr = fmt.Errorf("unexpected status: %s", resp.Status)

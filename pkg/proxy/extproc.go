@@ -703,3 +703,131 @@ func deleteHeaderFold(headers http.Header, name string) {
 		}
 	}
 }
+
+func extProcTargetFromRef(extensionRef state.InternalExtensionRef) ExtProcTarget {
+	return ExtProcTarget{
+		Host:      extensionRef.Host,
+		Port:      extensionRef.Port,
+		TLSConfig: extensionRef.TLSConfig,
+	}
+}
+
+func extProcAttributesFromRef(extensionRef state.InternalExtensionRef) ExtProcAttributes {
+	return ExtProcAttributes{
+		ExtensionGroup:     extensionRef.Group,
+		ExtensionKind:      extensionRef.Kind,
+		ExtensionNamespace: extensionRef.Namespace,
+		ExtensionName:      extensionRef.Name,
+		RouteNamespace:     extensionRef.RouteNamespace,
+		RouteName:          extensionRef.RouteName,
+		RouteRuleName:      extensionRef.RouteRuleName,
+	}
+}
+
+func collectActiveExtProcTargets(listeners []state.InternalListener, routes []state.InternalRoute) []ExtProcTarget {
+	var targets []ExtProcTarget
+	appendFromRoutes := func(routeList []state.InternalRoute) {
+		for _, route := range routeList {
+			for _, rule := range route.Rules {
+				for _, extensionRef := range rule.ExtensionRefs {
+					targets = append(targets, extProcTargetFromRef(extensionRef))
+				}
+			}
+		}
+	}
+	appendFromRoutes(routes)
+	for _, listener := range listeners {
+		appendFromRoutes(listener.Routes)
+	}
+	return targets
+}
+
+// runExtProcChain executes a rule's ExtensionRef filters in declaration order.
+// It returns the mutated request and handled=false to continue processing, or
+// handled=true after writing an ImmediateResponse or fail-closed error response.
+func (p *Proxy) runExtProcChain(w http.ResponseWriter, r *http.Request, rule *state.InternalRule) (*http.Request, bool) {
+	if len(rule.ExtensionRefs) == 0 {
+		return r, false
+	}
+	pool := p.getExtProcPool()
+	for _, extensionRef := range rule.ExtensionRefs {
+		result, err := pool.ProcessRequestHeaders(
+			r.Context(),
+			extProcTargetFromRef(extensionRef),
+			r,
+			extProcAttributesFromRef(extensionRef),
+		)
+		if err != nil {
+			p.writeExtProcError(w, r, rule, err)
+			return r, true
+		}
+		if result.Immediate != nil {
+			p.writeExtProcImmediateResponse(w, r, rule, result.Immediate)
+			return r, true
+		}
+		if result.Request != nil {
+			r = result.Request
+		}
+	}
+	return r, false
+}
+
+func (p *Proxy) writeExtProcImmediateResponse(w http.ResponseWriter, r *http.Request, rule *state.InternalRule, immediate *ExtProcImmediateResponse) {
+	headers := immediate.Headers.Clone()
+	if headers == nil {
+		headers = make(http.Header)
+	}
+	if rule.CORS != nil {
+		applyCORSHeaders(headers, r, rule.CORS, false)
+	}
+	if rule.ResponseHeaderModifier != nil {
+		modifyHeaders(headers, *rule.ResponseHeaderModifier)
+	}
+	removeHopByHopHeaders(headers)
+
+	for key, values := range headers {
+		for _, value := range values {
+			w.Header().Add(key, value)
+		}
+	}
+	w.WriteHeader(immediate.StatusCode)
+	if len(immediate.Body) > 0 && r.Method != http.MethodHead && bodyAllowedForStatus(immediate.StatusCode) {
+		if _, err := w.Write(immediate.Body); err != nil && !isNormalClose(err) {
+			klog.V(2).Infof("writing ext_proc immediate response body: %v", err)
+		}
+	}
+}
+
+func (p *Proxy) writeExtProcError(w http.ResponseWriter, r *http.Request, rule *state.InternalRule, err error) {
+	statusCode := http.StatusBadGateway
+	var extProcErr *ExtProcError
+	if errors.As(err, &extProcErr) && extProcErr.StatusCode >= 400 && extProcErr.StatusCode <= 599 {
+		statusCode = extProcErr.StatusCode
+	}
+	klog.Errorf("ext_proc request failed: host=%s path=%s status=%d err=%v", r.Host, r.URL.Path, statusCode, err)
+
+	if rule.CORS != nil {
+		applyCORSHeaders(w.Header(), r, rule.CORS, false)
+	}
+	if rule.ResponseHeaderModifier != nil {
+		modifyHeaders(w.Header(), *rule.ResponseHeaderModifier)
+	}
+
+	message := http.StatusText(statusCode)
+	if p.debugErrorResponses.Load() {
+		message = err.Error()
+	}
+	http.Error(w, message, statusCode)
+}
+
+func bodyAllowedForStatus(statusCode int) bool {
+	switch {
+	case statusCode >= 100 && statusCode <= 199:
+		return false
+	case statusCode == http.StatusNoContent:
+		return false
+	case statusCode == http.StatusNotModified:
+		return false
+	}
+	return true
+}

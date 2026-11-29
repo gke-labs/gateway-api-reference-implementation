@@ -120,6 +120,7 @@ type Proxy struct {
 
 	transportsMu sync.Mutex
 	transports   map[string]http.RoundTripper
+	extProcPool  *ExtProcPool
 
 	// challenges holds active ACME HTTP-01 challenges mapped by (hostname, token)
 	// to key authorization. Readers load the pointer atomically without acquiring mu.
@@ -155,6 +156,9 @@ type clientValidationConfig struct {
 }
 
 func NewProxy() *Proxy {
+	clientSessionCache := sni.NewLRUClientSessionCache(256)
+	extProcPool := NewExtProcPool()
+	extProcPool.SetClientSessionCache(clientSessionCache)
 	p := &Proxy{
 		routes:             []state.InternalRoute{},
 		listeners:          []state.InternalListener{},
@@ -166,8 +170,9 @@ func NewProxy() *Proxy {
 		udpListeners:       make(map[gatewayv1.PortNumber]*udpPortListener),
 		udpIdleTimeout:     DefaultUDPIdleTimeout,
 		udpMaxSessions:     DefaultUDPMaxSessions,
-		clientSessionCache: sni.NewLRUClientSessionCache(256),
+		clientSessionCache: clientSessionCache,
 		transports:         make(map[string]http.RoundTripper),
+		extProcPool:        extProcPool,
 		ticketConfig:       &tls.Config{},
 	}
 	p.forwardedForMode.Store(&defaultForwardedForModeAppend)
@@ -265,6 +270,37 @@ func (p *Proxy) SetDialFunc(fn func(network, addr string) (net.Conn, error)) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.dialFunc = fn
+	if p.extProcPool != nil {
+		p.extProcPool.SetDialFunc(fn)
+	}
+}
+
+// SetExtProcTimeout sets the per-call deadline for ext_proc RPCs.
+// Non-positive values restore DefaultExtProcTimeout.
+func (p *Proxy) SetExtProcTimeout(timeout time.Duration) {
+	p.getExtProcPool().SetTimeout(timeout)
+}
+
+func (p *Proxy) getExtProcPool() *ExtProcPool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.extProcPool == nil {
+		if p.clientSessionCache == nil {
+			p.clientSessionCache = sni.NewLRUClientSessionCache(256)
+		}
+		pool := NewExtProcPool()
+		pool.SetClientSessionCache(p.clientSessionCache)
+		if p.dialFunc != nil {
+			pool.SetDialFunc(p.dialFunc)
+		}
+		if p.closed {
+			if closeErr := pool.Close(); closeErr != nil {
+				klog.Errorf("closing ext_proc pool for closed proxy: %v", closeErr)
+			}
+		}
+		p.extProcPool = pool
+	}
+	return p.extProcPool
 }
 
 func (p *Proxy) SetUDPIdleTimeout(d time.Duration) {
@@ -333,7 +369,6 @@ func (p *Proxy) GetUDPListener(port gatewayv1.PortNumber) net.PacketConn {
 
 func (p *Proxy) Close() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.closed = true
 	var errs []error
 	for port, pl := range p.tcpListeners {
@@ -350,6 +385,9 @@ func (p *Proxy) Close() error {
 		}
 		delete(p.udpListeners, port)
 	}
+	extProcPool := p.extProcPool
+	p.mu.Unlock()
+
 	p.transportsMu.Lock()
 	for k, tr := range p.transports {
 		if ic, ok := tr.(idleConnCloser); ok {
@@ -358,36 +396,56 @@ func (p *Proxy) Close() error {
 		delete(p.transports, k)
 	}
 	p.transportsMu.Unlock()
+
+	if extProcPool != nil {
+		if err := extProcPool.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }
 
 func (p *Proxy) UpdateRoutes(routes []state.InternalRoute) {
 	p.mu.Lock()
 	p.routes = routes
+	listeners := p.listeners
+	extProcPool := p.extProcPool
 	p.mu.Unlock()
 	p.evictUnusedTransports(routes)
+	if extProcPool != nil {
+		extProcPool.EvictUnused(collectActiveExtProcTargets(listeners, routes))
+	}
 }
 
 func (p *Proxy) UpdateListeners(listeners []state.InternalListener) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.listeners = listeners
+	routes := p.routes
+	extProcPool := p.extProcPool
 	p.updateSNIConfigLocked(listeners)
 	p.updateClientValidationLocked(listeners)
 	p.updateTCPListenersLocked(listeners)
 	p.updateUDPListenersLocked(listeners)
+	p.mu.Unlock()
+	if extProcPool != nil {
+		extProcPool.EvictUnused(collectActiveExtProcTargets(listeners, routes))
+	}
 }
 
 func (p *Proxy) UpdateConfig(listeners []state.InternalListener, routes []state.InternalRoute) {
 	p.mu.Lock()
 	p.listeners = listeners
 	p.routes = routes
+	extProcPool := p.extProcPool
 	p.updateSNIConfigLocked(listeners)
 	p.updateClientValidationLocked(listeners)
 	p.updateTCPListenersLocked(listeners)
 	p.updateUDPListenersLocked(listeners)
 	p.mu.Unlock()
 	p.evictUnusedTransports(routes)
+	if extProcPool != nil {
+		extProcPool.EvictUnused(collectActiveExtProcTargets(listeners, routes))
+	}
 }
 
 func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) {
@@ -1262,9 +1320,25 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Invariant: client-controlled Connection tokens must never remove headers that
 		// the gateway or route filters add.
 		// The proxy strips all headers listed in the client's Connection header before
-		// RequestHeaderModifier filters and setForwardedHeaders run. This prevents a client
-		// from using Connection to strip headers that the gateway or route filters configure.
+		// ExtensionRef, RequestHeaderModifier, and setForwardedHeaders run. This prevents
+		// a client from using Connection to strip headers that the gateway or route filters configure.
 		stripClientConnectionHeaders(r.Header)
+
+		// Apply the rule's request timeout before ExtensionRef so ext_proc calls and
+		// subsequent backend forwarding share the same bounded request deadline.
+		var requestDeadline time.Time
+		if bestRule.Timeouts != nil && bestRule.Timeouts.Request != nil && *bestRule.Timeouts.Request > 0 {
+			requestContext, cancel := context.WithTimeout(r.Context(), *bestRule.Timeouts.Request)
+			defer cancel()
+			requestDeadline = time.Now().Add(*bestRule.Timeouts.Request)
+			r = r.WithContext(requestContext)
+		}
+
+		var handled bool
+		r, handled = p.runExtProcChain(w, r, bestRule)
+		if handled {
+			return
+		}
 
 		if bestRule.Rewrite != nil {
 			r = p.rewrite(r, *bestRule.Rewrite, bestMatch)
@@ -1304,16 +1378,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 			responseController := http.NewResponseController(w)
 
-			reqCtx := r.Context()
-			var requestDeadline time.Time
-			if bestRule.Timeouts != nil && bestRule.Timeouts.Request != nil && *bestRule.Timeouts.Request > 0 {
-				var cancel context.CancelFunc
-				reqCtx, cancel = context.WithTimeout(reqCtx, *bestRule.Timeouts.Request)
-				defer cancel()
-				requestDeadline = time.Now().Add(*bestRule.Timeouts.Request)
-				r = r.WithContext(reqCtx)
-			}
-
 			var deadlineReader *bodyDeadlineReader
 			bodyReadTimeout := p.getBodyReadTimeout()
 			if r.Body != nil && r.Body != http.NoBody && (bodyReadTimeout > 0 || !requestDeadline.IsZero()) {
@@ -1321,7 +1385,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					responseController: responseController,
 					body:               r.Body,
 					timeout:            bodyReadTimeout,
-					requestContext:     reqCtx,
+					requestContext:     r.Context(),
 					requestDeadline:    requestDeadline,
 				}
 				r.Body = deadlineReader
@@ -1400,6 +1464,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if bestRule.CORS != nil {
+			applyCORSHeaders(w.Header(), r, bestRule.CORS, false)
+		}
 		if bestRule.ResponseHeaderModifier != nil {
 			modifyHeaders(w.Header(), *bestRule.ResponseHeaderModifier)
 		}
@@ -3170,6 +3237,10 @@ func (p *Proxy) mirror(r *http.Request, bodyBytes []byte, backend state.Internal
 		return
 	}
 
+	// Snapshot the request synchronously so backend-level filters on the primary
+	// request cannot race with or leak into the background mirror goroutine.
+	sourceRequest := r.Clone(r.Context())
+
 	go func() {
 		timeout := 30 * time.Second
 		if timeouts != nil && timeouts.BackendRequest != nil && *timeouts.BackendRequest > 0 {
@@ -3184,7 +3255,7 @@ func (p *Proxy) mirror(r *http.Request, bodyBytes []byte, backend state.Internal
 			body = bytes.NewReader(bodyBytes)
 		}
 
-		mirrorReq, targetURL, err := p.buildBackendRequest(ctx, r, backend, body)
+		mirrorReq, targetURL, err := p.buildBackendRequest(ctx, sourceRequest, backend, body)
 		if err != nil {
 			log.Log.Error(err, "Failed to create mirror request")
 			return
