@@ -28,6 +28,9 @@ go test -v -timeout "${TIMEOUT}" ./tests/e2e/... -run TestGatewayAPI
 echo "Running certserver E2E tests..."
 go test -v -timeout "${TIMEOUT}" ./tests/e2e/... -run '^TestCertServer'
 
+echo "Running ext-proc E2E tests..."
+go test -v -timeout "${TIMEOUT}" ./tests/e2e/... -run '^TestExtProc'
+
 echo "Running SNIGateway E2E tests..."
 (cd snigateway && go test -v -timeout "${TIMEOUT}" ./tests/e2e/... -run TestSNIGateway)
 
