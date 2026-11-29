@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -528,8 +529,8 @@ func TestExtProc_RequestHeaderPathAndAuthorityMutations(t *testing.T) {
 	if mutated.Host != "rewritten.example.com:8443" {
 		t.Errorf("mutated Host = %q, want %q", mutated.Host, "rewritten.example.com:8443")
 	}
-	if origHost := getOriginalHost(mutated); origHost != "original.example.com" {
-		t.Errorf("original host context = %q, want %q", origHost, "original.example.com")
+	if originalHost := getOriginalHost(mutated); originalHost != "original.example.com" {
+		t.Errorf("original host context = %q, want %q", originalHost, "original.example.com")
 	}
 	if rewritten, _ := mutated.Context().Value(hostRewrittenContextKey).(bool); !rewritten {
 		t.Errorf("expected hostRewrittenContextKey to be true")
@@ -882,8 +883,8 @@ func TestExtProc_TLSAndMTLSAndSANs(t *testing.T) {
 	clientCAPool.AppendCertsFromPEM(clientCAPEM)
 
 	continueHandler := func(stream extprocv3.ExternalProcessor_ProcessServer) error {
-		if _, recvErr := stream.Recv(); recvErr != nil {
-			return recvErr
+		if _, receiveErr := stream.Recv(); receiveErr != nil {
+			return receiveErr
 		}
 		return stream.Send(&extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_RequestHeaders{
@@ -1009,15 +1010,15 @@ func TestExtProc_PoolReuseEvictionAndClose(t *testing.T) {
 
 	var dials1 atomic.Int32
 	var dials2 atomic.Int32
-	addr1 := net.JoinHostPort(host1, strconv.Itoa(int(port1)))
-	addr2 := net.JoinHostPort(host2, strconv.Itoa(int(port2)))
+	address1 := net.JoinHostPort(host1, strconv.Itoa(int(port1)))
+	address2 := net.JoinHostPort(host2, strconv.Itoa(int(port2)))
 
 	pool := NewExtProcPool()
 	pool.SetDialFunc(func(network, address string) (net.Conn, error) {
 		switch address {
-		case addr1:
+		case address1:
 			dials1.Add(1)
-		case addr2:
+		case address2:
 			dials2.Add(1)
 		}
 		return net.DialTimeout(network, address, time.Second)
@@ -1144,5 +1145,118 @@ func TestExtProc_PoolKeysDistinctTLSConfigs(t *testing.T) {
 	}
 	if got := dials.Load(); got != 3 {
 		t.Errorf("expected evicted targetA to redial (3 total), got %d", got)
+	}
+}
+
+type closeTrackingConnection struct {
+	net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *closeTrackingConnection) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+func TestExtProc_EvictUnusedWaitsForInFlightRPC(t *testing.T) {
+	requestReceived := make(chan struct{})
+	releaseResponse := make(chan struct{})
+	var callCount atomic.Int32
+
+	host, port := startFakeExtProcServer(t, func(stream extprocv3.ExternalProcessor_ProcessServer) error {
+		if _, err := stream.Recv(); err != nil {
+			return err
+		}
+		if callCount.Add(1) == 1 {
+			close(requestReceived)
+			<-releaseResponse
+		}
+		return stream.Send(&extprocv3.ProcessingResponse{
+			Response: &extprocv3.ProcessingResponse_RequestHeaders{
+				RequestHeaders: &extprocv3.HeadersResponse{
+					Response: &extprocv3.CommonResponse{Status: extprocv3.CommonResponse_CONTINUE},
+				},
+			},
+		})
+	})
+
+	firstConnectionClosed := make(chan struct{})
+	var dials atomic.Int32
+
+	pool := NewExtProcPool()
+	pool.SetTimeout(5 * time.Second)
+	pool.SetDialFunc(func(network, address string) (net.Conn, error) {
+		rawConnection, err := net.DialTimeout(network, address, time.Second)
+		if err != nil {
+			return nil, err
+		}
+		if dials.Add(1) == 1 {
+			return &closeTrackingConnection{Conn: rawConnection, closed: firstConnectionClosed}, nil
+		}
+		return rawConnection, nil
+	})
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("closing pool: %v", err)
+		}
+	})
+
+	target := ExtProcTarget{Host: host, Port: port}
+	request := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+
+	type rpcOutcome struct {
+		result *ExtProcResult
+		err    error
+	}
+	outcomeChannel := make(chan rpcOutcome, 1)
+	go func() {
+		result, err := pool.ProcessRequestHeaders(t.Context(), target, request, ExtProcAttributes{})
+		outcomeChannel <- rpcOutcome{result: result, err: err}
+	}()
+
+	select {
+	case <-requestReceived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight RPC to reach server")
+	}
+
+	// Evict target while the RPC is in flight.
+	pool.EvictUnused(nil)
+
+	select {
+	case <-firstConnectionClosed:
+		t.Fatal("evicted connection closed while RPC was still in flight")
+	default:
+	}
+
+	// Allow the in-flight RPC to finish and verify it succeeds cleanly.
+	close(releaseResponse)
+
+	select {
+	case outcome := <-outcomeChannel:
+		if outcome.err != nil {
+			t.Fatalf("expected in-flight RPC to succeed despite concurrent EvictUnused, got %v", outcome.err)
+		}
+		if outcome.result == nil || outcome.result.Request == nil {
+			t.Fatalf("expected non-nil continued request result, got %+v", outcome.result)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight RPC outcome")
+	}
+
+	// Once the in-flight RPC finishes, the evicted connection must close.
+	select {
+	case <-firstConnectionClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected evicted connection to close after in-flight RPC completed")
+	}
+
+	// Subsequent calls for the evicted target must dial a fresh connection.
+	if _, err := pool.ProcessRequestHeaders(t.Context(), target, request, ExtProcAttributes{}); err != nil {
+		t.Fatalf("post-eviction call failed: %v", err)
+	}
+	if got := dials.Load(); got != 2 {
+		t.Errorf("expected 2 dials (initial + post-eviction), got %d", got)
 	}
 }

@@ -55,9 +55,9 @@ const (
 	// MaxExtProcHeaderMutations caps the combined set_headers and remove_headers count per response.
 	MaxExtProcHeaderMutations = 100
 
-	// maxExtProcRecvMsgSize leaves headroom above MaxExtProcImmediateBodySize for protobuf framing and headers
+	// maxExtProcReceiveMessageSize leaves headroom above MaxExtProcImmediateBodySize for protobuf framing and headers
 	// while still bounding memory allocation on the gRPC receive path.
-	maxExtProcRecvMsgSize = MaxExtProcImmediateBodySize + 256*1024
+	maxExtProcReceiveMessageSize = MaxExtProcImmediateBodySize + 256*1024
 )
 
 var forbiddenExtProcHeaders = map[string]struct{}{
@@ -118,16 +118,25 @@ func (e *ExtProcError) Unwrap() error {
 	return e.Cause
 }
 
+type pooledExtProcConnection struct {
+	connection *grpc.ClientConn
+	inFlight   int
+	evicted    bool
+	closed     bool
+}
+
 // ExtProcPool manages pooled gRPC client connections to ext_proc v3 servers.
 //
 // Concurrency and lifecycle invariants:
-//   - The pool holds mu only while inspecting or mutating connections, closed, timeout, dialFunc, and sessionCache.
-//   - The pool never holds mu while executing RPCs or closing evicted client connections.
-//   - Once Close marks closed true, getConnection refuses to allocate new client connections.
-//   - Each distinct (host, port, TLS configuration) target maps to at most one pooled ClientConn.
+//   - The pool holds mu only while inspecting or mutating connections, draining, closed, timeout, dialFunc, and sessionCache.
+//   - The pool never holds mu while executing RPCs or closing client connections.
+//   - Once Close marks closed true, acquireConnection refuses to allocate new client connections.
+//   - Each distinct (host, port, TLS configuration) target maps to at most one active pooledExtProcConnection.
+//   - Each pooledExtProcConnection tracks inFlight RPCs under mu; EvictUnused marks evicted entries and defers Close until inFlight reaches zero, while Close tears down active and draining connections at most once.
 type ExtProcPool struct {
 	mu           sync.Mutex
-	connections  map[string]*grpc.ClientConn
+	connections  map[string]*pooledExtProcConnection
+	draining     map[*pooledExtProcConnection]struct{}
 	closed       bool
 	timeout      time.Duration
 	dialFunc     func(network, address string) (net.Conn, error)
@@ -137,7 +146,8 @@ type ExtProcPool struct {
 // NewExtProcPool creates an ExtProcPool with DefaultExtProcTimeout.
 func NewExtProcPool() *ExtProcPool {
 	return &ExtProcPool{
-		connections:  make(map[string]*grpc.ClientConn),
+		connections:  make(map[string]*pooledExtProcConnection),
+		draining:     make(map[*pooledExtProcConnection]struct{}),
 		timeout:      DefaultExtProcTimeout,
 		sessionCache: sni.NewLRUClientSessionCache(256),
 	}
@@ -175,10 +185,11 @@ func (p *ExtProcPool) ProcessRequestHeaders(ctx context.Context, target ExtProcT
 	if request == nil || request.URL == nil {
 		return nil, &ExtProcError{StatusCode: http.StatusInternalServerError, Cause: errors.New("nil HTTP request")}
 	}
-	connection, callTimeout, err := p.getConnection(target)
+	entry, callTimeout, err := p.acquireConnection(target)
 	if err != nil {
 		return nil, err
 	}
+	defer p.releaseConnection(entry)
 
 	processingRequest, err := buildExtProcRequest(request, attributes)
 	if err != nil {
@@ -188,7 +199,7 @@ func (p *ExtProcPool) ProcessRequestHeaders(ctx context.Context, target ExtProcT
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 
-	client := extprocv3.NewExternalProcessorClient(connection)
+	client := extprocv3.NewExternalProcessorClient(entry.connection)
 	stream, err := client.Process(callCtx)
 	if err != nil {
 		return nil, classifyExtProcRPCError(err, callCtx)
@@ -208,38 +219,56 @@ func (p *ExtProcPool) ProcessRequestHeaders(ctx context.Context, target ExtProcT
 	return handleExtProcResponse(request, response)
 }
 
-// EvictUnused removes and closes pooled connections not present in activeTargets.
+// EvictUnused removes pooled connections not present in activeTargets.
+// Idle connections close immediately; connections with in-flight RPCs close once those RPCs finish.
 func (p *ExtProcPool) EvictUnused(activeTargets []ExtProcTarget) {
 	activeKeys := make(map[string]struct{}, len(activeTargets))
 	for _, target := range activeTargets {
 		activeKeys[extProcTargetKey(target)] = struct{}{}
 	}
 
-	var evicted []*grpc.ClientConn
+	var toClose []*grpc.ClientConn
 	p.mu.Lock()
-	for key, connection := range p.connections {
+	for key, entry := range p.connections {
 		if _, keep := activeKeys[key]; !keep {
-			evicted = append(evicted, connection)
 			delete(p.connections, key)
+			entry.evicted = true
+			if entry.inFlight == 0 && !entry.closed {
+				entry.closed = true
+				toClose = append(toClose, entry.connection)
+			} else if entry.inFlight > 0 {
+				p.draining[entry] = struct{}{}
+			}
 		}
 	}
 	p.mu.Unlock()
 
-	for _, connection := range evicted {
+	for _, connection := range toClose {
 		if closeErr := connection.Close(); closeErr != nil {
 			klog.Errorf("closing evicted ext_proc connection: %v", closeErr)
 		}
 	}
 }
 
-// Close closes all pooled gRPC connections and prevents the pool from opening new ones.
+// Close closes all active and draining gRPC connections and prevents the pool from opening new ones.
 func (p *ExtProcPool) Close() error {
 	p.mu.Lock()
 	p.closed = true
 	var toClose []*grpc.ClientConn
-	for key, connection := range p.connections {
-		toClose = append(toClose, connection)
+	for key, entry := range p.connections {
 		delete(p.connections, key)
+		entry.evicted = true
+		if !entry.closed {
+			entry.closed = true
+			toClose = append(toClose, entry.connection)
+		}
+	}
+	for entry := range p.draining {
+		delete(p.draining, entry)
+		if !entry.closed {
+			entry.closed = true
+			toClose = append(toClose, entry.connection)
+		}
 	}
 	p.mu.Unlock()
 
@@ -266,7 +295,7 @@ func extProcTargetKey(target ExtProcTarget) string {
 	})
 }
 
-func (p *ExtProcPool) getConnection(target ExtProcTarget) (*grpc.ClientConn, time.Duration, error) {
+func (p *ExtProcPool) acquireConnection(target ExtProcTarget) (*pooledExtProcConnection, time.Duration, error) {
 	if target.Host == "" || target.Port < 1 || target.Port > 65535 {
 		return nil, 0, &ExtProcError{StatusCode: http.StatusBadGateway, Cause: fmt.Errorf("invalid ext_proc target %q:%d", target.Host, target.Port)}
 	}
@@ -286,6 +315,7 @@ func (p *ExtProcPool) getConnection(target ExtProcTarget) (*grpc.ClientConn, tim
 		timeout = DefaultExtProcTimeout
 	}
 	if existing, ok := p.connections[key]; ok {
+		existing.inFlight++
 		return existing, timeout, nil
 	}
 
@@ -305,13 +335,13 @@ func (p *ExtProcPool) getConnection(target ExtProcTarget) (*grpc.ClientConn, tim
 	dialTarget := address
 	dialOptions := []grpc.DialOption{
 		grpc.WithTransportCredentials(transportCredentials),
-		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxExtProcRecvMsgSize)),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxExtProcReceiveMessageSize)),
 	}
 	if p.dialFunc != nil {
 		dialFunc := p.dialFunc
 		dialTarget = "passthrough:///" + address
-		dialOptions = append(dialOptions, grpc.WithContextDialer(func(_ context.Context, addr string) (net.Conn, error) {
-			return dialFunc("tcp", addr)
+		dialOptions = append(dialOptions, grpc.WithContextDialer(func(_ context.Context, dialAddress string) (net.Conn, error) {
+			return dialFunc("tcp", dialAddress)
 		}))
 	}
 
@@ -319,8 +349,30 @@ func (p *ExtProcPool) getConnection(target ExtProcTarget) (*grpc.ClientConn, tim
 	if err != nil {
 		return nil, 0, &ExtProcError{StatusCode: http.StatusBadGateway, Cause: fmt.Errorf("creating ext_proc client for %s: %w", address, err)}
 	}
-	p.connections[key] = connection
-	return connection, timeout, nil
+	entry := &pooledExtProcConnection{
+		connection: connection,
+		inFlight:   1,
+	}
+	p.connections[key] = entry
+	return entry, timeout, nil
+}
+
+func (p *ExtProcPool) releaseConnection(entry *pooledExtProcConnection) {
+	var toClose *grpc.ClientConn
+	p.mu.Lock()
+	entry.inFlight--
+	if entry.evicted && entry.inFlight == 0 && !entry.closed {
+		entry.closed = true
+		delete(p.draining, entry)
+		toClose = entry.connection
+	}
+	p.mu.Unlock()
+
+	if toClose != nil {
+		if closeErr := toClose.Close(); closeErr != nil {
+			klog.Errorf("closing drained ext_proc connection: %v", closeErr)
+		}
+	}
 }
 
 func buildExtProcRequest(request *http.Request, attributes ExtProcAttributes) (*extprocv3.ProcessingRequest, error) {
@@ -564,8 +616,8 @@ func applyExtProcPseudoHeader(request *http.Request, key, value string, action c
 			return nil, fmt.Errorf("invalid :path %q: must start with '/'", value)
 		}
 		for i := 0; i < len(value); i++ {
-			b := value[i]
-			if b <= 0x20 || b >= 0x7f || b == '#' {
+			currentByte := value[i]
+			if currentByte <= 0x20 || currentByte >= 0x7f || currentByte == '#' {
 				return nil, fmt.Errorf("invalid character in :path %q", value)
 			}
 		}
