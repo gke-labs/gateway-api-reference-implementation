@@ -288,6 +288,7 @@ func (p *parser) parseExpression(minPrecedence int) Expression {
 		return nil
 	}
 	left := p.parsePrefixExpression(minPrecedence)
+	seenComparison := false
 	for p.err == nil {
 		switch p.current().Kind {
 		case TokenLeftParenthesis, TokenDot, TokenLeftBracket:
@@ -298,7 +299,18 @@ func (p *parser) parseExpression(minPrecedence int) Expression {
 		if operator == BinaryInvalid || precedence < minPrecedence {
 			break
 		}
-		p.countNode(p.current().Span)
+		operatorSpan := p.current().Span
+		if tokenCount == 2 {
+			operatorSpan = operatorSpan.Merge(p.peek(1).Span)
+		}
+		if precedence == precedenceComparison {
+			if seenComparison {
+				p.fail(operatorSpan, "chained comparisons are not supported; use 'and' or parentheses")
+				return nil
+			}
+			seenComparison = true
+		}
+		p.countNode(operatorSpan)
 		for range tokenCount {
 			p.advance()
 		}
