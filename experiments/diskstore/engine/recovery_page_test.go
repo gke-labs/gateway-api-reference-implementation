@@ -51,8 +51,30 @@ func TestRecoveryPage_TearPageWriteAtByteBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
+	dbID := store.dbID
 	if err := store.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
+	}
+
+	// Seed a durable WAL record at the highest recoveryStartLSN (25) tested below
+	// so local WAL recovery's maxWAL_LSN >= recoveryStartLSN invariant is satisfied.
+	seedWAL, err := OpenWAL(memFS, filepath.Join(dir, "wal"), dbID, 0, WALOptions{})
+	if err != nil {
+		t.Fatalf("OpenWAL failed: %v", err)
+	}
+	if err := seedWAL.Append(Record{
+		Type:    RecordTypePut,
+		LSN:     25,
+		Key:     qualifyKey("t", "k"),
+		Payload: []byte{byte(CodecNone), 'v'},
+	}); err != nil {
+		t.Fatalf("seedWAL.Append failed: %v", err)
+	}
+	if err := seedWAL.Sync(); err != nil {
+		t.Fatalf("seedWAL.Sync failed: %v", err)
+	}
+	if err := seedWAL.Close(); err != nil {
+		t.Fatalf("seedWAL.Close failed: %v", err)
 	}
 
 	// Verify initial store created has page 0 active with recoveryStartLSN 0 and counter 1.

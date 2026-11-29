@@ -661,15 +661,31 @@ func (w *WAL) BytesWritten() int64 {
 	return w.bytesWritten.Load()
 }
 
-// Append appends a record to the WAL.
+// ValidateAppend rejects caller-assigned LSNs because the local WAL assigns LSNs itself.
+func (w *WAL) ValidateAppend(_ uint64, callerAssigned bool) error {
+	if callerAssigned {
+		return ErrLocalWALMode
+	}
+	return nil
+}
+
+// Append appends a record to the WAL, accepting an explicit non-zero LSN if provided.
 // No fsync is performed on commit.
 func (w *WAL) Append(r Record) error {
-	_, err := w.AppendRecord(&r)
+	_, err := w.appendRecord(&r)
 	return err
 }
 
-// AppendRecord appends a record to the WAL, assigning LSN under WAL lock if LSN == 0.
+// AppendRecord appends a record to the WAL, assigning the next monotonic LSN under the WAL lock.
+// Caller-assigned non-zero LSNs are rejected with ErrLocalWALMode.
 func (w *WAL) AppendRecord(r *Record) (uint64, error) {
+	if err := w.ValidateAppend(r.LSN, r.LSN != 0); err != nil {
+		return 0, err
+	}
+	return w.appendRecord(r)
+}
+
+func (w *WAL) appendRecord(r *Record) (uint64, error) {
 	w.appendMu.Lock()
 	defer w.appendMu.Unlock()
 
@@ -907,6 +923,56 @@ func (w *WAL) NewIterator(startLSN uint64, startPosition *LogPosition) (LogItera
 }
 
 var _ Log = (*WAL)(nil)
+
+type localWALOpener struct {
+	maxSegmentSize int64
+	clock          Clock
+	quarantine     QuarantineOptions
+	encryptionKey  EncryptionKey
+}
+
+var _ logOpener = (*localWALOpener)(nil)
+
+func (o *localWALOpener) ValidateOptions() error {
+	if o.maxSegmentSize < 0 {
+		return fmt.Errorf("%w: max segment size cannot be negative (%d)", ErrWALSegmentSizeTooSmall, o.maxSegmentSize)
+	}
+	if o.maxSegmentSize > 0 && o.maxSegmentSize < int64(WALBlockSize) {
+		return fmt.Errorf("%w: max segment size must be at least %d bytes, got %d", ErrWALSegmentSizeTooSmall, WALBlockSize, o.maxSegmentSize)
+	}
+	return nil
+}
+
+func (o *localWALOpener) ValidateReopen(bool) error { return nil }
+
+func (o *localWALOpener) PrepareRecovery(fs FS, storeDir string) error {
+	return syncWALDir(fs, filepath.Join(storeDir, "wal"))
+}
+
+func (o *localWALOpener) VerifyRecovery(fs FS, storeDir string, dbID [16]byte, redoStartLSN, maxHeapLSN, recoveryStartLSN uint64) (logRecoveryState, error) {
+	requiredLSN := max(maxHeapLSN, recoveryStartLSN)
+	maxWAL_LSN, redoStartPosition, err := scanLocalWAL(fs, filepath.Join(storeDir, "wal"), dbID, redoStartLSN, requiredLSN, o.encryptionKey)
+	if err != nil {
+		return logRecoveryState{}, err
+	}
+	return logRecoveryState{
+		maxLSN:            maxWAL_LSN,
+		redoStartPosition: redoStartPosition,
+	}, nil
+}
+
+func (o *localWALOpener) Open(s *Engine, initialLSN uint64) (Log, error) {
+	walDir := filepath.Join(s.dir, "wal")
+	walQuarantine := o.quarantine
+	walQuarantine.Dir = filepath.Join(walDir, "lost+found")
+	return OpenWAL(s.fs, walDir, s.dbID, initialLSN, WALOptions{
+		MaxSegmentSize: o.maxSegmentSize,
+		OnFailure:      s.setFailed,
+		Clock:          o.clock,
+		Quarantine:     walQuarantine,
+		EncryptionKey:  o.encryptionKey,
+	})
+}
 
 // WALIteratorOptions configures WAL iteration.
 type WALIteratorOptions struct {

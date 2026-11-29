@@ -15,6 +15,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -171,8 +172,8 @@ func (c *Checkpointer) Checkpoint() error {
 	}
 
 	if c.wal != nil {
-		// 5. Fsync WAL
-		if err := c.wal.Sync(); err != nil {
+		// 5. Fsync WAL (no-op when log durability is managed externally)
+		if err := c.wal.Sync(); err != nil && !errors.Is(err, ErrExternalLogMode) {
 			return fmt.Errorf("checkpoint failed to fsync WAL: %w", err)
 		}
 

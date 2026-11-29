@@ -234,36 +234,106 @@ type RecoveryOptions struct {
 	ExternalLog bool
 }
 
+// syncWALDir fsyncs every existing WAL segment file and walDir before trusting them during recovery.
+func syncWALDir(fs FS, walDir string) error {
+	entries, err := fs.ReadDir(walDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to read WAL directory: %w", err)
+	}
+	if err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".wal") {
+				segPath := filepath.Join(walDir, entry.Name())
+				f, openErr := fs.Open(segPath)
+				if openErr != nil {
+					return fmt.Errorf("failed to open WAL segment %s for fsync: %w", entry.Name(), openErr)
+				}
+				syncErr := f.Sync()
+				closeErr := f.Close()
+				if err := errors.Join(syncErr, closeErr); err != nil {
+					return fmt.Errorf("failed to fsync WAL segment %s: %w", entry.Name(), err)
+				}
+			}
+		}
+		if err := fs.SyncDir(walDir); err != nil {
+			return fmt.Errorf("failed to fsync WAL directory: %w", err)
+		}
+	}
+	return nil
+}
+
+// scanLocalWAL scans local WAL segments to determine maxWAL_LSN and the redoStartPosition
+// of the first record at or after redoStartLSN, verifying the write-ahead rule against requiredLSN.
+func scanLocalWAL(fs FS, walDir string, dbID [16]byte, redoStartLSN, requiredLSN uint64, encryptionKey EncryptionKey) (uint64, *LogPosition, error) {
+	var maxWAL_LSN uint64
+	var redoStartPosition *LogPosition
+
+	walScanIterator, err := NewWALIterator(fs, walDir, dbID, 1, WALIteratorOptions{
+		EncryptionKey: encryptionKey,
+	})
+	if err != nil {
+		return 0, nil, fmt.Errorf("failed to create WAL scan iterator: %w", err)
+	}
+	for {
+		record, err := walScanIterator.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return 0, nil, errors.Join(fmt.Errorf("error during WAL scan: %w", err), walScanIterator.Close())
+		}
+		if redoStartPosition == nil && record.LSN >= redoStartLSN {
+			position := walScanIterator.lastRecordPosition
+			redoStartPosition = &position
+		}
+		if record.LSN > maxWAL_LSN {
+			maxWAL_LSN = record.LSN
+		}
+	}
+	if closeErr := walScanIterator.Close(); closeErr != nil {
+		return 0, nil, fmt.Errorf("failed to close WAL scan iterator: %w", closeErr)
+	}
+
+	// Under the write-ahead rule, a heap page or meta.db recovery start with LSN L
+	// can only be on disk if the WAL was fsynced through L. If WAL replay ends below
+	// requiredLSN = max(maxHeapLSN, recoveryStartLSN), records that the engine
+	// acknowledged are missing, which indicates provable corruption rather than an
+	// unacknowledged torn tail.
+	if maxWAL_LSN < requiredLSN {
+		return 0, nil, fmt.Errorf("%w: WAL replay ended at LSN %d below required store LSN %d", ErrCorruptWAL, maxWAL_LSN, requiredLSN)
+	}
+	return maxWAL_LSN, redoStartPosition, nil
+}
+
 // Recover scans the heap file, filters out foreign and torn copies, finds the WAL redo start LSN,
 // and rebuilds the in-memory indexes and allocator state.
 func Recover(fs FS, heapFile File, storeDir string, walDir string, dbID [16]byte, options RecoveryOptions) (*RecoveryResult, error) {
 	if !options.ExternalLog {
 		// Item 10: Fsync every existing WAL segment and walDir before trusting them
-		entries, err := fs.ReadDir(walDir)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("failed to read WAL directory: %w", err)
-		}
-		if err == nil {
-			for _, entry := range entries {
-				if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".wal") {
-					segPath := filepath.Join(walDir, entry.Name())
-					f, openErr := fs.Open(segPath)
-					if openErr != nil {
-						return nil, fmt.Errorf("failed to open WAL segment %s for fsync: %w", entry.Name(), openErr)
-					}
-					syncErr := f.Sync()
-					closeErr := f.Close()
-					if err := errors.Join(syncErr, closeErr); err != nil {
-						return nil, fmt.Errorf("failed to fsync WAL segment %s: %w", entry.Name(), err)
-					}
-				}
-			}
-			if err := fs.SyncDir(walDir); err != nil {
-				return nil, fmt.Errorf("failed to fsync WAL directory: %w", err)
-			}
+		if err := syncWALDir(fs, walDir); err != nil {
+			return nil, err
 		}
 	}
 
+	result, err := recoverHeap(heapFile, dbID, options)
+	if err != nil {
+		return nil, err
+	}
+	if options.ExternalLog {
+		return result, nil
+	}
+
+	requiredLSN := max(result.MaxHeapLSN, options.RecoveryStartLSN)
+	maxWAL_LSN, redoStartPosition, err := scanLocalWAL(fs, walDir, dbID, result.RedoStartLSN, requiredLSN, options.EncryptionKey)
+	if err != nil {
+		return nil, err
+	}
+	result.MaxLSN = maxWAL_LSN
+	result.RedoStartPosition = redoStartPosition
+	return result, nil
+}
+
+func recoverHeap(heapFile File, dbID [16]byte, options RecoveryOptions) (*RecoveryResult, error) {
 	// Fsync heap file before recovery
 	if err := heapFile.Sync(); err != nil {
 		return nil, fmt.Errorf("failed to fsync heap file before recovery: %w", err)
@@ -542,61 +612,10 @@ func Recover(fs FS, heapFile File, storeDir string, walDir string, dbID [16]byte
 		}
 	}
 
-	// Step 4: Scan WAL to find maxWAL_LSN and verify the write-ahead rule.
 	// Recovery takes its start LSN from meta.db only; it does not read checkpoint records.
 	redoStartLSN := options.RecoveryStartLSN
 	if redoStartLSN == 0 {
 		redoStartLSN = 1
-	}
-	if options.ExternalLog {
-		return &RecoveryResult{
-			DBID:              dbID,
-			PageDescs:         pageDescs,
-			Buddy:             buddy,
-			KeyIndex:          keyIndex,
-			EmptyLogicalPages: emptyPages,
-			SupersededPages:   supersededPages,
-			MaxHeapLSN:        maxHeapLSN,
-			NextLogicalPage:   maxRecoveredLogicalPage + 1,
-			RedoStartLSN:      redoStartLSN,
-		}, nil
-	}
-
-	var maxWAL_LSN uint64
-	var redoStartPosition *LogPosition
-
-	walScanIterator, err := NewWALIterator(fs, walDir, dbID, 1, WALIteratorOptions{
-		EncryptionKey: options.EncryptionKey,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to create WAL scan iterator: %w", err)
-	}
-	for {
-		rec, err := walScanIterator.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("error during WAL scan: %w", err)
-		}
-		if redoStartPosition == nil && rec.LSN >= redoStartLSN {
-			position := walScanIterator.lastRecordPosition
-			redoStartPosition = &position
-		}
-		if rec.LSN > maxWAL_LSN {
-			maxWAL_LSN = rec.LSN
-		}
-	}
-	if closeErr := walScanIterator.Close(); closeErr != nil {
-		return nil, fmt.Errorf("failed to close WAL scan iterator: %w", closeErr)
-	}
-
-	// Under the write-ahead rule, a heap page with LSN L can only be on disk
-	// if the WAL was fsynced through L. If WAL replay ends below the highest
-	// page LSN found in the heap, records that the engine acknowledged are
-	// missing, which indicates provable corruption rather than an unacknowledged torn tail.
-	if maxWAL_LSN < maxHeapLSN {
-		return nil, fmt.Errorf("%w: WAL replay ended at LSN %d below highest heap page LSN %d", ErrCorruptWAL, maxWAL_LSN, maxHeapLSN)
 	}
 
 	return &RecoveryResult{
@@ -606,28 +625,25 @@ func Recover(fs FS, heapFile File, storeDir string, walDir string, dbID [16]byte
 		KeyIndex:          keyIndex,
 		EmptyLogicalPages: emptyPages,
 		SupersededPages:   supersededPages,
-		MaxLSN:            maxWAL_LSN,
 		MaxHeapLSN:        maxHeapLSN,
 		NextLogicalPage:   maxRecoveredLogicalPage + 1,
 		RedoStartLSN:      redoStartLSN,
-		RedoStartPosition: redoStartPosition,
 	}, nil
 }
 
-// replay replays records from iterator starting at startLSN through the write path
-// apply functions and returns the highest LSN observed.
+// replay replays normalized engine records from iterator starting at startLSN through
+// the write path apply functions and returns the highest LSN observed.
 // Replay holds writerMu throughout, and appends nothing to the log.
 //
 // Invariants:
+//   - Replay skips records with LSN < startLSN while still tracking the highest LSN
+//     observed so callers can verify tail coverage.
 //   - Replay skips a record when the page that holds the key carries that LSN or a newer one,
 //     because a page image at LSN L holds every record up to L that touched it, and a record
 //     that replay applies again leaves the key with the same value.
 //   - When recovery finds a key on more than one page, replay clears the older copy at the
 //     first record for that key whose LSN is above the older page's LSN, even when the key's
 //     current page is up to date.
-//   - In external-log mode, replay enforces strictly increasing non-zero LSNs, skips records
-//     with LSN < startLSN, rejects RecordTypePutPointer and unsupported record types, qualifies
-//     (Table, Key), and compresses uncompressed payloads.
 //   - When a RecordTypePut exceeds multi-block capacity and the current page does not already
 //     cover the record's LSN, replay writes the oversize file through Engine.prepareOversizeFile
 //     and unregisters the in-flight entry immediately.
@@ -655,23 +671,11 @@ func (s *Engine) replay(iterator LogIterator, startLSN uint64, superseded map[st
 			return lastLSN, errors.Join(fmt.Errorf("error during redo replay: %w", err), iterator.Close())
 		}
 
-		if s.externalLog != nil {
-			if rec.LSN == 0 || rec.LSN <= lastLSN {
-				return lastLSN, errors.Join(fmt.Errorf("%w: non-monotonic external log LSN %d after %d", ErrCorruptStore, rec.LSN, lastLSN), iterator.Close())
-			}
+		if rec.LSN > lastLSN {
 			lastLSN = rec.LSN
-			if rec.LSN < startLSN {
-				continue
-			}
-			if rec.Type != RecordTypePut && rec.Type != RecordTypeDelete {
-				return lastLSN, errors.Join(fmt.Errorf("%w: unsupported external record type %d at LSN %d", ErrCorruptStore, rec.Type, rec.LSN), iterator.Close())
-			}
-			rec.Key = qualifyKey(rec.Table, rec.Key)
-			if rec.Type == RecordTypePut && len(rec.Key) > 65535 {
-				return lastLSN, errors.Join(ErrObjectOversize, iterator.Close())
-			}
-		} else if rec.LSN > lastLSN {
-			lastLSN = rec.LSN
+		}
+		if rec.LSN < startLSN {
+			continue
 		}
 
 		s.keyMu.RLock()
@@ -722,13 +726,6 @@ func (s *Engine) replay(iterator LogIterator, startLSN uint64, superseded map[st
 		case RecordTypePut, RecordTypePutPointer:
 			isOversize := rec.Type == RecordTypePutPointer
 			payload := rec.Payload
-			if s.externalLog != nil {
-				storedPayload, err := s.compress(rec.Payload)
-				if err != nil {
-					return lastLSN, errors.Join(err, iterator.Close())
-				}
-				payload = storedPayload
-			}
 			if !isOversize && !fitsInMultiBlockPage(len(rec.Key), len(payload)) {
 				fileName, pointerPayload, registered, err := s.prepareOversizeFile(rec.Key, payload)
 				if err != nil {
@@ -761,10 +758,16 @@ func (s *Engine) replay(iterator LogIterator, startLSN uint64, superseded map[st
 }
 
 // replayLog builds a LogIterator from s.wal starting at redoStartLSN and passes it to replay.
-func (s *Engine) replayLog(redoStartLSN uint64, redoStartPosition *LogPosition, superseded map[string][]KeyIndexEntry) (uint64, error) {
+// When s.wal does not configure a replay iterator (ErrExternalLogMode), replayLog returns
+// (0, false, nil) so cleanly closed stores skip replay without mode branching.
+func (s *Engine) replayLog(redoStartLSN uint64, redoStartPosition *LogPosition, superseded map[string][]KeyIndexEntry) (uint64, bool, error) {
 	redoIterator, err := s.wal.NewIterator(redoStartLSN, redoStartPosition)
 	if err != nil {
-		return 0, fmt.Errorf("failed to create redo iterator: %w", err)
+		if errors.Is(err, ErrExternalLogMode) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("failed to create redo iterator: %w", err)
 	}
-	return s.replay(redoIterator, redoStartLSN, superseded)
+	replayedMaxLSN, err := s.replay(redoIterator, redoStartLSN, superseded)
+	return replayedMaxLSN, true, err
 }

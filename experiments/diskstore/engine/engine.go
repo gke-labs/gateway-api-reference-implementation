@@ -296,13 +296,12 @@ type Engine struct {
 
 	quarantine QuarantineOptions
 
-	metaFile    File
-	heapFile    File
-	wal         Log
-	externalLog *externalLog
-	buddy       *BuddyAllocator
-	bp          *BlockPool
-	cp          *Checkpointer
+	metaFile File
+	heapFile File
+	wal      Log
+	buddy    *BuddyAllocator
+	bp       *BlockPool
+	cp       *Checkpointer
 
 	writerMu sync.RWMutex // Single writer: serializes Put, Delete; RLock for point-in-time Scan/List
 
@@ -675,14 +674,9 @@ func Open(opts ...Option) (_ *Engine, err error) {
 		return nil, fmt.Errorf("encryption key must be %d bytes, got %d", MasterKeySize, len(options.EncryptionKey))
 	}
 
-	if options.WALMaxSegmentSize < 0 {
-		return nil, fmt.Errorf("%w: max segment size cannot be negative (%d)", ErrWALSegmentSizeTooSmall, options.WALMaxSegmentSize)
-	}
-	if options.WALMaxSegmentSize > 0 && options.WALMaxSegmentSize < int64(WALBlockSize) {
-		return nil, fmt.Errorf("%w: max segment size must be at least %d bytes, got %d", ErrWALSegmentSizeTooSmall, WALBlockSize, options.WALMaxSegmentSize)
-	}
-	if options.ExternalLog != nil && options.ExternalLog.DurableLSN == nil {
-		return nil, errors.New("external log DurableLSN callback is required")
+	logOpener := newLogOpener(options)
+	if err := logOpener.ValidateOptions(); err != nil {
+		return nil, err
 	}
 
 	dir := options.Dir
@@ -870,8 +864,10 @@ func Open(opts ...Option) (_ *Engine, err error) {
 		return nil, fmt.Errorf("database does not exist: %w", os.ErrNotExist)
 	}
 
-	if !isNewStore && options.ExternalLog != nil && !closedCleanly && options.ExternalLog.OpenReplay == nil {
-		return nil, errors.New("external log OpenReplay callback is required to reopen after an unclean shutdown")
+	if !isNewStore {
+		if err := logOpener.ValidateReopen(closedCleanly); err != nil {
+			return nil, err
+		}
 	}
 
 	if options.Create || wiped {
@@ -998,9 +994,6 @@ func Open(opts ...Option) (_ *Engine, err error) {
 		nextLogicalPage:  1,
 	}
 
-	walQuarantine := s.quarantine
-	walQuarantine.Dir = filepath.Join(walDir, "lost+found")
-
 	if faultFS, ok := options.FS.(*FaultFS); ok && len(options.EncryptionKey) > 0 {
 		faultFS.SetEncryptionKey(options.EncryptionKey)
 	}
@@ -1016,23 +1009,12 @@ func Open(opts ...Option) (_ *Engine, err error) {
 	}
 
 	if isNewStore {
-		if options.ExternalLog != nil {
-			s.externalLog = newExternalLog(*options.ExternalLog, s.Position)
-			s.wal = s.externalLog
-		} else {
-			wal, err := OpenWAL(options.FS, walDir, dbID, 0, WALOptions{
-				MaxSegmentSize: options.WALMaxSegmentSize,
-				OnFailure:      s.setFailed,
-				Clock:          options.Clock,
-				Quarantine:     walQuarantine,
-				EncryptionKey:  options.EncryptionKey,
-			})
-			if err != nil {
-				closeErr := heapFile.Close()
-				return nil, errors.Join(fmt.Errorf("failed to open WAL: %w", err), closeErr)
-			}
-			s.wal = wal
+		log, err := logOpener.Open(s, 0)
+		if err != nil {
+			closeErr := heapFile.Close()
+			return nil, errors.Join(fmt.Errorf("failed to open log: %w", err), closeErr)
 		}
+		s.wal = log
 		s.buddy = NewBuddyAllocator(512)
 		s.bp = NewBlockPool(heapFile, s.wal, s.buddy, dbID, BlockPoolOptions{
 			NumPoolBlocks: options.NumPoolBlocks,
@@ -1040,39 +1022,35 @@ func Open(opts ...Option) (_ *Engine, err error) {
 		})
 		s.cp = NewCheckpointer(s.bp, heapFile, s.wal, s.metaFile, 0, 1)
 	} else {
-		// Existing store: perform recovery scan and replay when using a local WAL.
-		recoveryRes, err := Recover(options.FS, heapFile, dir, walDir, dbID, RecoveryOptions{
+		// Existing store: prepare log, scan heap, and verify log coverage before
+		// removing the clean shutdown marker or modifying store state.
+		if err := logOpener.PrepareRecovery(options.FS, dir); err != nil {
+			closeErr := heapFile.Close()
+			return nil, errors.Join(fmt.Errorf("recovery failed: %w", err), closeErr)
+		}
+		recoveryRes, err := recoverHeap(heapFile, dbID, RecoveryOptions{
 			Quarantine:       options.Quarantine,
 			HeapCipher:       heapCipher,
 			ClosedCleanly:    closedCleanly,
 			EncryptionKey:    options.EncryptionKey,
 			RecoveryStartLSN: recoveryStartLSN,
-			ExternalLog:      options.ExternalLog != nil,
 		})
 		if err != nil {
 			closeErr := heapFile.Close()
 			return nil, errors.Join(fmt.Errorf("recovery failed: %w", err), closeErr)
 		}
-
-		if options.ExternalLog != nil {
-			// Invariant: Open verifies that the external log's durable watermark covers
-			// both MaxHeapLSN and meta.db's recoveryStartLSN before removing the clean
-			// marker or accepting writes, so a store never runs ahead of durable history.
-			requiredLSN := max(recoveryRes.MaxHeapLSN, recoveryStartLSN)
-			durableLSN := options.ExternalLog.DurableLSN()
-			if durableLSN < requiredLSN {
-				closeErr := heapFile.Close()
-				return nil, errors.Join(
-					fmt.Errorf("%w: external log durable LSN %d lags behind store LSN %d", ErrCorruptStore, durableLSN, requiredLSN),
-					closeErr,
-				)
-			}
+		logState, err := logOpener.VerifyRecovery(options.FS, dir, dbID, recoveryRes.RedoStartLSN, recoveryRes.MaxHeapLSN, recoveryStartLSN)
+		if err != nil {
+			closeErr := heapFile.Close()
+			return nil, errors.Join(fmt.Errorf("recovery failed: %w", err), closeErr)
 		}
+		recoveryRes.MaxLSN = logState.maxLSN
+		recoveryRes.RedoStartPosition = logState.redoStartPosition
 
 		if closedCleanly {
 			// Remove the clean shutdown marker and sync the directory after the heap scan has
 			// verified block integrity without finding damage, and before Open writes anything
-			// to the heap or replays the WAL, so that a crash during Open cannot leave the marker
+			// to the heap or replays the log, so that a crash during Open cannot leave the marker
 			// alongside a block that Open itself tore.
 			if err := options.FS.Remove(cleanMarkerPath); err != nil && !os.IsNotExist(err) && !errors.Is(err, os.ErrNotExist) {
 				closeErr := heapFile.Close()
@@ -1092,24 +1070,12 @@ func Open(opts ...Option) (_ *Engine, err error) {
 			s.nextLogicalPage = 1
 		}
 
-		if options.ExternalLog != nil {
-			s.externalLog = newExternalLog(*options.ExternalLog, s.Position)
-			s.wal = s.externalLog
-		} else {
-			// Item 1: LSNs continue from recovered maximum, new segment starts at maxLSN + 1
-			wal, err := OpenWAL(options.FS, walDir, dbID, recoveryRes.MaxLSN, WALOptions{
-				MaxSegmentSize: options.WALMaxSegmentSize,
-				OnFailure:      s.setFailed,
-				Clock:          options.Clock,
-				Quarantine:     walQuarantine,
-				EncryptionKey:  options.EncryptionKey,
-			})
-			if err != nil {
-				closeErr := heapFile.Close()
-				return nil, errors.Join(fmt.Errorf("failed to open WAL: %w", err), closeErr)
-			}
-			s.wal = wal
+		log, err := logOpener.Open(s, recoveryRes.MaxLSN)
+		if err != nil {
+			closeErr := heapFile.Close()
+			return nil, errors.Join(fmt.Errorf("failed to open log: %w", err), closeErr)
 		}
+		s.wal = log
 
 		s.bp = NewBlockPool(heapFile, s.wal, s.buddy, dbID, BlockPoolOptions{
 			NumPoolBlocks: options.NumPoolBlocks,
@@ -1119,37 +1085,26 @@ func Open(opts ...Option) (_ *Engine, err error) {
 		s.cp = NewCheckpointer(s.bp, heapFile, s.wal, s.metaFile, activePageIndex, pageCounter)
 		s.cp.recoveryStartLSN.Store(recoveryStartLSN)
 
-		shouldReplay := recoveryRes.RedoStartLSN <= recoveryRes.MaxLSN
-		if options.ExternalLog != nil {
-			shouldReplay = options.ExternalLog.OpenReplay != nil
+		replayedMaxLSN, didReplay, err := s.replayLog(recoveryRes.RedoStartLSN, recoveryRes.RedoStartPosition, recoveryRes.SupersededPages)
+		if err != nil {
+			closeErr := errors.Join(s.bp.Close(), s.wal.Close(), heapFile.Close())
+			return nil, errors.Join(fmt.Errorf("log replay failed: %w", err), closeErr)
 		}
-		var replayedMaxLSN uint64
-		if shouldReplay {
-			replayedMaxLSN, err = s.replayLog(recoveryRes.RedoStartLSN, recoveryRes.RedoStartPosition, recoveryRes.SupersededPages)
-			if err != nil {
-				closeErr := errors.Join(s.bp.Close(), s.wal.Close(), heapFile.Close())
-				return nil, errors.Join(fmt.Errorf("log replay failed: %w", err), closeErr)
-			}
+		requiredLSN := max(recoveryRes.MaxHeapLSN, recoveryStartLSN)
+		// Invariant: Open verifies that after an unclean shutdown, whenever the heap
+		// holds pages beyond meta.db's recoveryStartLSN, replay reaches at least
+		// MaxHeapLSN; whenever replay yields any record, it reaches requiredLSN.
+		// Cleanly closed stores and logs compacted at a checkpoint boundary
+		// (MaxHeapLSN <= recoveryStartLSN) may yield zero records.
+		if didReplay && ((!closedCleanly && recoveryRes.MaxHeapLSN > recoveryStartLSN && replayedMaxLSN < recoveryRes.MaxHeapLSN) ||
+			(replayedMaxLSN > 0 && replayedMaxLSN < requiredLSN)) {
+			closeErr := errors.Join(s.bp.Close(), s.wal.Close(), heapFile.Close())
+			return nil, errors.Join(
+				fmt.Errorf("%w: log replay ended at LSN %d below required store LSN %d", ErrCorruptStore, replayedMaxLSN, requiredLSN),
+				closeErr,
+			)
 		}
-		if options.ExternalLog != nil {
-			requiredLSN := max(recoveryRes.MaxHeapLSN, recoveryStartLSN)
-			// Invariant: Open verifies that after an unclean shutdown, whenever the heap
-			// holds pages beyond meta.db's recoveryStartLSN, external replay reaches at
-			// least MaxHeapLSN; whenever replay yields any record, it reaches requiredLSN.
-			// Cleanly closed stores and logs compacted at a checkpoint boundary
-			// (MaxHeapLSN <= recoveryStartLSN) may yield zero records.
-			if shouldReplay && ((!closedCleanly && recoveryRes.MaxHeapLSN > recoveryStartLSN && replayedMaxLSN < recoveryRes.MaxHeapLSN) ||
-				(replayedMaxLSN > 0 && replayedMaxLSN < requiredLSN)) {
-				closeErr := errors.Join(s.bp.Close(), s.wal.Close(), heapFile.Close())
-				return nil, errors.Join(
-					fmt.Errorf("%w: external log replay ended at LSN %d below required store LSN %d", ErrCorruptStore, replayedMaxLSN, requiredLSN),
-					closeErr,
-				)
-			}
-			s.recordAppliedLSN(max(requiredLSN, replayedMaxLSN))
-		} else {
-			s.recordAppliedLSN(max(recoveryRes.MaxLSN, recoveryStartLSN))
-		}
+		s.recordAppliedLSN(max(s.wal.MaxLSN(), requiredLSN, replayedMaxLSN))
 
 		// Track empty logical pages recovered from disk only after WAL replay completes,
 		// so replayed historical mutations never reuse an empty page whose durable copy
@@ -1719,18 +1674,18 @@ func (s *Engine) applyPutLocked(qKey string, payload []byte, lsn uint64, isOvers
 }
 
 // removeSupersededOversizeLocked unlinks an old oversize file once the superseding LSN is durable.
-// In external-log mode, it unlinks immediately only when DurableLSN is already at or past lsn,
-// and otherwise leaves the file for quarantine so crash recovery keeps the previous version.
+// When the log is not yet durable through lsn, it calls Log.Sync; logs whose durability is
+// driven externally return ErrExternalLogMode and leave the file for quarantine so crash recovery
+// keeps the previous version.
 func (s *Engine) removeSupersededOversizeLocked(fileName string, lsn uint64) error {
 	if fileName == "" || s.isInFlight(fileName) {
 		return nil
 	}
-	if s.externalLog != nil {
-		if s.externalLog.DurableLSN() < lsn {
-			return nil
-		}
-	} else {
-		if err := s.wal.SyncThrough(lsn); err != nil {
+	if s.wal.DurableLSN() < lsn {
+		if err := s.wal.Sync(); err != nil {
+			if errors.Is(err, ErrExternalLogMode) {
+				return nil
+			}
 			return err
 		}
 	}
@@ -1742,10 +1697,7 @@ func (s *Engine) Put(tableName, key string, payload []byte) error {
 	if s.isFailed() {
 		return s.failErr()
 	}
-	if s.externalLog != nil {
-		return ErrExternalLogMode
-	}
-	return s.put(tableName, key, payload, 0)
+	return s.put(tableName, key, payload, false, 0)
 }
 
 // ApplyPut writes an object at caller-supplied external log position lsn.
@@ -1753,13 +1705,7 @@ func (s *Engine) ApplyPut(tableName, key string, payload []byte, lsn uint64) err
 	if s.isFailed() {
 		return s.failErr()
 	}
-	if s.externalLog == nil {
-		return ErrLocalWALMode
-	}
-	if lsn == 0 || lsn <= s.lastAppliedLSN.Load() {
-		return ErrNonMonotonicLSN
-	}
-	return s.put(tableName, key, payload, lsn)
+	return s.put(tableName, key, payload, true, lsn)
 }
 
 // prepareOversizeFile selects a file name, writes storedPayload to the oversize
@@ -1794,7 +1740,11 @@ func (s *Engine) prepareOversizeFile(qualifiedKey string, storedPayload []byte) 
 	return fileName, pointerPayload, registered, nil
 }
 
-func (s *Engine) put(tableName, key string, payload []byte, externalLSN uint64) error {
+func (s *Engine) put(tableName, key string, payload []byte, callerAssigned bool, externalLSN uint64) error {
+	if err := s.wal.ValidateAppend(externalLSN, callerAssigned); err != nil {
+		return err
+	}
+
 	qKey := qualifyKey(tableName, key)
 
 	// Validate key length: a key over 65535 bytes cannot fit in the 16-bit key length field.
@@ -1845,8 +1795,8 @@ func (s *Engine) put(tableName, key string, payload []byte, externalLSN uint64) 
 		if s.isFailed() {
 			return s.failErr()
 		}
-		if s.externalLog != nil && externalLSN <= s.lastAppliedLSN.Load() {
-			return ErrNonMonotonicLSN
+		if err := s.wal.ValidateAppend(externalLSN, callerAssigned); err != nil {
+			return err
 		}
 
 		s.keyMu.RLock()
@@ -1868,6 +1818,7 @@ func (s *Engine) put(tableName, key string, payload []byte, externalLSN uint64) 
 
 		rec = Record{
 			Type:    RecordTypePutPointer,
+			LSN:     externalLSN,
 			Key:     qKey,
 			Payload: pointerPayload,
 		}
@@ -1877,9 +1828,6 @@ func (s *Engine) put(tableName, key string, payload []byte, externalLSN uint64) 
 
 		if s.isFailed() {
 			return s.failErr()
-		}
-		if s.externalLog != nil && externalLSN <= s.lastAppliedLSN.Load() {
-			return ErrNonMonotonicLSN
 		}
 
 		s.keyMu.RLock()
@@ -1892,19 +1840,19 @@ func (s *Engine) put(tableName, key string, payload []byte, externalLSN uint64) 
 
 		rec = Record{
 			Type:    RecordTypePut,
+			LSN:     externalLSN,
 			Key:     qKey,
 			Payload: toStore,
 		}
 	}
 
-	lsn := externalLSN
-	if s.externalLog == nil {
-		var appendErr error
-		lsn, appendErr = s.wal.AppendRecord(&rec)
-		if appendErr != nil {
-			s.setFailed(appendErr)
-			return s.failErr()
+	lsn, appendErr := s.wal.AppendRecord(&rec)
+	if appendErr != nil {
+		if errors.Is(appendErr, ErrNonMonotonicLSN) || errors.Is(appendErr, ErrExternalLogMode) || errors.Is(appendErr, ErrLocalWALMode) {
+			return appendErr
 		}
+		s.setFailed(appendErr)
+		return s.failErr()
 	}
 
 	if err := s.applyPutLocked(qKey, rec.Payload, lsn, isOversize); err != nil {
@@ -2257,10 +2205,7 @@ func (s *Engine) Delete(tableName, key string) error {
 	if s.isFailed() {
 		return s.failErr()
 	}
-	if s.externalLog != nil {
-		return ErrExternalLogMode
-	}
-	return s.delete(tableName, key, 0)
+	return s.delete(tableName, key, false, 0)
 }
 
 // ApplyDelete removes an object at caller-supplied external log position lsn.
@@ -2268,24 +2213,18 @@ func (s *Engine) ApplyDelete(tableName, key string, lsn uint64) error {
 	if s.isFailed() {
 		return s.failErr()
 	}
-	if s.externalLog == nil {
-		return ErrLocalWALMode
-	}
-	if lsn == 0 {
-		return ErrNonMonotonicLSN
-	}
-	return s.delete(tableName, key, lsn)
+	return s.delete(tableName, key, true, lsn)
 }
 
-func (s *Engine) delete(tableName, key string, externalLSN uint64) error {
+func (s *Engine) delete(tableName, key string, callerAssigned bool, externalLSN uint64) error {
 	s.writerMu.Lock()
 	defer s.writerMu.Unlock()
 
 	if s.isFailed() {
 		return s.failErr()
 	}
-	if s.externalLog != nil && externalLSN <= s.lastAppliedLSN.Load() {
-		return ErrNonMonotonicLSN
+	if err := s.wal.ValidateAppend(externalLSN, callerAssigned); err != nil {
+		return err
 	}
 
 	qKey := qualifyKey(tableName, key)
@@ -2293,22 +2232,22 @@ func (s *Engine) delete(tableName, key string, externalLSN uint64) error {
 	s.keyMu.RLock()
 	entry, exists := s.keyIndex[qKey]
 	s.keyMu.RUnlock()
-	if !exists && s.externalLog == nil {
+	if !exists && !callerAssigned {
 		return nil
 	}
 
-	lsn := externalLSN
-	if s.externalLog == nil {
-		rec := Record{
-			Type: RecordTypeDelete,
-			Key:  qKey,
+	rec := Record{
+		Type: RecordTypeDelete,
+		LSN:  externalLSN,
+		Key:  qKey,
+	}
+	lsn, err := s.wal.AppendRecord(&rec)
+	if err != nil {
+		if errors.Is(err, ErrNonMonotonicLSN) || errors.Is(err, ErrExternalLogMode) || errors.Is(err, ErrLocalWALMode) {
+			return err
 		}
-		var err error
-		lsn, err = s.wal.AppendRecord(&rec)
-		if err != nil {
-			s.setFailed(err)
-			return s.failErr()
-		}
+		s.setFailed(err)
+		return s.failErr()
 	}
 
 	if err := s.applyDeleteLocked(qKey, lsn); err != nil {
@@ -2420,10 +2359,10 @@ func (s *Engine) Sync() error {
 	if s.isFailed() {
 		return s.failErr()
 	}
-	if s.externalLog != nil {
-		return ErrExternalLogMode
-	}
 	if err := s.wal.Sync(); err != nil {
+		if errors.Is(err, ErrExternalLogMode) {
+			return err
+		}
 		s.setFailed(err)
 		return s.failErr()
 	}
