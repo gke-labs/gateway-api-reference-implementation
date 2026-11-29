@@ -280,26 +280,26 @@ func (s *State) GatewayCRDBundleVersion() *string {
 
 // SetExtProcService records or updates the ext-proc-service annotation value for a CRD GroupKind
 // and schedules state recomputation if the value changed.
-func (s *State) SetExtProcService(gk schema.GroupKind, service string) {
+func (s *State) SetExtProcService(groupKind schema.GroupKind, service string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if existing, ok := s.extProcServices[gk]; ok && existing == service {
+	if existing, ok := s.extProcServices[groupKind]; ok && existing == service {
 		return
 	}
-	s.extProcServices[gk] = service
+	s.extProcServices[groupKind] = service
 	s.revision++
 	s.markDirtyLocked()
 }
 
 // DeleteExtProcService removes the ext-proc-service annotation entry for a CRD GroupKind
 // and schedules state recomputation if an entry existed.
-func (s *State) DeleteExtProcService(gk schema.GroupKind) {
+func (s *State) DeleteExtProcService(groupKind schema.GroupKind) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.extProcServices[gk]; !ok {
+	if _, ok := s.extProcServices[groupKind]; !ok {
 		return
 	}
-	delete(s.extProcServices, gk)
+	delete(s.extProcServices, groupKind)
 	s.revision++
 	s.markDirtyLocked()
 }

@@ -31,12 +31,13 @@ import (
 // InternalHTTPRoute represents a compiled HTTPRoute containing parsed rules, matches,
 // backends, resolved references, and surfaced validation conditions.
 type InternalHTTPRoute struct {
-	Route                 *gatewayv1.HTTPRoute
-	Rules                 []InternalRule
-	Hostnames             []string
-	ParentRefs            []gatewayv1.ParentReference
-	ValidationCondition   metav1.Condition
-	ResolvedRefsCondition metav1.Condition
+	Route                   *gatewayv1.HTTPRoute
+	Rules                   []InternalRule
+	Hostnames               []string
+	ParentRefs              []gatewayv1.ParentReference
+	ExtensionRefBackendRefs []gatewayv1.BackendObjectReference
+	ValidationCondition     metav1.Condition
+	ResolvedRefsCondition   metav1.Condition
 }
 
 type HTTPRouteState struct {
@@ -104,6 +105,7 @@ func CompileHTTPRouteWithExtProc(
 	}
 
 	var compiledRules []InternalRule
+	var extensionRefBackendRefs []gatewayv1.BackendObjectReference
 	seenRuleNames := make(map[gatewayv1.SectionName]bool)
 
 	for _, rule := range route.Spec.Rules {
@@ -136,7 +138,7 @@ func CompileHTTPRouteWithExtProc(
 		// 1. Process rule filters
 		var hasRequestRedirect bool
 		var hasExtensionRef bool
-		var pendingExtRefs []*gatewayv1.LocalObjectReference
+		var pendingExtensionRefs []*gatewayv1.LocalObjectReference
 
 		for _, filter := range rule.Filters {
 			switch filter.Type {
@@ -220,7 +222,7 @@ func CompileHTTPRouteWithExtProc(
 					routeErrors = append(routeErrors, recordRuleValidationError(&iRule, msg))
 					continue
 				}
-				pendingExtRefs = append(pendingExtRefs, filter.ExtensionRef)
+				pendingExtensionRefs = append(pendingExtensionRefs, filter.ExtensionRef)
 
 			default:
 				msg := fmt.Sprintf("unsupported filter type: %s", filter.Type)
@@ -229,30 +231,33 @@ func CompileHTTPRouteWithExtProc(
 		}
 
 		if hasExtensionRef && hasRequestRedirect {
-			incompatErr := &ConditionError{
+			incompatibleError := &ConditionError{
 				Type:    string(gatewayv1.RouteConditionAccepted),
 				Reason:  string(gatewayv1.RouteReasonIncompatibleFilters),
 				Message: "ExtensionRef filter cannot be combined with RequestRedirect filter in the same rule",
 			}
-			routeErrors = append(routeErrors, incompatErr)
-			recordRuleError(&iRule, incompatErr)
+			routeErrors = append(routeErrors, incompatibleError)
+			recordRuleError(&iRule, incompatibleError)
 		} else {
-			for _, extRef := range pendingExtRefs {
-				compiledExtRef, refErr := resolveExtensionRef(
+			for _, extensionRef := range pendingExtensionRefs {
+				compiledExtensionRef, targetBackendRef, refErr := resolveExtensionRef(
 					route,
 					rule.Name,
-					extRef,
+					extensionRef,
 					extProcServices,
 					services,
 					backendTLSPolicies,
 					configMaps,
 				)
+				if targetBackendRef != nil {
+					extensionRefBackendRefs = append(extensionRefBackendRefs, *targetBackendRef)
+				}
 				if refErr != nil {
 					routeErrors = append(routeErrors, refErr)
 					recordRuleError(&iRule, refErr)
-					break
+					continue
 				}
-				iRule.ExtensionRefs = append(iRule.ExtensionRefs, *compiledExtRef)
+				iRule.ExtensionRefs = append(iRule.ExtensionRefs, *compiledExtensionRef)
 			}
 		}
 
@@ -427,12 +432,13 @@ func CompileHTTPRouteWithExtProc(
 	applyNoPolicyTLSMessage(&resolvedRefsCondition, compiledRules)
 
 	return &InternalHTTPRoute{
-		Route:                 route,
-		Rules:                 compiledRules,
-		Hostnames:             hostnames,
-		ParentRefs:            route.Spec.ParentRefs,
-		ValidationCondition:   validationCondition,
-		ResolvedRefsCondition: resolvedRefsCondition,
+		Route:                   route,
+		Rules:                   compiledRules,
+		Hostnames:               hostnames,
+		ParentRefs:              route.Spec.ParentRefs,
+		ExtensionRefBackendRefs: extensionRefBackendRefs,
+		ValidationCondition:     validationCondition,
+		ResolvedRefsCondition:   resolvedRefsCondition,
 	}
 }
 

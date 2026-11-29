@@ -477,6 +477,23 @@ func TestCompileHTTPRoute_ExtensionRef_Section13Conditions(t *testing.T) {
 			wantResolved:       metav1.ConditionFalse,
 			wantResolvedReason: string(gatewayv1.BackendTLSPolicyReasonInvalidCACertificateRef),
 			wantRuleError500:   true,
+			checkCompiled: func(t *testing.T, compiled *CompiledModel, rule InternalRule) {
+				if len(rule.ExtensionRefs) != 0 {
+					t.Errorf("expected rule.ExtensionRefs to be cleared on invalid BackendTLSPolicy, got %d", len(rule.ExtensionRefs))
+				}
+				policy := compiled.BackendTLSPolicies.PolicyForService(extSvcKey, "grpc-tls")
+				if policy == nil {
+					t.Fatalf("expected BackendTLSPolicy for %v", extSvcKey)
+				}
+				policyStatus := ComputeDesiredBackendTLSPolicyStatus(policy, compiled, nil, controllerName)
+				if len(policyStatus.Ancestors) != 1 || string(policyStatus.Ancestors[0].AncestorRef.Name) != "test-gw" {
+					t.Fatalf("expected invalid BackendTLSPolicy to retain Gateway ancestor status for test-gw, got %+v", policyStatus.Ancestors)
+				}
+				resolvedCondition := findRouteCondition(policyStatus.Ancestors[0].Conditions, string(gatewayv1.BackendTLSPolicyConditionResolvedRefs))
+				if resolvedCondition == nil || resolvedCondition.Status != metav1.ConditionFalse || resolvedCondition.Reason != string(gatewayv1.BackendTLSPolicyReasonInvalidCACertificateRef) {
+					t.Errorf("expected policy ancestor ResolvedRefs=False (InvalidCACertificateRef), got %+v", resolvedCondition)
+				}
+			},
 		},
 		{
 			name: "row 6b: invalid BackendTLSPolicy (malformed CA PEM)",

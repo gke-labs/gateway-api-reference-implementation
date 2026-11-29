@@ -3536,16 +3536,7 @@ func collectBackendTLSPolicyRouteTargets(compiled *CompiledModel) []backendTLSPo
 			}
 		}
 		if cr.RouteState != nil && cr.RouteState.Internal != nil {
-			for _, rule := range cr.RouteState.Internal.Rules {
-				for _, extRef := range rule.ExtensionRefs {
-					backendRefs = append(backendRefs, gatewayv1.BackendObjectReference{
-						Kind:      Ptr(gatewayv1.Kind("Service")),
-						Namespace: Ptr(gatewayv1.Namespace(extRef.ServiceNamespace)),
-						Name:      gatewayv1.ObjectName(extRef.ServiceName),
-						Port:      Ptr(gatewayv1.PortNumber(extRef.Port)),
-					})
-				}
-			}
+			backendRefs = append(backendRefs, cr.RouteState.Internal.ExtensionRefBackendRefs...)
 		}
 		targets = append(targets, backendTLSPolicyRouteTarget{
 			namespace:        cr.HTTPRoute.Namespace,

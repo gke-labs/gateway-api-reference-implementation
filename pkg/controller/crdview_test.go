@@ -687,7 +687,7 @@ func TestCRDMetadataTransform_RetainsExtProcAnnotationAndStripsMetadata(t *testi
 			OwnerReferences: []metav1.OwnerReference{{Name: "owner"}},
 			ManagedFields:   []metav1.ManagedFieldsEntry{{Manager: "kubectl"}},
 			Annotations: map[string]string{
-				state.ExtProcServiceAnnotation:                    "redirect-system/k8s-redirect-extproc:9001",
+				state.ExtProcServiceAnnotation:                     "redirect-system/k8s-redirect-extproc:9001",
 				"kubectl.kubernetes.io/last-applied-configuration": `{"huge":"blob"}`,
 			},
 		},

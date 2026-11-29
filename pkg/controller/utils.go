@@ -138,14 +138,14 @@ func RegisterReconcilers(mgr ctrl.Manager, st *state.State, proxyServer *proxy.P
 			}
 			st.SetGatewayCRDBundleVersion(newBVPtr)
 		})
-		for gk, svc := range crdView.ExtProcServices() {
-			st.SetExtProcService(gk, svc)
+		for groupKind, service := range crdView.ExtProcServices() {
+			st.SetExtProcService(groupKind, service)
 		}
-		crdView.SetOnExtProcServiceChanged(func(gk schema.GroupKind, service string, present bool) {
+		crdView.SetOnExtProcServiceChanged(func(groupKind schema.GroupKind, service string, present bool) {
 			if present {
-				st.SetExtProcService(gk, service)
+				st.SetExtProcService(groupKind, service)
 			} else {
-				st.DeleteExtProcService(gk)
+				st.DeleteExtProcService(groupKind)
 			}
 		})
 		st.SetOnGatewaysUpdate(opts.OnGatewaysUpdate)
@@ -183,8 +183,8 @@ func RegisterReconcilers(mgr ctrl.Manager, st *state.State, proxyServer *proxy.P
 		return fmt.Errorf("error registering CRD informer: %w", err)
 	}
 	if st != nil {
-		if reg := crdView.Registration(); reg != nil {
-			st.AddRegistration(reg)
+		if registration := crdView.Registration(); registration != nil {
+			st.AddRegistration(registration)
 		}
 	}
 

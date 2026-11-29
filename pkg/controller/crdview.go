@@ -265,7 +265,7 @@ type CRDView struct {
 	snapshot                CRDSnapshot
 	mapper                  meta.RESTMapper
 	onBundleVersionChanged  func(newVersion string)
-	onExtProcServiceChanged func(gk schema.GroupKind, service string, present bool)
+	onExtProcServiceChanged func(groupKind schema.GroupKind, service string, present bool)
 	informers               []toolscache.SharedIndexInformer
 	registration            toolscache.ResourceEventHandlerRegistration
 	logger                  logr.Logger
@@ -352,7 +352,7 @@ func (v *CRDView) SetOnBundleVersionChanged(fn func(newVersion string)) {
 
 // SetOnExtProcServiceChanged sets a callback invoked whenever a CRD's ext-proc-service
 // annotation is added, updated, or removed.
-func (v *CRDView) SetOnExtProcServiceChanged(fn func(gk schema.GroupKind, service string, present bool)) {
+func (v *CRDView) SetOnExtProcServiceChanged(fn func(groupKind schema.GroupKind, service string, present bool)) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.onExtProcServiceChanged = fn
@@ -659,7 +659,7 @@ func (v *CRDView) resolveCRDGroupKind(crdName string) (schema.GroupKind, bool) {
 }
 
 func (v *CRDView) syncExtProcAnnotation(metaObj *metav1.PartialObjectMetadata) {
-	serviceVal, hasAnnotation := metaObj.Annotations[state.ExtProcServiceAnnotation]
+	serviceValue, hasAnnotation := metaObj.Annotations[state.ExtProcServiceAnnotation]
 	if !hasAnnotation {
 		v.deleteExtProcAnnotation(metaObj.Name)
 		return
@@ -668,22 +668,22 @@ func (v *CRDView) syncExtProcAnnotation(metaObj *metav1.PartialObjectMetadata) {
 	v.mu.Lock()
 	existing, exists := v.extProcByCRD[metaObj.Name]
 	if exists {
-		if existing.service == serviceVal {
+		if existing.service == serviceValue {
 			v.mu.Unlock()
 			return
 		}
-		existing.service = serviceVal
+		existing.service = serviceValue
 		v.extProcByCRD[metaObj.Name] = existing
-		cb := v.onExtProcServiceChanged
+		callback := v.onExtProcServiceChanged
 		v.mu.Unlock()
-		if cb != nil {
-			cb(existing.groupKind, serviceVal, true)
+		if callback != nil {
+			callback(existing.groupKind, serviceValue, true)
 		}
 		return
 	}
 	v.mu.Unlock()
 
-	gk, ok := v.resolveCRDGroupKind(metaObj.Name)
+	groupKind, ok := v.resolveCRDGroupKind(metaObj.Name)
 	if !ok {
 		v.mu.RLock()
 		logger := v.logger
@@ -693,19 +693,19 @@ func (v *CRDView) syncExtProcAnnotation(metaObj *metav1.PartialObjectMetadata) {
 	}
 
 	v.mu.Lock()
-	if prev, found := v.extProcByCRD[metaObj.Name]; found && prev.service == serviceVal && prev.groupKind == gk {
+	if previous, found := v.extProcByCRD[metaObj.Name]; found && previous.service == serviceValue && previous.groupKind == groupKind {
 		v.mu.Unlock()
 		return
 	}
 	v.extProcByCRD[metaObj.Name] = extProcCRDEntry{
-		groupKind: gk,
-		service:   serviceVal,
+		groupKind: groupKind,
+		service:   serviceValue,
 	}
-	cb := v.onExtProcServiceChanged
+	callback := v.onExtProcServiceChanged
 	v.mu.Unlock()
 
-	if cb != nil {
-		cb(gk, serviceVal, true)
+	if callback != nil {
+		callback(groupKind, serviceValue, true)
 	}
 }
 
@@ -717,11 +717,11 @@ func (v *CRDView) deleteExtProcAnnotation(crdName string) {
 		return
 	}
 	delete(v.extProcByCRD, crdName)
-	cb := v.onExtProcServiceChanged
+	callback := v.onExtProcServiceChanged
 	v.mu.Unlock()
 
-	if cb != nil {
-		cb(existing.groupKind, "", false)
+	if callback != nil {
+		callback(existing.groupKind, "", false)
 	}
 }
 

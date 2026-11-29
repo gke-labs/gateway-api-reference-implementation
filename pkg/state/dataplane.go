@@ -475,20 +475,20 @@ func ApplyDataplaneConfig(updater ProxyConfigUpdater, data []byte) error {
 	resolveRulesClientCerts := func(rules []InternalRule) error {
 		for j := range rules {
 			for k := range rules[j].Backends {
-				b := &rules[j].Backends[k]
-				if err := resolveTLSClientCert("backend", b.Host, b.Port, b.TLSConfig); err != nil {
+				backend := &rules[j].Backends[k]
+				if err := resolveTLSClientCert("backend", backend.Host, backend.Port, backend.TLSConfig); err != nil {
 					return err
 				}
 			}
 			for k := range rules[j].Mirrors {
-				b := &rules[j].Mirrors[k].Backend
-				if err := resolveTLSClientCert("backend", b.Host, b.Port, b.TLSConfig); err != nil {
+				backend := &rules[j].Mirrors[k].Backend
+				if err := resolveTLSClientCert("backend", backend.Host, backend.Port, backend.TLSConfig); err != nil {
 					return err
 				}
 			}
 			for k := range rules[j].ExtensionRefs {
-				ext := &rules[j].ExtensionRefs[k]
-				if err := resolveTLSClientCert("extensionRef", ext.Host, ext.Port, ext.TLSConfig); err != nil {
+				extensionRef := &rules[j].ExtensionRefs[k]
+				if err := resolveTLSClientCert("extensionRef", extensionRef.Host, extensionRef.Port, extensionRef.TLSConfig); err != nil {
 					return err
 				}
 			}
@@ -542,16 +542,16 @@ func wireRoutesBackendClientCertID(routes []InternalRoute, clientCertID string) 
 				clonedRules[j].Backends = clonedBackends
 			}
 			if len(clonedRules[j].ExtensionRefs) > 0 {
-				clonedExtRefs := make([]InternalExtensionRef, len(clonedRules[j].ExtensionRefs))
-				copy(clonedExtRefs, clonedRules[j].ExtensionRefs)
-				for k := range clonedExtRefs {
-					if clonedExtRefs[k].TLSConfig != nil {
-						tlsCopy := *clonedExtRefs[k].TLSConfig
+				clonedExtensionRefs := make([]InternalExtensionRef, len(clonedRules[j].ExtensionRefs))
+				copy(clonedExtensionRefs, clonedRules[j].ExtensionRefs)
+				for k := range clonedExtensionRefs {
+					if clonedExtensionRefs[k].TLSConfig != nil {
+						tlsCopy := *clonedExtensionRefs[k].TLSConfig
 						tlsCopy.ClientCertID = clientCertID
-						clonedExtRefs[k].TLSConfig = &tlsCopy
+						clonedExtensionRefs[k].TLSConfig = &tlsCopy
 					}
 				}
-				clonedRules[j].ExtensionRefs = clonedExtRefs
+				clonedRules[j].ExtensionRefs = clonedExtensionRefs
 			}
 		}
 		clonedRoutes[i].Rules = clonedRules

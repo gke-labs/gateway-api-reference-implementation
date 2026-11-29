@@ -67,8 +67,8 @@ func ParseExtProcServiceAnnotation(raw string) (string, string, int32, error) {
 	if !ok || strings.Contains(rest, "/") {
 		return "", "", 0, fmt.Errorf("expected <namespace>/<service>:<port>")
 	}
-	serviceName, portStr, ok := strings.Cut(rest, ":")
-	if !ok || strings.Contains(portStr, ":") {
+	serviceName, portString, ok := strings.Cut(rest, ":")
+	if !ok || strings.Contains(portString, ":") {
 		return "", "", 0, fmt.Errorf("expected <namespace>/<service>:<port>")
 	}
 
@@ -78,17 +78,17 @@ func ParseExtProcServiceAnnotation(raw string) (string, string, int32, error) {
 	if errs := validation.IsDNS1035Label(serviceName); len(errs) > 0 {
 		return "", "", 0, fmt.Errorf("invalid service name %q: %s", serviceName, strings.Join(errs, "; "))
 	}
-	if portStr == "" || portStr[0] == '0' {
-		return "", "", 0, fmt.Errorf("invalid port %q: must be an integer between 1 and 65535", portStr)
+	if portString == "" || portString[0] == '0' {
+		return "", "", 0, fmt.Errorf("invalid port %q: must be an integer between 1 and 65535", portString)
 	}
-	for i := 0; i < len(portStr); i++ {
-		if portStr[i] < '0' || portStr[i] > '9' {
-			return "", "", 0, fmt.Errorf("invalid port %q: must be an integer between 1 and 65535", portStr)
+	for i := 0; i < len(portString); i++ {
+		if portString[i] < '0' || portString[i] > '9' {
+			return "", "", 0, fmt.Errorf("invalid port %q: must be an integer between 1 and 65535", portString)
 		}
 	}
-	port, err := strconv.Atoi(portStr)
+	port, err := strconv.Atoi(portString)
 	if err != nil || port < 1 || port > 65535 {
-		return "", "", 0, fmt.Errorf("invalid port %q: must be an integer between 1 and 65535", portStr)
+		return "", "", 0, fmt.Errorf("invalid port %q: must be an integer between 1 and 65535", portString)
 	}
 
 	return namespace, serviceName, int32(port), nil
@@ -116,29 +116,29 @@ func validateBackendTLSPolicyWithReason(
 	}
 
 	var caCerts [][]byte
-	for _, caRef := range policy.Spec.Validation.CACertificateRefs {
-		if string(caRef.Group) != "" || string(caRef.Kind) != "ConfigMap" {
+	for _, caCertificateRef := range policy.Spec.Validation.CACertificateRefs {
+		if string(caCertificateRef.Group) != "" || string(caCertificateRef.Kind) != "ConfigMap" {
 			return nil, &ConditionError{
 				Type:    string(gatewayv1.RouteConditionResolvedRefs),
 				Reason:  string(gatewayv1.BackendTLSPolicyReasonInvalidKind),
-				Message: fmt.Sprintf("BackendTLSPolicy %s/%s references unsupported CA certificate kind %s/%s", policy.Namespace, policy.Name, caRef.Group, caRef.Kind),
+				Message: fmt.Sprintf("BackendTLSPolicy %s/%s references unsupported CA certificate kind %s/%s", policy.Namespace, policy.Name, caCertificateRef.Group, caCertificateRef.Kind),
 			}
 		}
-		cmKey := types.NamespacedName{Namespace: policy.Namespace, Name: string(caRef.Name)}
-		cm, ok := configMaps[cmKey]
-		if !ok || cm == nil {
+		configMapKey := types.NamespacedName{Namespace: policy.Namespace, Name: string(caCertificateRef.Name)}
+		configMap, ok := configMaps[configMapKey]
+		if !ok || configMap == nil {
 			return nil, &ConditionError{
 				Type:    string(gatewayv1.RouteConditionResolvedRefs),
 				Reason:  string(gatewayv1.BackendTLSPolicyReasonInvalidCACertificateRef),
-				Message: fmt.Sprintf("BackendTLSPolicy %s/%s CA ConfigMap %s/%s not found", policy.Namespace, policy.Name, policy.Namespace, caRef.Name),
+				Message: fmt.Sprintf("BackendTLSPolicy %s/%s CA ConfigMap %s/%s not found", policy.Namespace, policy.Name, policy.Namespace, caCertificateRef.Name),
 			}
 		}
-		certBytes, err := ExtractCACertFromConfigMap(cm)
+		certBytes, err := ExtractCACertFromConfigMap(configMap)
 		if err != nil {
 			return nil, &ConditionError{
 				Type:    string(gatewayv1.RouteConditionResolvedRefs),
 				Reason:  string(gatewayv1.BackendTLSPolicyReasonInvalidCACertificateRef),
-				Message: fmt.Sprintf("BackendTLSPolicy %s/%s CA ConfigMap %s/%s is invalid: %v", policy.Namespace, policy.Name, policy.Namespace, caRef.Name, err),
+				Message: fmt.Sprintf("BackendTLSPolicy %s/%s CA ConfigMap %s/%s is invalid: %v", policy.Namespace, policy.Name, policy.Namespace, caCertificateRef.Name, err),
 			}
 		}
 		caCerts = append(caCerts, certBytes)
@@ -149,81 +149,91 @@ func validateBackendTLSPolicyWithReason(
 
 // resolveExtensionRef resolves an HTTPRoute rule-level ExtensionRef against the
 // discovered CRD ext-proc annotations, Services, and BackendTLSPolicies.
+// When the target Service and port are resolved, it also returns the corresponding
+// BackendObjectReference so BackendTLSPolicy ancestor status is tracked even if
+// policy validation fails.
 func resolveExtensionRef(
 	route *gatewayv1.HTTPRoute,
 	ruleName *gatewayv1.SectionName,
-	ref *gatewayv1.LocalObjectReference,
+	extensionRef *gatewayv1.LocalObjectReference,
 	extProcServices map[schema.GroupKind]string,
 	services map[types.NamespacedName]*corev1.Service,
 	backendTLSPolicies *CompiledBackendTLSPolicies,
 	configMaps map[types.NamespacedName]*corev1.ConfigMap,
-) (*InternalExtensionRef, *ConditionError) {
-	gk := schema.GroupKind{
-		Group: string(ref.Group),
-		Kind:  string(ref.Kind),
+) (*InternalExtensionRef, *gatewayv1.BackendObjectReference, *ConditionError) {
+	groupKind := schema.GroupKind{
+		Group: string(extensionRef.Group),
+		Kind:  string(extensionRef.Kind),
 	}
 
-	rawAnnotation, ok := extProcServices[gk]
+	rawAnnotation, ok := extProcServices[groupKind]
 	if !ok {
-		return nil, &ConditionError{
+		return nil, nil, &ConditionError{
 			Type:    string(gatewayv1.RouteConditionResolvedRefs),
 			Reason:  string(gatewayv1.RouteReasonInvalidKind),
-			Message: fmt.Sprintf("ExtensionRef %s/%s is not supported: CRD not installed or missing %s annotation", ref.Group, ref.Kind, ExtProcServiceAnnotation),
+			Message: fmt.Sprintf("ExtensionRef %s/%s is not supported: CRD not installed or missing %s annotation", extensionRef.Group, extensionRef.Kind, ExtProcServiceAnnotation),
 		}
 	}
 
 	serviceNamespace, serviceName, port, err := ParseExtProcServiceAnnotation(rawAnnotation)
 	if err != nil {
-		return nil, &ConditionError{
+		return nil, nil, &ConditionError{
 			Type:    string(gatewayv1.RouteConditionResolvedRefs),
 			Reason:  RouteReasonInvalidExtensionRef,
-			Message: fmt.Sprintf("ExtensionRef %s/%s has invalid %s annotation %q: %v", ref.Group, ref.Kind, ExtProcServiceAnnotation, rawAnnotation, err),
+			Message: fmt.Sprintf("ExtensionRef %s/%s has invalid %s annotation %q: %v", extensionRef.Group, extensionRef.Kind, ExtProcServiceAnnotation, rawAnnotation, err),
 		}
 	}
 
 	serviceKey := types.NamespacedName{Namespace: serviceNamespace, Name: serviceName}
-	svc, ok := services[serviceKey]
-	if !ok || svc == nil {
-		return nil, &ConditionError{
+	service, ok := services[serviceKey]
+	if !ok || service == nil {
+		return nil, nil, &ConditionError{
 			Type:    string(gatewayv1.RouteConditionResolvedRefs),
 			Reason:  string(gatewayv1.RouteReasonBackendNotFound),
-			Message: fmt.Sprintf("ExtensionRef %s/%s target Service %s/%s not found", ref.Group, ref.Kind, serviceNamespace, serviceName),
+			Message: fmt.Sprintf("ExtensionRef %s/%s target Service %s/%s not found", extensionRef.Group, extensionRef.Kind, serviceNamespace, serviceName),
 		}
 	}
 
-	if svc.Spec.Type == corev1.ServiceTypeExternalName {
-		return nil, &ConditionError{
+	if service.Spec.Type == corev1.ServiceTypeExternalName {
+		return nil, nil, &ConditionError{
 			Type:    string(gatewayv1.RouteConditionResolvedRefs),
 			Reason:  RouteReasonInvalidExtensionRef,
-			Message: fmt.Sprintf("ExtensionRef %s/%s target Service %s/%s must not be of type ExternalName", ref.Group, ref.Kind, serviceNamespace, serviceName),
+			Message: fmt.Sprintf("ExtensionRef %s/%s target Service %s/%s must not be of type ExternalName", extensionRef.Group, extensionRef.Kind, serviceNamespace, serviceName),
 		}
 	}
 
 	var matchedPort *corev1.ServicePort
-	for i := range svc.Spec.Ports {
-		if svc.Spec.Ports[i].Port == port {
-			matchedPort = &svc.Spec.Ports[i]
+	for i := range service.Spec.Ports {
+		if service.Spec.Ports[i].Port == port {
+			matchedPort = &service.Spec.Ports[i]
 			break
 		}
 	}
 	if matchedPort == nil {
-		return nil, &ConditionError{
+		return nil, nil, &ConditionError{
 			Type:    string(gatewayv1.RouteConditionResolvedRefs),
 			Reason:  string(gatewayv1.RouteReasonBackendNotFound),
-			Message: fmt.Sprintf("ExtensionRef %s/%s target Service %s/%s does not declare port %d", ref.Group, ref.Kind, serviceNamespace, serviceName, port),
+			Message: fmt.Sprintf("ExtensionRef %s/%s target Service %s/%s does not declare port %d", extensionRef.Group, extensionRef.Kind, serviceNamespace, serviceName, port),
 		}
 	}
 
+	targetBackendRef := &gatewayv1.BackendObjectReference{
+		Kind:      Ptr(gatewayv1.Kind("Service")),
+		Namespace: Ptr(gatewayv1.Namespace(serviceNamespace)),
+		Name:      gatewayv1.ObjectName(serviceName),
+		Port:      Ptr(gatewayv1.PortNumber(port)),
+	}
+
 	resolvedPort := port
-	if svc.Spec.ClusterIP == corev1.ClusterIPNone && matchedPort.TargetPort.IntValue() > 0 {
+	if service.Spec.ClusterIP == corev1.ClusterIPNone && matchedPort.TargetPort.IntValue() > 0 {
 		resolvedPort = int32(matchedPort.TargetPort.IntValue())
 	}
 
 	var tlsConfig *InternalTLSConfig
 	if selectedPolicy := backendTLSPolicies.PolicyForService(serviceKey, matchedPort.Name); selectedPolicy != nil {
-		caCerts, policyErr := validateBackendTLSPolicyWithReason(selectedPolicy, configMaps)
-		if policyErr != nil {
-			return nil, policyErr
+		caCerts, policyError := validateBackendTLSPolicyWithReason(selectedPolicy, configMaps)
+		if policyError != nil {
+			return nil, targetBackendRef, policyError
 		}
 		tlsConfig = &InternalTLSConfig{
 			Hostname:                string(selectedPolicy.Spec.Validation.Hostname),
@@ -234,10 +244,10 @@ func resolveExtensionRef(
 	}
 
 	return &InternalExtensionRef{
-		Group:            string(ref.Group),
-		Kind:             string(ref.Kind),
+		Group:            string(extensionRef.Group),
+		Kind:             string(extensionRef.Kind),
 		Namespace:        route.Namespace,
-		Name:             string(ref.Name),
+		Name:             string(extensionRef.Name),
 		RouteNamespace:   route.Namespace,
 		RouteName:        route.Name,
 		RouteRuleName:    string(ValueOf(ruleName)),
@@ -246,5 +256,5 @@ func resolveExtensionRef(
 		Host:             fmt.Sprintf("%s.%s.svc.cluster.local", serviceName, serviceNamespace),
 		Port:             resolvedPort,
 		TLSConfig:        tlsConfig,
-	}, nil
+	}, targetBackendRef, nil
 }
