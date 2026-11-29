@@ -20,173 +20,9 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 )
-
-// Default resource limits for constant initialization and per-request evaluation.
-const (
-	DefaultMaxInitSteps      = 50_000
-	DefaultMaxInitAllocBytes = 256 << 10
-	DefaultMaxSteps          = 10_000
-	DefaultMaxCallDepth      = 32
-	DefaultMaxRangeLen       = 1_024
-	DefaultMaxCollectionLen  = 1_024
-	DefaultMaxStringBytes    = 16 << 10
-	DefaultMaxAllocBytes     = 64 << 10
-
-	scanBytesPerStep = 64
-	listHeaderBytes  = 24
-	valueSlotBytes   = 16
-	dictHeaderBytes  = 32
-	dictEntryBytes   = 48
-)
-
-var (
-	// ErrBudgetExceeded indicates a step, call-depth, range, size, or allocation cap was exceeded.
-	ErrBudgetExceeded = errors.New("budget exceeded")
-	// ErrDivisionByZero indicates integer floor division or modulo by zero.
-	ErrDivisionByZero = errors.New("division by zero")
-	// ErrIntegerOverflow indicates a signed 64-bit integer arithmetic overflow.
-	ErrIntegerOverflow = errors.New("integer overflow")
-)
-
-// EvalError describes a runtime failure during evaluation at a source span.
-type EvalError struct {
-	Span    Span
-	Err     error
-	Message string
-}
-
-func (e *EvalError) Error() string {
-	if e.Span.IsValid() {
-		return fmt.Sprintf("%s: %s", e.Span, e.Message)
-	}
-	return e.Message
-}
-
-func (e *EvalError) Unwrap() error { return e.Err }
-
-// InitLimits bounds top-level constant initialization.
-// Zero or negative fields use the corresponding Default* constants.
-type InitLimits struct {
-	MaxInitSteps      int
-	MaxInitAllocBytes int
-	MaxCollectionLen  int
-	MaxStringBytes    int
-}
-
-// EvalLimits bounds per-request function evaluation.
-// Zero or negative fields use the corresponding Default* constants.
-type EvalLimits struct {
-	MaxSteps         int
-	MaxCallDepth     int
-	MaxRangeLen      int
-	MaxCollectionLen int
-	MaxStringBytes   int
-	MaxAllocBytes    int
-}
-
-// Budget tracks and enforces step, call-depth, size, and allocation caps.
-//
-// Invariant: callers check and charge Budget before allocating strings or
-// composite collections so oversized allocations abort before hitting the heap.
-type Budget struct {
-	maxSteps, stepsUsed           int
-	maxCallDepth, callDepth       int
-	maxRangeLen                   int
-	maxCollectionLen              int
-	maxStringBytes                int
-	maxAllocBytes, allocBytesUsed int
-}
-
-func newBudget(maxSteps, maxCallDepth, maxRangeLen, maxCollectionLen, maxStringBytes, maxAllocBytes int) *Budget {
-	return &Budget{
-		maxSteps:         positiveOrDefault(maxSteps, DefaultMaxSteps),
-		maxCallDepth:     positiveOrDefault(maxCallDepth, DefaultMaxCallDepth),
-		maxRangeLen:      positiveOrDefault(maxRangeLen, DefaultMaxRangeLen),
-		maxCollectionLen: positiveOrDefault(maxCollectionLen, DefaultMaxCollectionLen),
-		maxStringBytes:   positiveOrDefault(maxStringBytes, DefaultMaxStringBytes),
-		maxAllocBytes:    positiveOrDefault(maxAllocBytes, DefaultMaxAllocBytes),
-	}
-}
-
-func positiveOrDefault(value, fallback int) int {
-	if value <= 0 {
-		return fallback
-	}
-	return value
-}
-
-// ChargeStep charges one execution step against the step budget.
-func (b *Budget) ChargeStep() error { return b.ChargeSteps(1) }
-
-// ChargeSteps charges count execution steps against the step budget.
-func (b *Budget) ChargeSteps(count int) error {
-	if count < 0 || count > b.maxSteps-b.stepsUsed {
-		return fmt.Errorf("%w: step limit of %d exceeded", ErrBudgetExceeded, b.maxSteps)
-	}
-	b.stepsUsed += count
-	return nil
-}
-
-// ChargeScanBytes charges 1 step per 64 bytes scanned, with a minimum of 1 step.
-func (b *Budget) ChargeScanBytes(byteCount int) error {
-	steps := 1
-	if byteCount > scanBytesPerStep {
-		steps = (byteCount + scanBytesPerStep - 1) / scanBytesPerStep
-	}
-	return b.ChargeSteps(steps)
-}
-
-// ChargeAlloc charges bytes against the cumulative allocation budget.
-func (b *Budget) ChargeAlloc(bytes int) error {
-	if bytes < 0 || bytes > b.maxAllocBytes-b.allocBytesUsed {
-		return fmt.Errorf("%w: allocation limit of %d bytes exceeded", ErrBudgetExceeded, b.maxAllocBytes)
-	}
-	b.allocBytesUsed += bytes
-	return nil
-}
-
-// CheckStringBytes verifies that byteCount does not exceed MaxStringBytes.
-func (b *Budget) CheckStringBytes(byteCount int) error {
-	if byteCount < 0 || byteCount > b.maxStringBytes {
-		return fmt.Errorf("%w: string length %d bytes exceeds limit of %d bytes", ErrBudgetExceeded, byteCount, b.maxStringBytes)
-	}
-	return nil
-}
-
-// AllocString verifies MaxStringBytes and charges byteCount to the allocation budget.
-func (b *Budget) AllocString(byteCount int) error {
-	if err := b.CheckStringBytes(byteCount); err != nil {
-		return err
-	}
-	return b.ChargeAlloc(byteCount)
-}
-
-func (b *Budget) checkCollectionLen(length int) error {
-	if length < 0 || length > b.maxCollectionLen {
-		return fmt.Errorf("%w: collection length %d exceeds limit of %d", ErrBudgetExceeded, length, b.maxCollectionLen)
-	}
-	return nil
-}
-
-// AllocList verifies MaxCollectionLen and charges list storage to the allocation budget.
-func (b *Budget) AllocList(length int) error {
-	if err := b.checkCollectionLen(length); err != nil {
-		return err
-	}
-	return b.ChargeAlloc(listHeaderBytes + length*valueSlotBytes)
-}
-
-// AllocDict verifies MaxCollectionLen and charges dict storage to the allocation budget.
-func (b *Budget) AllocDict(length int) error {
-	if err := b.checkCollectionLen(length); err != nil {
-		return err
-	}
-	return b.ChargeAlloc(dictHeaderBytes + length*dictEntryBytes)
-}
 
 // HostFunction is an immutable host-provided callable invoked by the evaluator.
 type HostFunction func(budget *Budget, args []Value) (Value, error)
@@ -770,11 +606,11 @@ func (s *evalState) evalArithmetic(operator BinaryOperator, left, right Value) (
 			if !ok {
 				return nil, fmt.Errorf("cannot concatenate %s and %s", valueTypeName(left), valueTypeName(right))
 			}
-			totalLen := len(leftValue.elements) + len(rightValue.elements)
-			if err := s.budget.AllocList(totalLen); err != nil {
+			totalLength := len(leftValue.elements) + len(rightValue.elements)
+			if err := s.budget.AllocList(totalLength); err != nil {
 				return nil, err
 			}
-			merged := make([]Value, totalLen)
+			merged := make([]Value, totalLength)
 			copy(merged, leftValue.elements)
 			copy(merged[len(leftValue.elements):], rightValue.elements)
 			return &ListValue{elements: merged}, nil
@@ -792,40 +628,40 @@ func (s *evalState) evalArithmetic(operator BinaryOperator, left, right Value) (
 	return IntValue(result), nil
 }
 
-func evalIntArithmetic(operator BinaryOperator, a, b int64) (int64, error) {
+func evalIntArithmetic(operator BinaryOperator, left, right int64) (int64, error) {
 	switch operator {
 	case BinaryAdd:
-		if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+		if (right > 0 && left > math.MaxInt64-right) || (right < 0 && left < math.MinInt64-right) {
 			return 0, ErrIntegerOverflow
 		}
-		return a + b, nil
+		return left + right, nil
 	case BinarySubtract:
-		if (b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b) {
+		if (right < 0 && left > math.MaxInt64+right) || (right > 0 && left < math.MinInt64+right) {
 			return 0, ErrIntegerOverflow
 		}
-		return a - b, nil
+		return left - right, nil
 	case BinaryMultiply:
-		if a == 0 || b == 0 {
+		if left == 0 || right == 0 {
 			return 0, nil
 		}
-		if (a == math.MinInt64 && b == -1) || (b == math.MinInt64 && a == -1) || (a*b)/b != a {
+		if (left == math.MinInt64 && right == -1) || (right == math.MinInt64 && left == -1) || (left*right)/right != left {
 			return 0, ErrIntegerOverflow
 		}
-		return a * b, nil
+		return left * right, nil
 	default:
-		if b == 0 {
+		if right == 0 {
 			return 0, ErrDivisionByZero
 		}
-		if a == math.MinInt64 && b == -1 {
+		if left == math.MinInt64 && right == -1 {
 			if operator == BinaryFloorDivide {
 				return 0, ErrIntegerOverflow
 			}
 			return 0, nil
 		}
-		quotient, remainder := a/b, a%b
-		if remainder != 0 && (remainder < 0) != (b < 0) {
+		quotient, remainder := left/right, left%right
+		if remainder != 0 && (remainder < 0) != (right < 0) {
 			quotient--
-			remainder += b
+			remainder += right
 		}
 		if operator == BinaryFloorDivide {
 			return quotient, nil
@@ -966,185 +802,4 @@ func (s *evalState) evalArguments(expressions []Expression, locals map[string]Va
 		args[i] = value
 	}
 	return args, nil
-}
-
-func (s *evalState) evalBuiltin(name string, args []Value) (Value, error) {
-	if name != "len" && name != "str" && name != "range" {
-		return nil, fmt.Errorf("undefined function %q", name)
-	}
-	if len(args) != 1 {
-		return nil, fmt.Errorf("%s expects 1 argument, got %d", name, len(args))
-	}
-	switch name {
-	case "len":
-		switch target := args[0].(type) {
-		case StringValue:
-			return IntValue(utf8.RuneCountInString(string(target))), nil
-		case *ListValue:
-			return IntValue(len(target.elements)), nil
-		case *DictValue:
-			return IntValue(len(target.items)), nil
-		default:
-			return nil, fmt.Errorf("len does not support %s", valueTypeName(args[0]))
-		}
-	case "str":
-		number, ok := args[0].(IntValue)
-		if !ok {
-			return nil, fmt.Errorf("str expects int, got %s", valueTypeName(args[0]))
-		}
-		formatted := strconv.FormatInt(int64(number), 10)
-		if err := s.budget.AllocString(len(formatted)); err != nil {
-			return nil, err
-		}
-		return StringValue(formatted), nil
-	default:
-		stop, ok := args[0].(IntValue)
-		if !ok {
-			return nil, fmt.Errorf("range expects int, got %s", valueTypeName(args[0]))
-		}
-		if stop <= 0 {
-			if err := s.budget.AllocList(0); err != nil {
-				return nil, err
-			}
-			return &ListValue{}, nil
-		}
-		if int64(stop) > int64(s.budget.maxRangeLen) {
-			return nil, fmt.Errorf("%w: range length %d exceeds limit of %d", ErrBudgetExceeded, stop, s.budget.maxRangeLen)
-		}
-		count := int(stop)
-		if err := s.budget.AllocList(count); err != nil {
-			return nil, err
-		}
-		elements := make([]Value, count)
-		for i := range count {
-			elements[i] = IntValue(i)
-		}
-		return &ListValue{elements: elements}, nil
-	}
-}
-
-func (s *evalState) evalMethod(receiver Value, method string, args []Value) (Value, error) {
-	switch target := receiver.(type) {
-	case StringValue:
-		return s.evalStringMethod(string(target), method, args)
-	case *ListValue:
-		if method != "get" || len(args) != 1 {
-			return nil, fmt.Errorf("invalid call list.%s with %d arguments", method, len(args))
-		}
-		index, ok := args[0].(IntValue)
-		if !ok {
-			return nil, fmt.Errorf("list.get expects int, got %s", valueTypeName(args[0]))
-		}
-		if index < 0 || int64(index) >= int64(len(target.elements)) {
-			return None, nil
-		}
-		return target.elements[index], nil
-	case *DictValue:
-		if method != "get" || len(args) != 1 {
-			return nil, fmt.Errorf("invalid call dict.%s with %d arguments", method, len(args))
-		}
-		if !isDictKey(args[0]) {
-			return nil, fmt.Errorf("dict key must be str or int, got %s", valueTypeName(args[0]))
-		}
-		if value, found := target.Get(args[0]); found {
-			return value, nil
-		}
-		return None, nil
-	case HostValue:
-		if target.Object == nil {
-			return nil, fmt.Errorf("host has no method %q", method)
-		}
-		result, found, err := target.Object.CallMethod(s.budget, method, args)
-		if err != nil {
-			return nil, err
-		}
-		if !found {
-			return nil, fmt.Errorf("type %s has no method %q", target.TypeName(), method)
-		}
-		return result, nil
-	default:
-		return nil, fmt.Errorf("type %s has no method %q", valueTypeName(receiver), method)
-	}
-}
-
-func (s *evalState) evalStringMethod(text, method string, args []Value) (Value, error) {
-	if method == "lower" {
-		if len(args) != 0 {
-			return nil, fmt.Errorf("str.lower expects 0 arguments, got %d", len(args))
-		}
-		if len(text) > s.budget.maxAllocBytes-s.budget.allocBytesUsed {
-			return nil, fmt.Errorf("%w: allocation limit of %d bytes exceeded", ErrBudgetExceeded, s.budget.maxAllocBytes)
-		}
-		lowered := strings.ToLower(text)
-		if err := s.budget.AllocString(len(lowered)); err != nil {
-			return nil, err
-		}
-		return StringValue(lowered), nil
-	}
-	if len(args) != 1 {
-		return nil, fmt.Errorf("str.%s expects 1 argument, got %d", method, len(args))
-	}
-	argument, ok := args[0].(StringValue)
-	if !ok {
-		return nil, fmt.Errorf("str.%s expects str, got %s", method, valueTypeName(args[0]))
-	}
-	operand := string(argument)
-	switch method {
-	case "startswith":
-		return BoolValue(strings.HasPrefix(text, operand)), nil
-	case "endswith":
-		return BoolValue(strings.HasSuffix(text, operand)), nil
-	case "strip_prefix":
-		after, found := strings.CutPrefix(text, operand)
-		if !found {
-			return None, nil
-		}
-		if err := s.budget.AllocString(len(after)); err != nil {
-			return nil, err
-		}
-		return StringValue(after), nil
-	case "strip_suffix":
-		before, found := strings.CutSuffix(text, operand)
-		if !found {
-			return None, nil
-		}
-		if err := s.budget.AllocString(len(before)); err != nil {
-			return nil, err
-		}
-		return StringValue(before), nil
-	case "split":
-		return s.evalStringSplit(text, operand)
-	default:
-		return nil, fmt.Errorf("str has no method %q", method)
-	}
-}
-
-func (s *evalState) evalStringSplit(text, separator string) (Value, error) {
-	if separator == "" {
-		return nil, errors.New("str.split separator must not be empty")
-	}
-	if err := s.budget.ChargeScanBytes(len(text)); err != nil {
-		return nil, err
-	}
-	count := 1
-	for remaining := text; ; {
-		position := strings.Index(remaining, separator)
-		if position < 0 {
-			break
-		}
-		count++
-		if err := s.budget.checkCollectionLen(count); err != nil {
-			return nil, err
-		}
-		remaining = remaining[position+len(separator):]
-	}
-	if err := s.budget.AllocList(count); err != nil {
-		return nil, err
-	}
-	parts := strings.SplitN(text, separator, count)
-	elements := make([]Value, len(parts))
-	for i, part := range parts {
-		elements[i] = StringValue(part)
-	}
-	return &ListValue{elements: elements}, nil
 }

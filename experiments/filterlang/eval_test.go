@@ -446,6 +446,9 @@ func TestEvalResourceLimits(t *testing.T) {
 		if _, err := mustEvalSingleExpr(t, callExpr(idExpr("range"), intExpr(5)), filterlang.EvalLimits{MaxRangeLen: 4}); !errors.Is(err, filterlang.ErrBudgetExceeded) {
 			t.Fatalf("range(5) err = %v, want ErrBudgetExceeded", err)
 		}
+		if _, err := mustEvalSingleExpr(t, callExpr(idExpr("range"), intExpr(math.MaxInt64)), filterlang.EvalLimits{}); !errors.Is(err, filterlang.ErrBudgetExceeded) {
+			t.Fatalf("range(MaxInt64) err = %v, want ErrBudgetExceeded", err)
+		}
 	})
 
 	t.Run("MaxCollectionLen on list dict and split", func(t *testing.T) {
@@ -508,7 +511,125 @@ func TestEvalResourceLimits(t *testing.T) {
 		if _, err := mustEvalSingleExpr(t, splitExpr, filterlang.EvalLimits{MaxSteps: 30}); err != nil {
 			t.Fatalf("split with sufficient budget unexpected error: %v", err)
 		}
+
+		lowerExpr := callExpr(attrExpr(strExpr(strings.Repeat("A", 640)), "lower"))
+		if _, err := mustEvalSingleExpr(t, lowerExpr, filterlang.EvalLimits{MaxSteps: 12}); !errors.Is(err, filterlang.ErrBudgetExceeded) {
+			t.Fatalf("lower with tight step budget err = %v, want ErrBudgetExceeded", err)
+		}
+		if _, err := mustEvalSingleExpr(t, lowerExpr, filterlang.EvalLimits{MaxSteps: 30}); err != nil {
+			t.Fatalf("lower with sufficient budget unexpected error: %v", err)
+		}
 	})
+
+	t.Run("lower rejects oversized host string and AllocList/AllocDict guard int overflow", func(t *testing.T) {
+		module := &filterlang.Module{Declarations: []filterlang.Declaration{
+			fnDecl("lower_arg", []string{"s"}, retStmt(callExpr(attrExpr(idExpr("s"), "lower")))),
+			fnDecl("alloc_overflow", nil, retStmt(callExpr(idExpr("probe_alloc")))),
+		}}
+		hostFunctions := map[string]filterlang.HostFunction{
+			"probe_alloc": func(budget *filterlang.Budget, _ []filterlang.Value) (filterlang.Value, error) {
+				if err := budget.AllocList(math.MaxInt); !errors.Is(err, filterlang.ErrBudgetExceeded) {
+					return nil, errors.New("expected ErrBudgetExceeded from AllocList(MaxInt)")
+				}
+				if err := budget.AllocDict(math.MaxInt); !errors.Is(err, filterlang.ErrBudgetExceeded) {
+					return nil, errors.New("expected ErrBudgetExceeded from AllocDict(MaxInt)")
+				}
+				return filterlang.BoolValue(true), nil
+			},
+		}
+		evaluator, err := filterlang.NewEvaluator(module, hostFunctions, filterlang.InitLimits{})
+		if err != nil {
+			t.Fatalf("NewEvaluator failed: %v", err)
+		}
+		oversized := filterlang.StringValue(strings.Repeat("A", 128))
+		if _, err := evaluator.Call("lower_arg", []filterlang.Value{oversized}, filterlang.EvalLimits{MaxStringBytes: 64, MaxAllocBytes: 1024}); !errors.Is(err, filterlang.ErrBudgetExceeded) {
+			t.Fatalf("lower_arg err = %v, want ErrBudgetExceeded", err)
+		}
+		got, err := evaluator.Call("alloc_overflow", nil, filterlang.EvalLimits{MaxCollectionLen: math.MaxInt, MaxAllocBytes: 1024})
+		if err != nil || !got.Equal(filterlang.BoolValue(true)) {
+			t.Fatalf("alloc_overflow = (%v, %v), want (True, nil)", got, err)
+		}
+	})
+}
+
+func TestEvalNestedLoops(t *testing.T) {
+	// Outer for over [0, 1, 2], inner while over j = 1..4 skipping j==2 (continue)
+	// and stopping at j==4 (break): each outer iteration adds 1 + 3 = 4, total = 12.
+	// Second function returns immediately from inside the nested inner loop when i==1 and j==2.
+	module := &filterlang.Module{Declarations: []filterlang.Declaration{
+		fnDecl("nested_break_continue", nil,
+			assignStmt(intExpr(0), "total"),
+			&filterlang.ForStatement{
+				Targets:  []string{"i"},
+				Iterable: callExpr(idExpr("range"), intExpr(3)),
+				Body: []filterlang.Statement{
+					assignStmt(intExpr(0), "j"),
+					&filterlang.WhileStatement{
+						Condition: binExpr(filterlang.BinaryLess, idExpr("j"), intExpr(5)),
+						Body: []filterlang.Statement{
+							assignStmt(binExpr(filterlang.BinaryAdd, idExpr("j"), intExpr(1)), "j"),
+							&filterlang.IfStatement{
+								Branches: []filterlang.IfBranch{
+									{
+										Condition: binExpr(filterlang.BinaryEqual, idExpr("j"), intExpr(2)),
+										Body:      []filterlang.Statement{&filterlang.ContinueStatement{}},
+									},
+									{
+										Condition: binExpr(filterlang.BinaryEqual, idExpr("j"), intExpr(4)),
+										Body:      []filterlang.Statement{&filterlang.BreakStatement{}},
+									},
+								},
+							},
+							assignStmt(binExpr(filterlang.BinaryAdd, idExpr("total"), idExpr("j")), "total"),
+						},
+					},
+				},
+			},
+			retStmt(idExpr("total")),
+		),
+		fnDecl("nested_return", nil,
+			&filterlang.ForStatement{
+				Targets:  []string{"i"},
+				Iterable: callExpr(idExpr("range"), intExpr(3)),
+				Body: []filterlang.Statement{
+					assignStmt(intExpr(0), "j"),
+					&filterlang.WhileStatement{
+						Condition: binExpr(filterlang.BinaryLess, idExpr("j"), intExpr(3)),
+						Body: []filterlang.Statement{
+							&filterlang.IfStatement{
+								Branches: []filterlang.IfBranch{{
+									Condition: binExpr(filterlang.BinaryAnd,
+										binExpr(filterlang.BinaryEqual, idExpr("i"), intExpr(1)),
+										binExpr(filterlang.BinaryEqual, idExpr("j"), intExpr(2)),
+									),
+									Body: []filterlang.Statement{
+										retStmt(binExpr(filterlang.BinaryAdd,
+											binExpr(filterlang.BinaryMultiply, idExpr("i"), intExpr(10)),
+											idExpr("j"),
+										)),
+									},
+								}},
+							},
+							assignStmt(binExpr(filterlang.BinaryAdd, idExpr("j"), intExpr(1)), "j"),
+						},
+					},
+				},
+			},
+			retStmt(intExpr(-1)),
+		),
+	}}
+	evaluator, err := filterlang.NewEvaluator(module, nil, filterlang.InitLimits{})
+	if err != nil {
+		t.Fatalf("NewEvaluator failed: %v", err)
+	}
+	got, err := evaluator.Call("nested_break_continue", nil, filterlang.EvalLimits{})
+	if err != nil || !got.Equal(filterlang.IntValue(12)) {
+		t.Fatalf("nested_break_continue = (%v, %v), want (12, nil)", got, err)
+	}
+	got, err = evaluator.Call("nested_return", nil, filterlang.EvalLimits{})
+	if err != nil || !got.Equal(filterlang.IntValue(12)) {
+		t.Fatalf("nested_return = (%v, %v), want (12, nil)", got, err)
+	}
 }
 
 func TestEvalRuntimeGuards(t *testing.T) {

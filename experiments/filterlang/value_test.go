@@ -15,6 +15,7 @@
 package filterlang_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/gke-labs/gateway-api-reference-implementation/experiments/filterlang"
@@ -39,7 +40,7 @@ func (f *fakeHostObject) CallMethod(budget *filterlang.Budget, name string, args
 	}
 	text, ok := args[0].(filterlang.StringValue)
 	if !ok {
-		return nil, true, nil
+		return nil, true, fmt.Errorf("echo expects str, got %s", args[0].TypeName())
 	}
 	if err := budget.ChargeScanBytes(len(text)); err != nil {
 		return nil, true, err
