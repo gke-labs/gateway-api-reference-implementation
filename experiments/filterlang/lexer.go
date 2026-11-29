@@ -20,7 +20,7 @@ import (
 	"unicode/utf8"
 )
 
-// DefaultMaxSourceBytes caps lexer input size when LexOptions.MaxSourceBytes is zero.
+// DefaultMaxSourceBytes caps lexer input size when LexOptions.MaxSourceBytes is zero or negative.
 const DefaultMaxSourceBytes = 64 << 10
 
 // LexOptions configures lexical analysis limits.
@@ -141,6 +141,11 @@ func (l *lexer) scanIndentation() error {
 	}
 	if l.consumeNewline() || l.eof() {
 		return nil
+	}
+	if l.peek(0) == '\r' {
+		carriageReturnStart := l.position()
+		l.advanceASCII()
+		return l.errorAt(carriageReturnStart, l.position(), "unexpected character %q", '\r')
 	}
 
 	end := l.position()

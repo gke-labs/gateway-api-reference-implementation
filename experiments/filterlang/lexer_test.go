@@ -223,6 +223,37 @@ func TestLexFStrings(t *testing.T) {
 		makeToken(filterlang.TokenNewline, ""), makeToken(filterlang.TokenEOF, ""),
 	})
 
+	assertTokens(t, "f\"a{}b\"", []filterlang.Token{
+		makeTokenWithSpan(filterlang.TokenFStringStart, "", makeSpan(1, 1, 1, 3)),
+		makeTokenWithSpan(filterlang.TokenFStringText, "a", makeSpan(1, 3, 1, 4)),
+		makeTokenWithSpan(filterlang.TokenLeftBrace, "{", makeSpan(1, 4, 1, 5)),
+		makeTokenWithSpan(filterlang.TokenRightBrace, "}", makeSpan(1, 5, 1, 6)),
+		makeTokenWithSpan(filterlang.TokenFStringText, "b", makeSpan(1, 6, 1, 7)),
+		makeTokenWithSpan(filterlang.TokenFStringEnd, "", makeSpan(1, 7, 1, 8)),
+		makeToken(filterlang.TokenNewline, ""), makeToken(filterlang.TokenEOF, ""),
+	})
+
+	multilineFString := "def f(a, b):\n    x = f\"sum={\n        a +\n        b\n    }\"\n    return x\n"
+	assertTokens(t, multilineFString, []filterlang.Token{
+		makeToken(filterlang.TokenDef, "def"), makeToken(filterlang.TokenIdentifier, "f"),
+		makeToken(filterlang.TokenLeftParenthesis, "("), makeToken(filterlang.TokenIdentifier, "a"),
+		makeToken(filterlang.TokenComma, ","), makeToken(filterlang.TokenIdentifier, "b"),
+		makeToken(filterlang.TokenRightParenthesis, ")"), makeToken(filterlang.TokenColon, ":"),
+		makeToken(filterlang.TokenNewline, ""), makeToken(filterlang.TokenIndent, ""),
+		makeToken(filterlang.TokenIdentifier, "x"), makeToken(filterlang.TokenAssign, "="),
+		makeToken(filterlang.TokenFStringStart, ""), makeToken(filterlang.TokenFStringText, "sum="),
+		makeToken(filterlang.TokenLeftBrace, "{"),
+		makeTokenWithSpan(filterlang.TokenIdentifier, "a", makeSpan(3, 9, 3, 10)),
+		makeToken(filterlang.TokenPlus, "+"),
+		makeTokenWithSpan(filterlang.TokenIdentifier, "b", makeSpan(4, 9, 4, 10)),
+		makeTokenWithSpan(filterlang.TokenRightBrace, "}", makeSpan(5, 5, 5, 6)),
+		makeTokenWithSpan(filterlang.TokenFStringEnd, "", makeSpan(5, 6, 5, 7)),
+		makeToken(filterlang.TokenNewline, ""),
+		makeToken(filterlang.TokenReturn, "return"), makeToken(filterlang.TokenIdentifier, "x"),
+		makeToken(filterlang.TokenNewline, ""), makeToken(filterlang.TokenDedent, ""),
+		makeToken(filterlang.TokenEOF, ""),
+	})
+
 	// Verify the column span from design.md's diagnostic example.
 	designExample := "def handle(request):\n    target = request.query.get(\"target\")\n    return redirect(302, f\"https://cs.k8s.io/?q={url_query_escape(target)}\")\n"
 	tokens, err := filterlang.Lex(designExample, filterlang.LexOptions{})
@@ -275,7 +306,12 @@ func TestLexErrors(t *testing.T) {
 	}{
 		{"leading tab", "\treturn 1", makeSpan(1, 1, 1, 2), "tabs are not allowed"},
 		{"spaces then tab", "if a:\n  \treturn 1", makeSpan(2, 3, 2, 4), "tabs are not allowed"},
+		{"leading tab on blank line", "\t\npass", makeSpan(1, 1, 1, 2), "tabs are not allowed"},
+		{"leading tab on comment line", "if a:\n    pass\n  \t# comment\n", makeSpan(3, 3, 3, 4), "tabs are not allowed"},
 		{"inconsistent dedent", "if a:\n    if b:\n        pass\n  return 1", makeSpan(4, 1, 4, 3), "inconsistent dedent"},
+		{"bare carriage return mid-line", "x = 1\r2", makeSpan(1, 6, 1, 7), "unexpected character '\\r'"},
+		{"bare carriage return after indented comment", "if a:\n    pass\n  # comment\rfoo", makeSpan(3, 12, 3, 13), "unexpected character '\\r'"},
+		{"bare carriage return after indented spaces", "if a:\n    pass\n  \rfoo", makeSpan(3, 3, 3, 4), "unexpected character '\\r'"},
 		{"backslash continuation", "x = 1 + \\\n    2", makeSpan(1, 9, 1, 10), "backslash line continuations"},
 		{"stray backslash", "x = 1 \\ 2", makeSpan(1, 7, 1, 8), "unexpected character"},
 		{"single slash", "x = 1 / 2", makeSpan(1, 7, 1, 8), "unexpected character '/'"},
