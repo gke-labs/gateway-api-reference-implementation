@@ -31,12 +31,17 @@ var (
 	ErrBadCRC = errors.New("record CRC mismatch")
 )
 
-// RecordType defines the operation type of a WAL log record.
+// RecordType defines the operation type of a WAL or external log record.
 type RecordType uint8
 
 const (
-	RecordTypePut        RecordType = 1
-	RecordTypeDelete     RecordType = 2
+	// RecordTypePut writes or overwrites a key. External logs supply the uncompressed
+	// object value in Payload; the local WAL supplies codec-framed inline or multi-block bytes.
+	RecordTypePut RecordType = 1
+	// RecordTypeDelete removes a key from the store.
+	RecordTypeDelete RecordType = 2
+	// RecordTypePutPointer is an internal local-WAL record carrying an encoded oversize
+	// value pointer. External logs do not emit RecordTypePutPointer.
 	RecordTypePutPointer RecordType = 3
 )
 
@@ -106,13 +111,26 @@ const (
 	MaxRecordFieldLength = 64 * 1024 * 1024
 )
 
-// Record represents a single write-ahead log record.
+// Record represents a single redo log record yielded by either the local WAL
+// or an external log.
 type Record struct {
-	Type    RecordType
-	LSN     uint64
-	Key     string
+	// Type identifies the mutation operation (RecordTypePut or RecordTypeDelete
+	// for external logs; the local WAL also yields internal RecordTypePutPointer).
+	Type RecordType
+	// LSN is the monotonically increasing log sequence number for this record.
+	LSN uint64
+	// Table is the table name for logical external-log records. Local WAL records
+	// leave Table empty and carry the engine-qualified key in Key.
+	Table string
+	// Key is the key within Table for external-log records, or the engine-qualified
+	// key for local WAL records.
+	Key string
+	// Payload holds the uncompressed value bytes for external-log RecordTypePut
+	// records, codec-framed value bytes for local WAL RecordTypePut records, or an
+	// encoded oversize pointer for local WAL RecordTypePutPointer records.
 	Payload []byte
-	CRC32C  uint32
+	// CRC32C is the record checksum populated by the local WAL.
+	CRC32C uint32
 }
 
 // EncodeRecord serializes a record into binary format with a valid CRC32C.

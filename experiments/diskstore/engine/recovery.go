@@ -614,15 +614,23 @@ func Recover(fs FS, heapFile File, storeDir string, walDir string, dbID [16]byte
 	}, nil
 }
 
-// replay replays records from a LogIterator through the write path apply functions.
+// replay replays records from iterator starting at startLSN through the write path
+// apply functions and returns the highest LSN observed.
 // Replay holds writerMu throughout, and appends nothing to the log.
 //
-// Replay skips a record when the page that holds the key carries that LSN or a newer one,
-// because a page image at LSN L holds every record up to L that touched it, and a record
-// that replay applies again leaves the key with the same value.
-// When recovery finds a key on more than one page, replay clears the older copy at the
-// first record for that key whose LSN is above the older page's LSN, even when the key's
-// current page is up to date.
+// Invariants:
+//   - Replay skips a record when the page that holds the key carries that LSN or a newer one,
+//     because a page image at LSN L holds every record up to L that touched it, and a record
+//     that replay applies again leaves the key with the same value.
+//   - When recovery finds a key on more than one page, replay clears the older copy at the
+//     first record for that key whose LSN is above the older page's LSN, even when the key's
+//     current page is up to date.
+//   - In external-log mode, replay enforces strictly increasing non-zero LSNs, skips records
+//     with LSN < startLSN, rejects RecordTypePutPointer and unsupported record types, qualifies
+//     (Table, Key), and compresses uncompressed payloads.
+//   - When a RecordTypePut exceeds multi-block capacity and the current page does not already
+//     cover the record's LSN, replay writes the oversize file through Engine.prepareOversizeFile
+//     and unregisters the in-flight entry immediately.
 //
 // Iterator Errors and End-of-Log:
 // The provided LogIterator may return the following errors from Next:
@@ -633,17 +641,37 @@ func Recover(fs FS, heapFile File, storeDir string, walDir string, dbID [16]byte
 //     the iterator, and returns the error.
 //   - Any other I/O or decode error: replay aborts immediately, closes the iterator, and returns
 //     the error.
-func (s *Engine) replay(iterator LogIterator, superseded map[string][]KeyIndexEntry) error {
+func (s *Engine) replay(iterator LogIterator, startLSN uint64, superseded map[string][]KeyIndexEntry) (uint64, error) {
 	s.writerMu.Lock()
 	defer s.writerMu.Unlock()
 
+	var lastLSN uint64
 	for {
 		rec, err := iterator.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return errors.Join(fmt.Errorf("error during redo replay: %w", err), iterator.Close())
+			return lastLSN, errors.Join(fmt.Errorf("error during redo replay: %w", err), iterator.Close())
+		}
+
+		if s.externalLog != nil {
+			if rec.LSN == 0 || rec.LSN <= lastLSN {
+				return lastLSN, errors.Join(fmt.Errorf("%w: non-monotonic external log LSN %d after %d", ErrCorruptStore, rec.LSN, lastLSN), iterator.Close())
+			}
+			lastLSN = rec.LSN
+			if rec.LSN < startLSN {
+				continue
+			}
+			if rec.Type != RecordTypePut && rec.Type != RecordTypeDelete {
+				return lastLSN, errors.Join(fmt.Errorf("%w: unsupported external record type %d at LSN %d", ErrCorruptStore, rec.Type, rec.LSN), iterator.Close())
+			}
+			rec.Key = qualifyKey(rec.Table, rec.Key)
+			if rec.Type == RecordTypePut && len(rec.Key) > 65535 {
+				return lastLSN, errors.Join(ErrObjectOversize, iterator.Close())
+			}
+		} else if rec.LSN > lastLSN {
+			lastLSN = rec.LSN
 		}
 
 		s.keyMu.RLock()
@@ -660,13 +688,13 @@ func (s *Engine) replay(iterator LogIterator, superseded map[string][]KeyIndexEn
 				if ok && oldLSN < rec.LSN {
 					if oldEntry.NumBlocks > 1 {
 						if err := s.clearLogicalPageLocked(oldEntry.LogicalPage, rec.LSN); err != nil {
-							return errors.Join(err, iterator.Close())
+							return lastLSN, errors.Join(err, iterator.Close())
 						}
 					} else {
 						// When the older copy is an oversize pointer, replay removes the slot
 						// and leaves the old oversize file for the quarantine pass.
 						if err := s.deleteSlotFromPageLocked(oldEntry.LogicalPage, oldEntry.Slot, rec.LSN); err != nil {
-							return errors.Join(err, iterator.Close())
+							return lastLSN, errors.Join(err, iterator.Close())
 						}
 					}
 				} else {
@@ -693,8 +721,27 @@ func (s *Engine) replay(iterator LogIterator, superseded map[string][]KeyIndexEn
 		switch rec.Type {
 		case RecordTypePut, RecordTypePutPointer:
 			isOversize := rec.Type == RecordTypePutPointer
-			if err := s.applyPutLocked(rec.Key, rec.Payload, rec.LSN, isOversize); err != nil {
-				return errors.Join(err, iterator.Close())
+			payload := rec.Payload
+			if s.externalLog != nil {
+				storedPayload, err := s.compress(rec.Payload)
+				if err != nil {
+					return lastLSN, errors.Join(err, iterator.Close())
+				}
+				payload = storedPayload
+			}
+			if !isOversize && !fitsInMultiBlockPage(len(rec.Key), len(payload)) {
+				fileName, pointerPayload, registered, err := s.prepareOversizeFile(rec.Key, payload)
+				if err != nil {
+					return lastLSN, errors.Join(err, iterator.Close())
+				}
+				if registered {
+					s.unregisterInFlight(fileName)
+				}
+				payload = pointerPayload
+				isOversize = true
+			}
+			if err := s.applyPutLocked(rec.Key, payload, rec.LSN, isOversize); err != nil {
+				return lastLSN, errors.Join(err, iterator.Close())
 			}
 
 		case RecordTypeDelete:
@@ -702,22 +749,22 @@ func (s *Engine) replay(iterator LogIterator, superseded map[string][]KeyIndexEn
 				continue
 			}
 			if err := s.applyDeleteLocked(rec.Key, rec.LSN); err != nil {
-				return errors.Join(err, iterator.Close())
+				return lastLSN, errors.Join(err, iterator.Close())
 			}
 		}
 	}
 
 	if err := iterator.Close(); err != nil {
-		return fmt.Errorf("failed to close redo iterator: %w", err)
+		return lastLSN, fmt.Errorf("failed to close redo iterator: %w", err)
 	}
-	return nil
+	return lastLSN, nil
 }
 
-// replayWAL builds a LogIterator from s.wal starting at redoStartLSN and passes it to replay.
-func (s *Engine) replayWAL(redoStartLSN uint64, redoStartPosition *LogPosition, superseded map[string][]KeyIndexEntry) error {
-	walRedoIterator, err := s.wal.NewIterator(redoStartLSN, redoStartPosition)
+// replayLog builds a LogIterator from s.wal starting at redoStartLSN and passes it to replay.
+func (s *Engine) replayLog(redoStartLSN uint64, redoStartPosition *LogPosition, superseded map[string][]KeyIndexEntry) (uint64, error) {
+	redoIterator, err := s.wal.NewIterator(redoStartLSN, redoStartPosition)
 	if err != nil {
-		return fmt.Errorf("failed to create WAL redo iterator: %w", err)
+		return 0, fmt.Errorf("failed to create redo iterator: %w", err)
 	}
-	return s.replay(walRedoIterator, superseded)
+	return s.replay(redoIterator, redoStartLSN, superseded)
 }

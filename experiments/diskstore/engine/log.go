@@ -108,10 +108,17 @@ type ExternalLogConfig struct {
 	// WaitDurable blocks until the external log is durable through lsn.
 	// When nil, SyncThrough returns ErrNotDurable whenever lsn exceeds DurableLSN().
 	WaitDurable func(lsn uint64) error
+
+	// OpenReplay opens a LogIterator yielding external log records starting at
+	// startLSN in strictly increasing LSN order. External log records carry
+	// RecordTypePut (with Table, Key, and uncompressed Payload) or RecordTypeDelete
+	// (with Table and Key). Open requires OpenReplay when reopening an existing
+	// store after an unclean shutdown, and uses it to replay tail records when non-nil.
+	OpenReplay func(startLSN uint64) (LogIterator, error)
 }
 
-// externalLog adapts an external redo log's durability watermark to the Log
-// interface without creating local WAL files.
+// externalLog adapts an external redo log's durability watermark and replay
+// iterator to the Log interface without creating local WAL files.
 //
 // Invariant: SyncThrough returns nil only after DurableLSN reports a position
 // at or beyond the requested LSN, so heap flushes and recovery-start updates
@@ -119,6 +126,7 @@ type ExternalLogConfig struct {
 type externalLog struct {
 	durableLSN  func() uint64
 	waitDurable func(uint64) error
+	openReplay  func(uint64) (LogIterator, error)
 	maxLSN      func() uint64
 }
 
@@ -128,6 +136,7 @@ func newExternalLog(config ExternalLogConfig, maxLSN func() uint64) *externalLog
 	return &externalLog{
 		durableLSN:  config.DurableLSN,
 		waitDurable: config.WaitDurable,
+		openReplay:  config.OpenReplay,
 		maxLSN:      maxLSN,
 	}
 }
@@ -165,8 +174,18 @@ func (l *externalLog) DurableLSN() uint64 { return l.durableLSN() }
 
 func (l *externalLog) BytesWritten() int64 { return 0 }
 
-func (l *externalLog) NewIterator(uint64, *LogPosition) (LogIterator, error) {
-	return nil, ErrExternalLogMode
+func (l *externalLog) NewIterator(startLSN uint64, _ *LogPosition) (LogIterator, error) {
+	if l.openReplay == nil {
+		return nil, ErrExternalLogMode
+	}
+	iterator, err := l.openReplay(startLSN)
+	if err != nil {
+		return nil, err
+	}
+	if iterator == nil {
+		return nil, errors.New("external OpenReplay returned a nil iterator")
+	}
+	return iterator, nil
 }
 
 func (l *externalLog) TruncateBefore(uint64) error { return nil }
