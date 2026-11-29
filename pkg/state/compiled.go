@@ -791,6 +791,8 @@ type ModelInputs struct {
 	AllInOneMode bool
 	// GatewayCRDBundleVersion is the detected Gateway API CRD release bundle version string.
 	GatewayCRDBundleVersion *string
+	// ExtProcServices maps extension CRD GroupKinds to their ext-proc-service annotation values.
+	ExtProcServices map[schema.GroupKind]string
 	// DisabledRouteKinds specifies route kinds that are administratively disabled.
 	DisabledRouteKinds map[gatewayv1.Kind]bool
 
@@ -2202,7 +2204,7 @@ func CompileModel(inputs ModelInputs) *CompiledModel {
 		}
 		routeKey := types.NamespacedName{Namespace: route.Namespace, Name: route.Name}
 		rs := &HTTPRouteState{HTTPRoute: route}
-		rs.Compile(inputs.Services, cm.BackendTLSPolicies, inputs.ConfigMaps, refValidator)
+		rs.CompileWithExtProc(inputs.Services, cm.BackendTLSPolicies, inputs.ConfigMaps, refValidator, inputs.ExtProcServices)
 
 		parentConditions := make([]metav1.Condition, len(route.Spec.ParentRefs))
 		boundListenersForRoute := make(map[*EffectiveListener]bool)
@@ -3533,6 +3535,9 @@ func collectBackendTLSPolicyRouteTargets(compiled *CompiledModel) []backendTLSPo
 				backendRefs = append(backendRefs, b.BackendObjectReference)
 			}
 		}
+		if cr.RouteState != nil && cr.RouteState.Internal != nil {
+			backendRefs = append(backendRefs, cr.RouteState.Internal.ExtensionRefBackendRefs...)
+		}
 		targets = append(targets, backendTLSPolicyRouteTarget{
 			namespace:        cr.HTTPRoute.Namespace,
 			parentRefs:       cr.HTTPRoute.Spec.ParentRefs,
@@ -4235,5 +4240,6 @@ func (s *State) CompileModel(controllerName string) *CompiledModel {
 		ReferenceGrants:    nil,
 		RefValidator:       s,
 		ControllerName:     controllerName,
+		ExtProcServices:    s.GetExtProcServices(),
 	})
 }

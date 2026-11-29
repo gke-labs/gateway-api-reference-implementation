@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/state"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -674,4 +675,247 @@ func (c *informerCaptureCache) GetInformer(ctx context.Context, obj client.Objec
 		c.onGetInformer(obj)
 	}
 	return &fakeInformer{}, nil
+}
+
+func TestCRDMetadataTransform_RetainsExtProcAnnotationAndStripsMetadata(t *testing.T) {
+	crd := &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "vanityredirects.redirect.k8s.io",
+			ResourceVersion: "12",
+			Labels:          map[string]string{"app": "redirect"},
+			Finalizers:      []string{"customresourcecleanup.apiextensions.k8s.io"},
+			OwnerReferences: []metav1.OwnerReference{{Name: "owner"}},
+			ManagedFields:   []metav1.ManagedFieldsEntry{{Manager: "kubectl"}},
+			Annotations: map[string]string{
+				state.ExtProcServiceAnnotation:                     "redirect-system/k8s-redirect-extproc:9001",
+				"kubectl.kubernetes.io/last-applied-configuration": `{"huge":"blob"}`,
+			},
+		},
+	}
+
+	transformed, err := CRDMetadataTransform(crd)
+	if err != nil {
+		t.Fatalf("unexpected CRDMetadataTransform error: %v", err)
+	}
+	metaObj := transformed.(*metav1.PartialObjectMetadata)
+	if metaObj.ManagedFields != nil || metaObj.Labels != nil || metaObj.OwnerReferences != nil || metaObj.Finalizers != nil {
+		t.Errorf("expected ManagedFields/Labels/OwnerReferences/Finalizers to be stripped, got %+v", metaObj.ObjectMeta)
+	}
+	if len(metaObj.Annotations) != 1 || metaObj.Annotations[state.ExtProcServiceAnnotation] != "redirect-system/k8s-redirect-extproc:9001" {
+		t.Errorf("expected only ext-proc-service annotation to remain, got %v", metaObj.Annotations)
+	}
+
+	// Explicit empty ext-proc-service annotation must still be retained so empty values report InvalidExtensionRef.
+	emptyCRD := &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "empty.redirect.k8s.io",
+			Annotations: map[string]string{
+				state.ExtProcServiceAnnotation: "",
+				"other":                        "drop-me",
+			},
+		},
+	}
+	emptyTransformed, err := CRDMetadataTransform(emptyCRD)
+	if err != nil {
+		t.Fatalf("unexpected CRDMetadataTransform error for empty annotation: %v", err)
+	}
+	emptyMeta := emptyTransformed.(*metav1.PartialObjectMetadata)
+	if val, ok := emptyMeta.Annotations[state.ExtProcServiceAnnotation]; !ok || val != "" || len(emptyMeta.Annotations) != 1 {
+		t.Errorf("expected explicit empty ext-proc-service annotation to be retained, got %v", emptyMeta.Annotations)
+	}
+}
+
+func TestCRDView_ExtProcAnnotationLifecycleAndStateRecompute(t *testing.T) {
+	vanityV1Alpha1 := schema.GroupVersion{Group: "redirect.k8s.io", Version: "v1alpha1"}.WithKind("VanityRedirect")
+	vanityV1 := schema.GroupVersion{Group: "redirect.k8s.io", Version: "v1"}.WithKind("VanityRedirect")
+	vanityGK := vanityV1.GroupKind()
+
+	// Multi-version CRD in RESTMapper verifies KindsFor handles multiple versions without ambiguity.
+	mapper := newTestRESTMapper(vanityV1Alpha1, vanityV1)
+	crdView := NewCRDViewFromSnapshot(CRDSnapshot{})
+	crdView.SetRESTMapper(mapper)
+
+	st := state.NewState()
+	st.SetControllerName(DefaultControllerName)
+	st.UpsertGatewayClass(&gatewayv1.GatewayClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-class"},
+		Spec:       gatewayv1.GatewayClassSpec{ControllerName: DefaultControllerName},
+	})
+	st.UpsertGateway(&gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw"},
+		Spec: gatewayv1.GatewaySpec{
+			GatewayClassName: "test-class",
+			Listeners:        []gatewayv1.Listener{{Name: "http", Protocol: gatewayv1.HTTPProtocolType, Port: 80}},
+		},
+	})
+	st.UpsertService(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "redirect-system", Name: "extproc"},
+		Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 9001}, {Port: 9002}}},
+	})
+	routeKey := types.NamespacedName{Namespace: "default", Name: "ext-route"}
+	st.UpsertHTTPRoute(&gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: routeKey.Namespace, Name: routeKey.Name},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{
+				ParentRefs: []gatewayv1.ParentReference{{Name: "gw"}},
+			},
+			Rules: []gatewayv1.HTTPRouteRule{
+				{
+					Filters: []gatewayv1.HTTPRouteFilter{
+						{
+							Type: gatewayv1.HTTPRouteFilterExtensionRef,
+							ExtensionRef: &gatewayv1.LocalObjectReference{
+								Group: "redirect.k8s.io",
+								Kind:  "VanityRedirect",
+								Name:  "demo",
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+
+	var callbackCount int
+	crdView.SetOnExtProcServiceChanged(func(gk schema.GroupKind, service string, present bool) {
+		callbackCount++
+		if present {
+			st.SetExtProcService(gk, service)
+		} else {
+			st.DeleteExtProcService(gk)
+		}
+	})
+
+	assertResolvedRefs := func(wantStatus metav1.ConditionStatus, wantReason string) {
+		t.Helper()
+		st.Recompute()
+		status, ok := st.GetDesiredHTTPRouteStatus(routeKey)
+		if !ok || len(status.Parents) != 1 {
+			t.Fatalf("expected desired HTTPRoute status with 1 parent, got ok=%v status=%+v", ok, status)
+		}
+		for _, c := range status.Parents[0].Conditions {
+			if c.Type == string(gatewayv1.RouteConditionResolvedRefs) {
+				if c.Status != wantStatus || c.Reason != wantReason {
+					t.Fatalf("ResolvedRefs = (%s, %s, %q), want (%s, %s)", c.Status, c.Reason, c.Message, wantStatus, wantReason)
+				}
+				return
+			}
+		}
+		t.Fatalf("ResolvedRefs condition missing in %+v", status.Parents[0].Conditions)
+	}
+
+	// Initially missing CRD -> InvalidKind.
+	assertResolvedRefs(metav1.ConditionFalse, string(gatewayv1.RouteReasonInvalidKind))
+
+	// 1. Add annotated extension CRD.
+	crdV1 := &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "vanityredirects.redirect.k8s.io",
+			ResourceVersion: "1",
+			Annotations: map[string]string{
+				state.ExtProcServiceAnnotation: "redirect-system/extproc:9001",
+			},
+		},
+	}
+	crdView.HandleAdd(crdV1, false)
+	if crdView.CRDChangeCount() != 0 {
+		t.Errorf("expected non-Gateway-API extension CRD add not to increment CRDChangeCount, got %d", crdView.CRDChangeCount())
+	}
+	if callbackCount != 1 {
+		t.Fatalf("expected 1 callback after add, got %d", callbackCount)
+	}
+	if got := crdView.ExtProcServices()[vanityGK]; got != "redirect-system/extproc:9001" {
+		t.Errorf("ExtProcServices()[%v] = %q, want redirect-system/extproc:9001", vanityGK, got)
+	}
+	assertResolvedRefs(metav1.ConditionTrue, string(gatewayv1.RouteReasonResolvedRefs))
+
+	// 2. No-op update with identical annotation must not fire callback.
+	crdV2Same := crdV1.DeepCopy()
+	crdV2Same.ResourceVersion = "2"
+	crdView.HandleUpdate(crdV1, crdV2Same)
+	if callbackCount != 1 {
+		t.Errorf("expected no callback on unchanged annotation update, got %d", callbackCount)
+	}
+
+	// 3. Update annotation to a malformed value -> triggers State recompute to InvalidExtensionRef.
+	crdV3Bad := crdV1.DeepCopy()
+	crdV3Bad.ResourceVersion = "3"
+	crdV3Bad.Annotations[state.ExtProcServiceAnnotation] = "not-valid"
+	crdView.HandleUpdate(crdV2Same, crdV3Bad)
+	if callbackCount != 2 {
+		t.Fatalf("expected 2 callbacks after annotation update, got %d", callbackCount)
+	}
+	assertResolvedRefs(metav1.ConditionFalse, state.RouteReasonInvalidExtensionRef)
+
+	// 4. Update annotation to another valid port -> ResolvedRefs=True.
+	crdV4Good := crdV1.DeepCopy()
+	crdV4Good.ResourceVersion = "4"
+	crdV4Good.Annotations[state.ExtProcServiceAnnotation] = "redirect-system/extproc:9002"
+	crdView.HandleUpdate(crdV3Bad, crdV4Good)
+	assertResolvedRefs(metav1.ConditionTrue, string(gatewayv1.RouteReasonResolvedRefs))
+
+	// 5. Remove annotation via update -> InvalidKind.
+	crdV5Removed := &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "vanityredirects.redirect.k8s.io",
+			ResourceVersion: "5",
+		},
+	}
+	crdView.HandleUpdate(crdV4Good, crdV5Removed)
+	if len(crdView.ExtProcServices()) != 0 {
+		t.Errorf("expected ExtProcServices to be empty after annotation removal, got %v", crdView.ExtProcServices())
+	}
+	assertResolvedRefs(metav1.ConditionFalse, string(gatewayv1.RouteReasonInvalidKind))
+
+	// 6. Re-add annotation, then delete via DeletedFinalStateUnknown tombstone -> InvalidKind.
+	crdView.HandleUpdate(crdV5Removed, crdV4Good)
+	assertResolvedRefs(metav1.ConditionTrue, string(gatewayv1.RouteReasonResolvedRefs))
+	crdView.HandleDelete(toolscache.DeletedFinalStateUnknown{Key: crdV4Good.Name, Obj: crdV4Good})
+	if len(crdView.ExtProcServices()) != 0 {
+		t.Errorf("expected ExtProcServices to be empty after tombstone delete, got %v", crdView.ExtProcServices())
+	}
+	assertResolvedRefs(metav1.ConditionFalse, string(gatewayv1.RouteReasonInvalidKind))
+}
+
+func TestCRDView_ExtProcDelayedDiscoveryRetryOnUpdate(t *testing.T) {
+	// Initially RESTMapper does not know about the newly created CRD.
+	crdView := NewCRDViewFromSnapshot(CRDSnapshot{})
+	crdView.SetRESTMapper(newTestRESTMapper())
+
+	var gotGK schema.GroupKind
+	var gotSvc string
+	crdView.SetOnExtProcServiceChanged(func(gk schema.GroupKind, service string, present bool) {
+		if present {
+			gotGK = gk
+			gotSvc = service
+		}
+	})
+
+	crd := &metav1.PartialObjectMetadata{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "vanityredirects.redirect.k8s.io",
+			ResourceVersion: "1",
+			Annotations: map[string]string{
+				state.ExtProcServiceAnnotation: "redirect-system/extproc:9001",
+			},
+		},
+	}
+
+	// Add arrives before discovery has the CRD -> not resolved yet.
+	crdView.HandleAdd(crd, false)
+	if len(crdView.ExtProcServices()) != 0 {
+		t.Fatalf("expected 0 resolved ext-proc services before discovery catches up, got %v", crdView.ExtProcServices())
+	}
+
+	// Discovery catches up (CRD becomes Established) and status update arrives.
+	vanityGVK := schema.GroupVersion{Group: "redirect.k8s.io", Version: "v1"}.WithKind("VanityRedirect")
+	crdView.SetRESTMapper(newTestRESTMapper(vanityGVK))
+	crdUpdated := crd.DeepCopy()
+	crdUpdated.ResourceVersion = "2"
+	crdView.HandleUpdate(crd, crdUpdated)
+
+	if gotGK != vanityGVK.GroupKind() || gotSvc != "redirect-system/extproc:9001" {
+		t.Errorf("expected delayed retry to resolve (%v, redirect-system/extproc:9001), got (%v, %q)",
+			vanityGVK.GroupKind(), gotGK, gotSvc)
+	}
 }

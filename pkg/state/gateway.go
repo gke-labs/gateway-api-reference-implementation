@@ -593,14 +593,15 @@ type InternalMirror struct {
 
 // InternalRule is the internal representation of an HTTPRouteRule.
 type InternalRule struct {
-	Name     *gatewayv1.SectionName
-	Matches  []InternalMatch
-	Backends []InternalBackend
-	Mirrors  []InternalMirror
-	Redirect *InternalRedirect
-	Rewrite  *InternalRewrite
-	Timeouts *InternalTimeouts
-	Retry    *CompiledHTTPRouteRetry
+	Name          *gatewayv1.SectionName
+	Matches       []InternalMatch
+	Backends      []InternalBackend
+	Mirrors       []InternalMirror
+	ExtensionRefs []InternalExtensionRef `json:"extensionRefs,omitempty"`
+	Redirect      *InternalRedirect
+	Rewrite       *InternalRewrite
+	Timeouts      *InternalTimeouts
+	Retry         *CompiledHTTPRouteRetry
 	// RequestHeaderModifier defines the request header modifications to apply.
 	RequestHeaderModifier *gatewayv1.HTTPHeaderFilter
 	// ResponseHeaderModifier defines the response header modifications to apply.

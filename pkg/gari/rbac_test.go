@@ -25,6 +25,7 @@ import (
 
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/controller"
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/gari"
+	"github.com/gke-labs/gateway-api-reference-implementation/pkg/state"
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/testenv"
 	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
@@ -145,12 +146,14 @@ func TestController_NarrowedCRDPermissions(t *testing.T) {
 		t.Fatalf("failed to create impersonated client: %v", err)
 	}
 
-	// Confirm cluster-wide list is forbidden by RBAC
-	var crdList apiextensionsv1.CustomResourceDefinitionList
-	if err := impClient.List(ctx, &crdList); err == nil {
-		t.Fatalf("expected cluster-wide CRD list to be forbidden by RBAC, but got success")
+	// Confirm CRD writes are forbidden by RBAC (read-only metadata access only)
+	probeCRD := &apiextensionsv1.CustomResourceDefinition{
+		ObjectMeta: metav1.ObjectMeta{Name: "probes.example.com"},
+	}
+	if err := impClient.Create(ctx, probeCRD); err == nil {
+		t.Fatalf("expected CRD create to be forbidden by RBAC, but got success")
 	} else if !apierrors.IsForbidden(err) {
-		t.Fatalf("expected 403 Forbidden for cluster-wide CRD list, got: %v", err)
+		t.Fatalf("expected 403 Forbidden for CRD create, got: %v", err)
 	}
 
 	// 4. Create GatewayClass to exercise controller reconciliation and status
@@ -302,5 +305,162 @@ func TestController_NarrowedCRDPermissions(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("timed out waiting for GatewayClass SupportedVersion condition to update to UnsupportedVersion: %v", err)
+	}
+
+	// 8. Verify runtime ext-proc CRD annotation discovery triggers HTTPRoute status recomputation
+	gw := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "extproc-gw",
+		},
+		Spec: gatewayv1.GatewaySpec{
+			GatewayClassName: "reference-class",
+			Listeners: []gatewayv1.Listener{
+				{
+					Name:     "http",
+					Protocol: gatewayv1.HTTPProtocolType,
+					Port:     80,
+				},
+			},
+		},
+	}
+	deleteIfExists(gw)
+	if err := env.Client.Create(ctx, gw); err != nil {
+		t.Fatalf("failed to create Gateway: %v", err)
+	}
+
+	extSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "ext-proc-svc",
+		},
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{
+				{Name: "grpc", Port: 9001},
+			},
+		},
+	}
+	deleteIfExists(extSvc)
+	if err := env.Client.Create(ctx, extSvc); err != nil {
+		t.Fatalf("failed to create ext-proc Service: %v", err)
+	}
+
+	route := &gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "extproc-route",
+		},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{
+				ParentRefs: []gatewayv1.ParentReference{
+					{Name: "extproc-gw"},
+				},
+			},
+			Rules: []gatewayv1.HTTPRouteRule{
+				{
+					Filters: []gatewayv1.HTTPRouteFilter{
+						{
+							Type: gatewayv1.HTTPRouteFilterExtensionRef,
+							ExtensionRef: &gatewayv1.LocalObjectReference{
+								Group: "redirect.example.io",
+								Kind:  "VanityRedirect",
+								Name:  "demo",
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	deleteIfExists(route)
+	if err := env.Client.Create(ctx, route); err != nil {
+		t.Fatalf("failed to create HTTPRoute: %v", err)
+	}
+
+	// Before extension CRD is installed, HTTPRoute should be Accepted=True and ResolvedRefs=False (InvalidKind).
+	err = wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+		var updated gatewayv1.HTTPRoute
+		if err := env.Client.Get(ctx, client.ObjectKeyFromObject(route), &updated); err != nil {
+			return false, nil
+		}
+		for _, p := range updated.Status.Parents {
+			var accepted, invalidKind bool
+			for _, c := range p.Conditions {
+				if c.Type == string(gatewayv1.RouteConditionAccepted) && c.Status == metav1.ConditionTrue {
+					accepted = true
+				}
+				if c.Type == string(gatewayv1.RouteConditionResolvedRefs) && c.Status == metav1.ConditionFalse && c.Reason == string(gatewayv1.RouteReasonInvalidKind) {
+					invalidKind = true
+				}
+			}
+			if accepted && invalidKind {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	if err != nil {
+		t.Fatalf("timed out waiting for HTTPRoute ResolvedRefs=False (InvalidKind) before CRD install: %v", err)
+	}
+
+	// Install annotated extension CRD at runtime.
+	extCRD := &apiextensionsv1.CustomResourceDefinition{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "vanityredirects.redirect.example.io",
+			Annotations: map[string]string{
+				state.ExtProcServiceAnnotation: "default/ext-proc-svc:9001",
+			},
+		},
+		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+			Group: "redirect.example.io",
+			Names: apiextensionsv1.CustomResourceDefinitionNames{
+				Plural:   "vanityredirects",
+				Singular: "vanityredirect",
+				Kind:     "VanityRedirect",
+			},
+			Scope: apiextensionsv1.NamespaceScoped,
+			Versions: []apiextensionsv1.CustomResourceDefinitionVersion{
+				{
+					Name:    "v1alpha1",
+					Served:  true,
+					Storage: true,
+					Schema: &apiextensionsv1.CustomResourceValidation{
+						OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
+							Type: "object",
+						},
+					},
+				},
+			},
+		},
+	}
+	deleteIfExists(extCRD)
+	if err := env.Client.Create(ctx, extCRD); err != nil {
+		t.Fatalf("failed to create extension CRD: %v", err)
+	}
+
+	// After extension CRD is installed, HTTPRoute should recompute to Accepted=True, ResolvedRefs=True.
+	err = wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+		var updated gatewayv1.HTTPRoute
+		if err := env.Client.Get(ctx, client.ObjectKeyFromObject(route), &updated); err != nil {
+			return false, nil
+		}
+		for _, p := range updated.Status.Parents {
+			var accepted, resolved bool
+			for _, c := range p.Conditions {
+				if c.Type == string(gatewayv1.RouteConditionAccepted) && c.Status == metav1.ConditionTrue {
+					accepted = true
+				}
+				if c.Type == string(gatewayv1.RouteConditionResolvedRefs) && c.Status == metav1.ConditionTrue && c.Reason == string(gatewayv1.RouteReasonResolvedRefs) {
+					resolved = true
+				}
+			}
+			if accepted && resolved {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	if err != nil {
+		t.Fatalf("timed out waiting for HTTPRoute ResolvedRefs=True after extension CRD install: %v", err)
 	}
 }

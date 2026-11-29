@@ -51,22 +51,11 @@ rules:
 - apiGroups: [""]
   resources: ["pods/status"]
   verbs: ["update", "patch"]
-# 5. Gateway API CRD verification
-# GARI's CRDView runs field-selected metadata informers on the named Gateway API CRDs
-# to track served kinds and the Gateway API bundle version at runtime.
+# 5. Gateway API CRD verification and ext-proc extension discovery
+# GARI's CRDView runs a metadata-only informer on CustomResourceDefinitions to track
+# served Gateway API kinds, the bundle version, and ext-proc extension annotations at runtime.
 - apiGroups: ["apiextensions.k8s.io"]
   resources: ["customresourcedefinitions"]
-  resourceNames:
-  - "gatewayclasses.gateway.networking.k8s.io"
-  - "gateways.gateway.networking.k8s.io"
-  - "httproutes.gateway.networking.k8s.io"
-  - "tlsroutes.gateway.networking.k8s.io"
-  - "grpcroutes.gateway.networking.k8s.io"
-  - "tcproutes.gateway.networking.k8s.io"
-  - "udproutes.gateway.networking.k8s.io"
-  - "backendtlspolicies.gateway.networking.k8s.io"
-  - "listenersets.gateway.networking.k8s.io"
-  - "referencegrants.gateway.networking.k8s.io"
   verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

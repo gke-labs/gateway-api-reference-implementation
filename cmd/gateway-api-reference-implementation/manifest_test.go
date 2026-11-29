@@ -21,7 +21,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gke-labs/gateway-api-reference-implementation/pkg/controller"
 	appsv1 "k8s.io/api/apps/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"sigs.k8s.io/yaml"
@@ -108,12 +107,8 @@ func TestControllerManifest_RBACCustomResourceDefinitions(t *testing.T) {
 		for _, rule := range role.Rules {
 			if slices.Contains(rule.APIGroups, "apiextensions.k8s.io") && slices.Contains(rule.Resources, "customresourcedefinitions") {
 				foundCRDRule = true
-				gotNames := slices.Clone(rule.ResourceNames)
-				slices.Sort(gotNames)
-				sortedExpected := slices.Clone(controller.GatewayAPICRDNames)
-				slices.Sort(sortedExpected)
-				if !slices.Equal(gotNames, sortedExpected) {
-					t.Errorf("customresourcedefinitions rule must restrict resourceNames to named Gateway API CRDs; got %v, want %v", rule.ResourceNames, controller.GatewayAPICRDNames)
+				if len(rule.ResourceNames) != 0 {
+					t.Errorf("customresourcedefinitions rule must allow cluster-wide metadata reads for extension CRD discovery; got resourceNames %v", rule.ResourceNames)
 				}
 				for _, verb := range []string{"get", "list", "watch"} {
 					if !slices.Contains(rule.Verbs, verb) {

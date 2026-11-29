@@ -29,6 +29,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -175,6 +176,7 @@ type State struct {
 
 	controllerName          string
 	gatewayCRDBundleVersion *string
+	extProcServices         map[schema.GroupKind]string
 	disabledRouteKinds      map[gatewayv1.Kind]bool
 	onGatewaysUpdate        func([]*gatewayv1.Gateway)
 	gatewayFilter           func(gw *gatewayv1.Gateway) bool
@@ -225,6 +227,7 @@ func NewState() *State {
 		secrets:                make(map[types.NamespacedName]*corev1.Secret),
 		referenceGrants:        make(map[types.NamespacedName]*gatewayv1beta1.ReferenceGrant),
 		namespaces:             make(map[string]*corev1.Namespace),
+		extProcServices:        make(map[schema.GroupKind]string),
 		gatewaySource:          NewEventSource(),
 		httpRouteSource:        NewEventSource(),
 		tlsRouteSource:         NewEventSource(),
@@ -273,6 +276,46 @@ func (s *State) GatewayCRDBundleVersion() *string {
 	}
 	val := *s.gatewayCRDBundleVersion
 	return &val
+}
+
+// SetExtProcService records or updates the ext-proc-service annotation value for a CRD GroupKind
+// and schedules state recomputation if the value changed.
+func (s *State) SetExtProcService(groupKind schema.GroupKind, service string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.extProcServices[groupKind]; ok && existing == service {
+		return
+	}
+	s.extProcServices[groupKind] = service
+	s.revision++
+	s.markDirtyLocked()
+}
+
+// DeleteExtProcService removes the ext-proc-service annotation entry for a CRD GroupKind
+// and schedules state recomputation if an entry existed.
+func (s *State) DeleteExtProcService(groupKind schema.GroupKind) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.extProcServices[groupKind]; !ok {
+		return
+	}
+	delete(s.extProcServices, groupKind)
+	s.revision++
+	s.markDirtyLocked()
+}
+
+// GetExtProcServices returns a snapshot copy of discovered CRD ext-proc-service annotations.
+func (s *State) GetExtProcServices() map[schema.GroupKind]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.extProcServices) == 0 {
+		return nil
+	}
+	out := make(map[schema.GroupKind]string, len(s.extProcServices))
+	for k, v := range s.extProcServices {
+		out[k] = v
+	}
+	return out
 }
 
 func (s *State) SetDisabledRouteKinds(kinds map[gatewayv1.Kind]bool) {
@@ -1042,6 +1085,14 @@ func (s *State) snapshotInputsLocked() ModelInputs {
 		}
 	}
 
+	var extProcServices map[schema.GroupKind]string
+	if len(s.extProcServices) > 0 {
+		extProcServices = make(map[schema.GroupKind]string, len(s.extProcServices))
+		for k, v := range s.extProcServices {
+			extProcServices[k] = v
+		}
+	}
+
 	return ModelInputs{
 		Revision:                s.revision,
 		Gateways:                gws,
@@ -1065,6 +1116,7 @@ func (s *State) snapshotInputsLocked() ModelInputs {
 		ControllerName:          s.controllerName,
 		AllInOneMode:            allInOne,
 		GatewayCRDBundleVersion: s.gatewayCRDBundleVersion,
+		ExtProcServices:         extProcServices,
 		DisabledRouteKinds:      disabledRouteKinds,
 		CertificateSources:      certSources,
 		ListenerValidator:       s.listenerValidator,
