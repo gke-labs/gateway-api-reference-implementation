@@ -22,7 +22,7 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
-// ExtractHostnames extracts the set of unique SNI hostnames from all HTTPS and TLS listeners
+// ExtractHostnames extracts the set of unique SNI hostnames from all HTTPS, TLS, and HTTP listeners
 // across the provided Gateways. Listeners without hostnames cannot be routed by SNI and are skipped.
 func ExtractHostnames(gateways []*gatewayv1.Gateway) []string {
 	seen := make(map[string]bool)
@@ -35,12 +35,13 @@ func ExtractHostnames(gateways []*gatewayv1.Gateway) []string {
 		for _, l := range gw.Spec.Listeners {
 			proto := string(l.Protocol)
 			if !strings.EqualFold(proto, string(gatewayv1.HTTPSProtocolType)) &&
-				!strings.EqualFold(proto, string(gatewayv1.TLSProtocolType)) {
+				!strings.EqualFold(proto, string(gatewayv1.TLSProtocolType)) &&
+				!strings.EqualFold(proto, string(gatewayv1.HTTPProtocolType)) {
 				continue
 			}
 
 			if l.Hostname == nil || strings.TrimSpace(string(*l.Hostname)) == "" {
-				klog.Infof("Skipping listener %q on Gateway %s/%s: HTTPS/TLS listener has no hostname and cannot be routed by SNI",
+				klog.Infof("Skipping listener %q on Gateway %s/%s: HTTPS/TLS listener has no hostname, so the frontend cannot route it by SNI or Host header",
 					l.Name, gw.Namespace, gw.Name)
 				continue
 			}
