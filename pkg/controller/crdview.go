@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/state"
 	"github.com/go-logr/logr"
@@ -250,6 +251,11 @@ type crdRecord struct {
 	BundleVersion   string
 }
 
+const (
+	extProcRetryInitialBackoff = 100 * time.Millisecond
+	extProcRetryMaxBackoff     = 10 * time.Second
+)
+
 type extProcCRDEntry struct {
 	groupKind schema.GroupKind
 	service   string
@@ -257,11 +263,24 @@ type extProcCRDEntry struct {
 
 // CRDView manages the CRD view: tracking Gateway API served kinds, bundle version,
 // ext-proc extension CRD annotations, and reacting to CRD changes at runtime.
+//
+// Concurrency invariants:
+//   - Callers acquire extProcCallbackMu before mu and never acquire extProcCallbackMu
+//     while holding mu. Holding extProcCallbackMu across the commit to extProcByCRD
+//     and the subsequent onExtProcServiceChanged call serializes callback delivery
+//     between informer handlers and the background retry loop.
+//   - A CRD name appears in at most one of extProcByCRD or pendingExtProc. Every
+//     transition between the two maps happens under mu.
 type CRDView struct {
-	// mu guards crds, extProcByCRD, snapshot, mapper, callbacks, informer, and registration.
+	extProcCallbackMu sync.Mutex
+
+	// mu guards crds, extProcByCRD, pendingExtProc, snapshot, mapper, callbacks,
+	// informers, registration, and logger.
 	mu                      sync.RWMutex
 	crds                    map[string]crdRecord
 	extProcByCRD            map[string]extProcCRDEntry
+	pendingExtProc          map[string]string
+	extProcRetryNotify      chan struct{}
 	snapshot                CRDSnapshot
 	mapper                  meta.RESTMapper
 	onBundleVersionChanged  func(newVersion string)
@@ -290,9 +309,11 @@ func NewCRDView(ctx context.Context, mapper meta.RESTMapper, scheme *runtime.Sch
 	}
 
 	v := &CRDView{
-		crds:         make(map[string]crdRecord),
-		extProcByCRD: make(map[string]extProcCRDEntry),
-		mapper:       mapper,
+		crds:               make(map[string]crdRecord),
+		extProcByCRD:       make(map[string]extProcCRDEntry),
+		pendingExtProc:     make(map[string]string),
+		extProcRetryNotify: make(chan struct{}, 1),
+		mapper:             mapper,
 		snapshot: CRDSnapshot{
 			ServedKinds: servedKinds,
 		},
@@ -324,9 +345,11 @@ func NewCRDView(ctx context.Context, mapper meta.RESTMapper, scheme *runtime.Sch
 // NewCRDViewFromSnapshot creates a CRDView with a pre-configured snapshot (useful for unit testing).
 func NewCRDViewFromSnapshot(snapshot CRDSnapshot) *CRDView {
 	v := &CRDView{
-		crds:         make(map[string]crdRecord),
-		extProcByCRD: make(map[string]extProcCRDEntry),
-		snapshot:     snapshot,
+		crds:               make(map[string]crdRecord),
+		extProcByCRD:       make(map[string]extProcCRDEntry),
+		pendingExtProc:     make(map[string]string),
+		extProcRetryNotify: make(chan struct{}, 1),
+		snapshot:           snapshot,
 	}
 	if snapshot.BundleVersion != "" {
 		v.crds[GatewayCRDName] = crdRecord{
@@ -461,19 +484,19 @@ func (v *CRDView) RegisterWithManager(mgr ctrl.Manager) error {
 	return nil
 }
 
-// Start runs all registered CRD informers until ctx is cancelled.
+// Start runs all registered CRD informers and the ext-proc retry loop until ctx is cancelled.
 func (v *CRDView) Start(ctx context.Context) error {
 	v.mu.RLock()
 	informers := make([]toolscache.SharedIndexInformer, len(v.informers))
 	copy(informers, v.informers)
 	v.mu.RUnlock()
 
-	if len(informers) == 0 {
-		<-ctx.Done()
-		return nil
-	}
-
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		v.runExtProcRetryLoop(ctx)
+	}()
 	for _, inf := range informers {
 		wg.Add(1)
 		go func(inf toolscache.SharedIndexInformer) {
@@ -665,55 +688,104 @@ func (v *CRDView) syncExtProcAnnotation(metaObj *metav1.PartialObjectMetadata) {
 		return
 	}
 
+	v.extProcCallbackMu.Lock()
 	v.mu.Lock()
-	existing, exists := v.extProcByCRD[metaObj.Name]
-	if exists {
-		if existing.service == serviceValue {
-			v.mu.Unlock()
-			return
-		}
-		existing.service = serviceValue
-		v.extProcByCRD[metaObj.Name] = existing
-		callback := v.onExtProcServiceChanged
-		v.mu.Unlock()
+	existingGroupKind, callback, resolved := v.updateResolvedExtProcLocked(metaObj.Name, serviceValue)
+	v.mu.Unlock()
+	if resolved {
 		if callback != nil {
-			callback(existing.groupKind, serviceValue, true)
+			callback(existingGroupKind, serviceValue, true)
 		}
+		v.extProcCallbackMu.Unlock()
 		return
 	}
-	v.mu.Unlock()
+	v.extProcCallbackMu.Unlock()
 
 	groupKind, ok := v.resolveCRDGroupKind(metaObj.Name)
 	if !ok {
-		v.mu.RLock()
-		logger := v.logger
-		v.mu.RUnlock()
-		logger.Info("unable to resolve GroupKind for ext-proc annotated CRD; will retry on update", "crd", metaObj.Name)
+		v.recordPendingExtProc(metaObj.Name, serviceValue)
 		return
 	}
 
+	v.extProcCallbackMu.Lock()
+	defer v.extProcCallbackMu.Unlock()
+
 	v.mu.Lock()
+	_, wasPending := v.pendingExtProc[metaObj.Name]
+	delete(v.pendingExtProc, metaObj.Name)
+	notifyEmpty := wasPending && len(v.pendingExtProc) == 0
 	if previous, found := v.extProcByCRD[metaObj.Name]; found && previous.service == serviceValue && previous.groupKind == groupKind {
 		v.mu.Unlock()
+		if notifyEmpty {
+			v.notifyExtProcRetry()
+		}
 		return
 	}
 	v.extProcByCRD[metaObj.Name] = extProcCRDEntry{
 		groupKind: groupKind,
 		service:   serviceValue,
 	}
-	callback := v.onExtProcServiceChanged
+	callback = v.onExtProcServiceChanged
 	v.mu.Unlock()
 
+	if notifyEmpty {
+		v.notifyExtProcRetry()
+	}
 	if callback != nil {
 		callback(groupKind, serviceValue, true)
 	}
 }
 
-func (v *CRDView) deleteExtProcAnnotation(crdName string) {
+func (v *CRDView) updateResolvedExtProcLocked(crdName, serviceValue string) (schema.GroupKind, func(schema.GroupKind, string, bool), bool) {
+	existing, exists := v.extProcByCRD[crdName]
+	if !exists {
+		return schema.GroupKind{}, nil, false
+	}
+	if existing.service == serviceValue {
+		return existing.groupKind, nil, true
+	}
+	existing.service = serviceValue
+	v.extProcByCRD[crdName] = existing
+	return existing.groupKind, v.onExtProcServiceChanged, true
+}
+
+func (v *CRDView) recordPendingExtProc(crdName, serviceValue string) {
+	v.extProcCallbackMu.Lock()
+	defer v.extProcCallbackMu.Unlock()
+
 	v.mu.Lock()
+	if existingGroupKind, callback, resolved := v.updateResolvedExtProcLocked(crdName, serviceValue); resolved {
+		v.mu.Unlock()
+		if callback != nil {
+			callback(existingGroupKind, serviceValue, true)
+		}
+		return
+	}
+	_, alreadyPending := v.pendingExtProc[crdName]
+	v.pendingExtProc[crdName] = serviceValue
+	logger := v.logger
+	v.mu.Unlock()
+
+	if !alreadyPending {
+		logger.Info("unable to resolve GroupKind for ext-proc annotated CRD; scheduling retry", "crd", crdName)
+		v.notifyExtProcRetry()
+	}
+}
+
+func (v *CRDView) deleteExtProcAnnotation(crdName string) {
+	v.extProcCallbackMu.Lock()
+	defer v.extProcCallbackMu.Unlock()
+
+	v.mu.Lock()
+	_, wasPending := v.pendingExtProc[crdName]
+	delete(v.pendingExtProc, crdName)
+	notifyEmpty := wasPending && len(v.pendingExtProc) == 0
 	existing, exists := v.extProcByCRD[crdName]
 	if !exists {
 		v.mu.Unlock()
+		if notifyEmpty {
+			v.notifyExtProcRetry()
+		}
 		return
 	}
 	delete(v.extProcByCRD, crdName)
@@ -723,6 +795,100 @@ func (v *CRDView) deleteExtProcAnnotation(crdName string) {
 	if callback != nil {
 		callback(existing.groupKind, "", false)
 	}
+}
+
+func (v *CRDView) notifyExtProcRetry() {
+	select {
+	case v.extProcRetryNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (v *CRDView) hasPendingExtProc() bool {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return len(v.pendingExtProc) > 0
+}
+
+func (v *CRDView) runExtProcRetryLoop(ctx context.Context) {
+	backoff := extProcRetryInitialBackoff
+	for {
+		if !v.hasPendingExtProc() {
+			backoff = extProcRetryInitialBackoff
+			select {
+			case <-ctx.Done():
+				return
+			case <-v.extProcRetryNotify:
+			}
+			continue
+		}
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-v.extProcRetryNotify:
+			timer.Stop()
+			backoff = extProcRetryInitialBackoff
+			continue
+		case <-timer.C:
+		}
+
+		if v.retryPendingExtProc(ctx) {
+			backoff = min(backoff*2, extProcRetryMaxBackoff)
+		} else {
+			backoff = extProcRetryInitialBackoff
+		}
+	}
+}
+
+func (v *CRDView) retryPendingExtProc(ctx context.Context) bool {
+	v.mu.RLock()
+	pendingNames := make([]string, 0, len(v.pendingExtProc))
+	for crdName := range v.pendingExtProc {
+		pendingNames = append(pendingNames, crdName)
+	}
+	v.mu.RUnlock()
+
+	anyUnresolved := false
+	for _, crdName := range pendingNames {
+		if ctx.Err() != nil {
+			return false
+		}
+		groupKind, ok := v.resolveCRDGroupKind(crdName)
+		if ctx.Err() != nil {
+			return false
+		}
+		if !ok {
+			anyUnresolved = true
+			continue
+		}
+
+		v.extProcCallbackMu.Lock()
+		v.mu.Lock()
+		serviceValue, stillPending := v.pendingExtProc[crdName]
+		if !stillPending {
+			v.mu.Unlock()
+			v.extProcCallbackMu.Unlock()
+			continue
+		}
+		delete(v.pendingExtProc, crdName)
+		v.extProcByCRD[crdName] = extProcCRDEntry{
+			groupKind: groupKind,
+			service:   serviceValue,
+		}
+		callback := v.onExtProcServiceChanged
+		logger := v.logger
+		v.mu.Unlock()
+
+		logger.Info("resolved GroupKind for ext-proc annotated CRD on retry", "crd", crdName, "groupKind", groupKind.String())
+		if callback != nil {
+			callback(groupKind, serviceValue, true)
+		}
+		v.extProcCallbackMu.Unlock()
+	}
+	return anyUnresolved
 }
 
 func isGatewayAPICRD(name string) bool {

@@ -18,12 +18,16 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/state"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -918,4 +922,372 @@ func TestCRDView_ExtProcDelayedDiscoveryRetryOnUpdate(t *testing.T) {
 		t.Errorf("expected delayed retry to resolve (%v, redirect-system/extproc:9001), got (%v, %q)",
 			vanityGVK.GroupKind(), gotGK, gotSvc)
 	}
+}
+
+type switchableRESTMapper struct {
+	meta.RESTMapper
+	mu         sync.Mutex
+	delegate   meta.RESTMapper
+	onKindsFor func(resource schema.GroupVersionResource)
+}
+
+func (m *switchableRESTMapper) KindsFor(resource schema.GroupVersionResource) ([]schema.GroupVersionKind, error) {
+	m.mu.Lock()
+	hook := m.onKindsFor
+	m.mu.Unlock()
+	if hook != nil {
+		hook(resource)
+	}
+	m.mu.Lock()
+	delegate := m.delegate
+	m.mu.Unlock()
+	return delegate.KindsFor(resource)
+}
+
+func (m *switchableRESTMapper) setDelegate(delegate meta.RESTMapper) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.delegate = delegate
+}
+
+type extProcCallbackEvent struct {
+	groupKind schema.GroupKind
+	service   string
+	present   bool
+}
+
+func startCRDViewForTest(t *testing.T, crdView *CRDView) context.CancelFunc {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- crdView.Start(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("CRDView.Start returned unexpected error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("timed out waiting for CRDView.Start to shut down")
+		}
+	})
+	return cancel
+}
+
+func TestCRDViewExtProcRetryOnDelayedDiscovery(t *testing.T) {
+	vanityGVK := schema.GroupVersion{Group: "redirect.k8s.io", Version: "v1"}.WithKind("VanityRedirect")
+	vanityGK := vanityGVK.GroupKind()
+
+	t.Run("resolves_without_further_crd_watch_events", func(t *testing.T) {
+		var attempts atomic.Int32
+		mapper := &switchableRESTMapper{
+			delegate: newTestRESTMapper(),
+		}
+		mapper.onKindsFor = func(resource schema.GroupVersionResource) {
+			if resource.Resource != "vanityredirects" {
+				return
+			}
+			// Fail initial HandleAdd (1) and first retry (2), then succeed on second retry (3).
+			if attempts.Add(1) == 3 {
+				mapper.setDelegate(newTestRESTMapper(vanityGVK))
+			}
+		}
+
+		crdView := NewCRDViewFromSnapshot(CRDSnapshot{})
+		crdView.SetRESTMapper(mapper)
+
+		events := make(chan extProcCallbackEvent, 4)
+		crdView.SetOnExtProcServiceChanged(func(groupKind schema.GroupKind, service string, present bool) {
+			events <- extProcCallbackEvent{
+				groupKind: groupKind,
+				service:   service,
+				present:   present,
+			}
+		})
+
+		startCRDViewForTest(t, crdView)
+
+		crd := &metav1.PartialObjectMetadata{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "vanityredirects.redirect.k8s.io",
+				ResourceVersion: "1",
+				Annotations: map[string]string{
+					state.ExtProcServiceAnnotation: "redirect-system/extproc:9001",
+				},
+			},
+		}
+		crdView.HandleAdd(crd, false)
+		if len(crdView.ExtProcServices()) != 0 {
+			t.Fatalf("expected 0 resolved ext-proc services before discovery catches up, got %v", crdView.ExtProcServices())
+		}
+
+		select {
+		case event := <-events:
+			if event.groupKind != vanityGK || event.service != "redirect-system/extproc:9001" || !event.present {
+				t.Fatalf("unexpected callback event: got %+v, want (%v, redirect-system/extproc:9001, true)", event, vanityGK)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for delayed ext-proc resolution callback (attempts=%d)", attempts.Load())
+		}
+
+		if got := crdView.ExtProcServices()[vanityGK]; got != "redirect-system/extproc:9001" {
+			t.Errorf("ExtProcServices()[%v] = %q, want redirect-system/extproc:9001", vanityGK, got)
+		}
+	})
+
+	t.Run("applies_latest_service_value_updated_while_pending", func(t *testing.T) {
+		mapper := &switchableRESTMapper{
+			delegate: newTestRESTMapper(),
+		}
+		crdView := NewCRDViewFromSnapshot(CRDSnapshot{})
+		crdView.SetRESTMapper(mapper)
+
+		events := make(chan extProcCallbackEvent, 4)
+		crdView.SetOnExtProcServiceChanged(func(groupKind schema.GroupKind, service string, present bool) {
+			events <- extProcCallbackEvent{
+				groupKind: groupKind,
+				service:   service,
+				present:   present,
+			}
+		})
+
+		startCRDViewForTest(t, crdView)
+
+		crdV1 := &metav1.PartialObjectMetadata{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "vanityredirects.redirect.k8s.io",
+				ResourceVersion: "1",
+				Annotations: map[string]string{
+					state.ExtProcServiceAnnotation: "redirect-system/extproc:9001",
+				},
+			},
+		}
+		crdView.HandleAdd(crdV1, false)
+
+		crdV2 := crdV1.DeepCopy()
+		crdV2.ResourceVersion = "2"
+		crdV2.Annotations[state.ExtProcServiceAnnotation] = "redirect-system/extproc:9002"
+		crdView.HandleUpdate(crdV1, crdV2)
+
+		mapper.setDelegate(newTestRESTMapper(vanityGVK))
+
+		select {
+		case event := <-events:
+			if event.groupKind != vanityGK || event.service != "redirect-system/extproc:9002" || !event.present {
+				t.Fatalf("unexpected callback event: got %+v, want (%v, redirect-system/extproc:9002, true)", event, vanityGK)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for updated ext-proc service callback")
+		}
+
+		if got := crdView.ExtProcServices()[vanityGK]; got != "redirect-system/extproc:9002" {
+			t.Errorf("ExtProcServices()[%v] = %q, want redirect-system/extproc:9002", vanityGK, got)
+		}
+	})
+}
+
+func TestCRDViewExtProcRetryCancelledOnDelete(t *testing.T) {
+	vanityGVK := schema.GroupVersion{Group: "redirect.k8s.io", Version: "v1"}.WithKind("VanityRedirect")
+	goGetGVK := schema.GroupVersion{Group: "redirect.k8s.io", Version: "v1"}.WithKind("GoGetResponder")
+
+	tests := []struct {
+		name   string
+		cancel func(crdView *CRDView, crd *metav1.PartialObjectMetadata)
+	}{
+		{
+			name: "crd_deleted_before_discovery_ready",
+			cancel: func(crdView *CRDView, crd *metav1.PartialObjectMetadata) {
+				crdView.HandleDelete(crd)
+			},
+		},
+		{
+			name: "annotation_removed_before_discovery_ready",
+			cancel: func(crdView *CRDView, crd *metav1.PartialObjectMetadata) {
+				withoutAnnotation := &metav1.PartialObjectMetadata{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            crd.Name,
+						ResourceVersion: "2",
+					},
+				}
+				crdView.HandleUpdate(crd, withoutAnnotation)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var vanityAttempts atomic.Int32
+			retried := make(chan struct{}, 1)
+			mapper := &switchableRESTMapper{
+				delegate: newTestRESTMapper(),
+				onKindsFor: func(resource schema.GroupVersionResource) {
+					if resource.Resource == "vanityredirects" && vanityAttempts.Add(1) == 2 {
+						select {
+						case retried <- struct{}{}:
+						default:
+						}
+					}
+				},
+			}
+
+			crdView := NewCRDViewFromSnapshot(CRDSnapshot{})
+			crdView.SetRESTMapper(mapper)
+
+			events := make(chan extProcCallbackEvent, 4)
+			crdView.SetOnExtProcServiceChanged(func(groupKind schema.GroupKind, service string, present bool) {
+				events <- extProcCallbackEvent{
+					groupKind: groupKind,
+					service:   service,
+					present:   present,
+				}
+			})
+
+			startCRDViewForTest(t, crdView)
+
+			cancelledCRD := &metav1.PartialObjectMetadata{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "vanityredirects.redirect.k8s.io",
+					ResourceVersion: "1",
+					Annotations: map[string]string{
+						state.ExtProcServiceAnnotation: "redirect-system/extproc:9001",
+					},
+				},
+			}
+			crdView.HandleAdd(cancelledCRD, false)
+
+			// Wait until the retry loop actively retries the unresolved CRD.
+			select {
+			case <-retried:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for retry attempt on unresolved CRD")
+			}
+
+			tc.cancel(crdView, cancelledCRD)
+
+			// Add a sentinel CRD while discovery is still empty, then enable discovery
+			// for both CRDs so a full retry pass runs after cancellation.
+			sentinelCRD := &metav1.PartialObjectMetadata{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "gogetresponders.redirect.k8s.io",
+					ResourceVersion: "1",
+					Annotations: map[string]string{
+						state.ExtProcServiceAnnotation: "redirect-system/extproc:9002",
+					},
+				},
+			}
+			crdView.HandleAdd(sentinelCRD, false)
+			mapper.setDelegate(newTestRESTMapper(vanityGVK, goGetGVK))
+
+			select {
+			case event := <-events:
+				if event.groupKind != goGetGVK.GroupKind() || event.service != "redirect-system/extproc:9002" || !event.present {
+					t.Fatalf("unexpected callback event: got %+v, want only sentinel (%v, redirect-system/extproc:9002, true)",
+						event, goGetGVK.GroupKind())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for sentinel CRD resolution")
+			}
+
+			select {
+			case extra := <-events:
+				t.Fatalf("unexpected extra callback after cancellation: %+v", extra)
+			default:
+			}
+
+			services := crdView.ExtProcServices()
+			if len(services) != 1 || services[goGetGVK.GroupKind()] != "redirect-system/extproc:9002" {
+				t.Errorf("ExtProcServices() = %v, want only %v", services, goGetGVK.GroupKind())
+			}
+		})
+	}
+
+	t.Run("crd_deleted_during_in_flight_resolution", func(t *testing.T) {
+		var attempts atomic.Int32
+		cancelledCRD := &metav1.PartialObjectMetadata{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "vanityredirects.redirect.k8s.io",
+				ResourceVersion: "1",
+				Annotations: map[string]string{
+					state.ExtProcServiceAnnotation: "redirect-system/extproc:9001",
+				},
+			},
+		}
+
+		crdView := NewCRDViewFromSnapshot(CRDSnapshot{})
+		inFlightDone := make(chan struct{}, 1)
+		mapper := &switchableRESTMapper{
+			delegate: newTestRESTMapper(),
+		}
+		mapper.onKindsFor = func(resource schema.GroupVersionResource) {
+			if resource.Resource != "vanityredirects" {
+				return
+			}
+			// On the retry attempt, delete the CRD before returning the newly ready discovery result.
+			if attempts.Add(1) == 2 {
+				crdView.HandleDelete(cancelledCRD)
+				mapper.setDelegate(newTestRESTMapper(vanityGVK))
+				select {
+				case inFlightDone <- struct{}{}:
+				default:
+				}
+			}
+		}
+		crdView.SetRESTMapper(mapper)
+
+		events := make(chan extProcCallbackEvent, 4)
+		crdView.SetOnExtProcServiceChanged(func(groupKind schema.GroupKind, service string, present bool) {
+			events <- extProcCallbackEvent{
+				groupKind: groupKind,
+				service:   service,
+				present:   present,
+			}
+		})
+
+		startCRDViewForTest(t, crdView)
+		crdView.HandleAdd(cancelledCRD, false)
+
+		select {
+		case <-inFlightDone:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for in-flight retry cancellation")
+		}
+
+		// Queue a sentinel CRD while only vanityGVK is in discovery, then expose goGetGVK
+		// so the sentinel resolves in a subsequent retry pass after the in-flight pass completes.
+		sentinelCRD := &metav1.PartialObjectMetadata{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "gogetresponders.redirect.k8s.io",
+				ResourceVersion: "1",
+				Annotations: map[string]string{
+					state.ExtProcServiceAnnotation: "redirect-system/extproc:9002",
+				},
+			},
+		}
+		crdView.HandleAdd(sentinelCRD, false)
+		mapper.setDelegate(newTestRESTMapper(vanityGVK, goGetGVK))
+
+		select {
+		case event := <-events:
+			if event.groupKind != goGetGVK.GroupKind() || event.service != "redirect-system/extproc:9002" || !event.present {
+				t.Fatalf("unexpected callback event: got %+v, want only sentinel (%v, redirect-system/extproc:9002, true)",
+					event, goGetGVK.GroupKind())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for sentinel CRD callback")
+		}
+
+		select {
+		case extra := <-events:
+			t.Fatalf("unexpected extra callback after in-flight delete: %+v", extra)
+		default:
+		}
+
+		services := crdView.ExtProcServices()
+		if len(services) != 1 || services[goGetGVK.GroupKind()] != "redirect-system/extproc:9002" {
+			t.Errorf("ExtProcServices() = %v, want only %v", services, goGetGVK.GroupKind())
+		}
+	})
 }
