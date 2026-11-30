@@ -272,15 +272,16 @@ type extProcCRDEntry struct {
 //   - A CRD name appears in at most one of extProcByCRD or pendingExtProc. Every
 //     transition between the two maps happens under mu.
 type CRDView struct {
+	// extProcCallbackMu serializes ext-proc state commits and onExtProcServiceChanged callbacks.
 	extProcCallbackMu sync.Mutex
 
 	// mu guards crds, extProcByCRD, pendingExtProc, snapshot, mapper, callbacks,
 	// informers, registration, and logger.
-	mu                      sync.RWMutex
-	crds                    map[string]crdRecord
-	extProcByCRD            map[string]extProcCRDEntry
+	mu           sync.RWMutex
+	crds         map[string]crdRecord
+	extProcByCRD map[string]extProcCRDEntry
+	// pendingExtProc maps an unresolved CRD name to its ext-proc-service annotation value.
 	pendingExtProc          map[string]string
-	extProcRetryNotify      chan struct{}
 	snapshot                CRDSnapshot
 	mapper                  meta.RESTMapper
 	onBundleVersionChanged  func(newVersion string)
@@ -288,6 +289,9 @@ type CRDView struct {
 	informers               []toolscache.SharedIndexInformer
 	registration            toolscache.ResourceEventHandlerRegistration
 	logger                  logr.Logger
+
+	// extProcRetryNotify is an immutable 1-buffered channel that wakes the retry loop.
+	extProcRetryNotify chan struct{}
 
 	crdChanges atomic.Uint64
 }
@@ -801,6 +805,7 @@ func (v *CRDView) notifyExtProcRetry() {
 	select {
 	case v.extProcRetryNotify <- struct{}{}:
 	default:
+		// A wake-up is already queued in the 1-buffered channel, so dropping a duplicate send is safe.
 	}
 }
 
