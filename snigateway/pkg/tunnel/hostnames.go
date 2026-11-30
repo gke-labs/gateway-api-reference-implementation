@@ -41,7 +41,7 @@ func ExtractHostnames(gateways []*gatewayv1.Gateway) []string {
 			}
 
 			if l.Hostname == nil || strings.TrimSpace(string(*l.Hostname)) == "" {
-				klog.Infof("Skipping listener %q on Gateway %s/%s: HTTPS/TLS listener has no hostname and cannot be routed by SNI",
+				klog.Infof("Skipping listener %q on Gateway %s/%s: HTTPS/TLS listener has no hostname, so the frontend cannot route it by SNI or Host header",
 					l.Name, gw.Namespace, gw.Name)
 				continue
 			}

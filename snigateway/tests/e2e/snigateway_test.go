@@ -66,6 +66,7 @@ func TestSNIGateway(t *testing.T) {
 
 	// 6. Deploy snigateway controller with 2 replicas
 	frontendAddr := fmt.Sprintf("snigateway-frontend.%s.svc.cluster.local:443", frontendNS)
+	frontendHTTPAddr := fmt.Sprintf("snigateway-frontend.%s.svc.cluster.local:80", frontendNS)
 	h.DeploySNIGatewayController(infraCerts, frontendAddr, 2)
 	t.Cleanup(func() {
 		h.RunCmd("kubectl", "delete", "deployment", "snigateway-controller", "--namespace=default", "--ignore-not-found")
@@ -229,6 +230,53 @@ func TestSNIGateway(t *testing.T) {
 		}
 		if !strings.Contains(logs, "PeerCertSubjectCN: echo2.snigateway.test") && !strings.Contains(logs, "PeerCertDNSNames: echo2.snigateway.test") {
 			t.Errorf("Expected presented cert to be Gateway listener cert for echo2.snigateway.test, got: %s", logs)
+		}
+
+		// Gateway with only an HTTP listener for its own hostname routes plain HTTP through the frontend
+		httpOnlyHost := "http-only.snigateway.test"
+		httpOnlyGW := "http-only-gw"
+		httpOnlyRoute := "http-only-route"
+		httpOnlyPod := "sni-client-http-only"
+
+		t.Cleanup(func() {
+			h.DeletePod(httpOnlyPod)
+			h.RunCmd("kubectl", "delete", "httproute", httpOnlyRoute, "--namespace=default", "--ignore-not-found")
+			h.RunCmd("kubectl", "delete", "gateway", httpOnlyGW, "--namespace=default", "--ignore-not-found")
+		})
+
+		h.KubectlApplyContent(fmt.Sprintf(`
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: %s
+  namespace: default
+spec:
+  gatewayClassName: snigateway
+  listeners:
+  - name: http
+    protocol: HTTP
+    port: 80
+    hostname: %s
+`, httpOnlyGW, httpOnlyHost))
+		h.KubectlApplyContent(h.SNIHTTPRouteManifest(httpOnlyRoute, httpOnlyGW, httpOnlyHost, "backend", 8080))
+
+		time.Sleep(5 * time.Second)
+
+		h.DeletePod(httpOnlyPod)
+		h.KubectlApplyContent(h.SNIClientPodManifest(httpOnlyPod, []string{
+			"client",
+			"--connect-to=" + frontendHTTPAddr,
+			fmt.Sprintf("http://%s/", httpOnlyHost),
+		}))
+		h.WaitForPodSuccess(httpOnlyPod, 1*time.Minute)
+		httpLogs := h.GetPodLogs(httpOnlyPod)
+		t.Logf("HTTP-only client logs: %s", httpLogs)
+
+		if !strings.Contains(httpLogs, "Status: 200 OK") {
+			t.Errorf("Expected 200 OK for HTTP-only Gateway, got: %s", httpLogs)
+		}
+		if !strings.Contains(httpLogs, fmt.Sprintf("\"hostname\":\"%s\"", httpOnlyHost)) && !strings.Contains(httpLogs, fmt.Sprintf("\"host\": \"%s\"", httpOnlyHost)) {
+			t.Errorf("Expected hostname %s in response body, got: %s", httpOnlyHost, httpLogs)
 		}
 	})
 

@@ -208,10 +208,14 @@ spec:
         - "--server-cert=/etc/snigateway-frontend/certs/server.crt"
         - "--server-key=/etc/snigateway-frontend/certs/server.key"
         - "--listen=:443"
+        - "--listen-http=:80"
         - "--internal-hostname=snigateway.internal"
         ports:
         - containerPort: 443
           name: https
+          protocol: TCP
+        - containerPort: 80
+          name: http
           protocol: TCP
         - containerPort: 51820
           name: wireguard
@@ -238,6 +242,10 @@ spec:
     targetPort: 443
     protocol: TCP
     name: https
+  - port: 80
+    targetPort: 80
+    protocol: TCP
+    name: http
   - port: 51820
     targetPort: 51820
     protocol: UDP
