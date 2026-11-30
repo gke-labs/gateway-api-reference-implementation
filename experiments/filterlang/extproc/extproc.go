@@ -16,6 +16,7 @@ package extproc
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -53,7 +54,10 @@ type programKey struct {
 //   - Set deletes the key when program is nil so Get never returns a nil
 //     program with ok set to true.
 type ProgramStore struct {
-	mu       sync.RWMutex
+	// mu guards programs.
+	mu sync.RWMutex
+
+	// programs maps (namespace, name) keys to compiled filterlang programs.
 	programs map[programKey]*filterlang.Program
 }
 
@@ -142,7 +146,11 @@ func (s *Server) processRequest(request *extprocv3.ProcessingRequest) *extprocv3
 	if !found || program == nil {
 		return errorResponse("no program registered for extension")
 	}
-	action, err := program.Eval(buildFilterRequest(requestHeaders.GetHeaders().GetHeaders()), s.limits)
+	filterRequest, err := buildFilterRequest(requestHeaders.GetHeaders().GetHeaders())
+	if err != nil {
+		return errorResponse(err.Error())
+	}
+	action, err := program.Eval(filterRequest, s.limits)
 	if err != nil {
 		return errorResponse(err.Error())
 	}
@@ -160,9 +168,10 @@ func lookupExtensionKey(attributes map[string]*structpb.Struct) (string, string,
 	return namespace, name, namespace != "" && name != ""
 }
 
-func buildFilterRequest(headerList []*corev3.HeaderValue) filterlang.Request {
+func buildFilterRequest(headerList []*corev3.HeaderValue) (filterlang.Request, error) {
 	headers := make(map[string]string, len(headerList))
 	var request filterlang.Request
+	var sawPath bool
 	for _, header := range headerList {
 		if header == nil {
 			continue
@@ -176,15 +185,22 @@ func buildFilterRequest(headerList []*corev3.HeaderValue) filterlang.Request {
 			}
 		case ":scheme":
 			if request.Scheme == "" {
-				request.Scheme = value
+				request.Scheme = strings.ToLower(value)
 			}
 		case ":authority":
 			if request.Host == "" {
 				request.Host = value
 			}
 		case ":path":
-			if request.Path == "" && request.RawQuery == "" {
-				request.Path, request.RawQuery, _ = strings.Cut(value, "?")
+			if !sawPath {
+				sawPath = true
+				rawPath, rawQuery, _ := strings.Cut(value, "?")
+				decodedPath, err := url.PathUnescape(rawPath)
+				if err != nil {
+					return filterlang.Request{}, fmt.Errorf("decoding :path: %w", err)
+				}
+				request.Path = decodedPath
+				request.RawQuery = rawQuery
 			}
 		default:
 			if key == "" || strings.HasPrefix(key, ":") {
@@ -198,8 +214,7 @@ func buildFilterRequest(headerList []*corev3.HeaderValue) filterlang.Request {
 	if len(headers) > 0 {
 		request.Headers = headers
 	}
-	request.Query = parseFirstQueryValues(request.RawQuery)
-	return request
+	return request, nil
 }
 
 func headerValueString(header *corev3.HeaderValue) string {
@@ -207,23 +222,6 @@ func headerValueString(header *corev3.HeaderValue) string {
 		return string(header.GetRawValue())
 	}
 	return header.GetValue()
-}
-
-func parseFirstQueryValues(rawQuery string) map[string]string {
-	if rawQuery == "" {
-		return nil
-	}
-	parsed := (&url.URL{RawQuery: rawQuery}).Query()
-	if len(parsed) == 0 {
-		return nil
-	}
-	query := make(map[string]string, len(parsed))
-	for key, values := range parsed {
-		if len(values) > 0 {
-			query[key] = values[0]
-		}
-	}
-	return query
 }
 
 func actionToResponse(action filterlang.Action) *extprocv3.ProcessingResponse {

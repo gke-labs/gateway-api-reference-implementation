@@ -27,6 +27,7 @@ import (
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/gke-labs/gateway-api-reference-implementation/experiments/filterlang"
 	"github.com/gke-labs/gateway-api-reference-implementation/experiments/filterlang/extproc"
+	"github.com/gke-labs/gateway-api-reference-implementation/pkg/proxy"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
@@ -95,7 +96,7 @@ func makeProcessingRequest(t *testing.T, namespace, name string, headers []*core
 			t.Fatalf("building attributes struct: %v", err)
 		}
 		attributes = map[string]*structpb.Struct{
-			extproc.AttributesKey: attributeStruct,
+			proxy.ExtProcAttributesKey: attributeStruct,
 		}
 	}
 	return &extprocv3.ProcessingRequest{
@@ -146,36 +147,56 @@ def handle(request):
 `))
 	client := startTestServer(t, store, filterlang.EvalLimits{})
 
-	response := mustProcess(t, client, makeProcessingRequest(t, "k8s-io", "git-k8s-io", []*corev3.HeaderValue{
-		{Key: ":method", RawValue: []byte(http.MethodGet)},
-		{Key: ":scheme", RawValue: []byte("https")},
-		{Key: ":authority", RawValue: []byte("git.k8s.io")},
-		{Key: ":path", RawValue: []byte("/kubernetes/")},
-	}))
+	testCases := []struct {
+		name         string
+		rawPath      string
+		wantLocation string
+	}{
+		{
+			name:         "plain path",
+			rawPath:      "/kubernetes/",
+			wantLocation: "https://github.com/kubernetes/kubernetes",
+		},
+		{
+			name:         "percent-encoded path is decoded before script sees it",
+			rawPath:      "/my%20repo/",
+			wantLocation: "https://github.com/kubernetes/my%20repo",
+		},
+	}
 
-	immediate := response.GetImmediateResponse()
-	if immediate == nil {
-		t.Fatalf("expected ImmediateResponse, got %T", response.GetResponse())
-	}
-	if immediate.GetStatus().GetCode() != typev3.StatusCode_MovedPermanently {
-		t.Fatalf("status = %v, want %v", immediate.GetStatus().GetCode(), typev3.StatusCode_MovedPermanently)
-	}
-	setHeaders := immediate.GetHeaders().GetSetHeaders()
-	if len(setHeaders) != 1 {
-		t.Fatalf("len(set_headers) = %d, want 1", len(setHeaders))
-	}
-	if setHeaders[0].GetHeader().GetKey() != "Location" {
-		t.Errorf("header key = %q, want Location", setHeaders[0].GetHeader().GetKey())
-	}
-	wantLocation := "https://github.com/kubernetes/kubernetes"
-	if got := string(setHeaders[0].GetHeader().GetRawValue()); got != wantLocation {
-		t.Errorf("Location = %q, want %q", got, wantLocation)
-	}
-	if setHeaders[0].GetAppendAction() != corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD {
-		t.Errorf("append_action = %v, want OVERWRITE_IF_EXISTS_OR_ADD", setHeaders[0].GetAppendAction())
-	}
-	if len(immediate.GetBody()) != 0 {
-		t.Errorf("expected empty body for redirect, got %q", string(immediate.GetBody()))
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			response := mustProcess(t, client, makeProcessingRequest(t, "k8s-io", "git-k8s-io", []*corev3.HeaderValue{
+				{Key: ":method", RawValue: []byte(http.MethodGet)},
+				{Key: ":scheme", RawValue: []byte("https")},
+				{Key: ":authority", RawValue: []byte("git.k8s.io")},
+				{Key: ":path", RawValue: []byte(testCase.rawPath)},
+			}))
+
+			immediate := response.GetImmediateResponse()
+			if immediate == nil {
+				t.Fatalf("expected ImmediateResponse, got %T", response.GetResponse())
+			}
+			if immediate.GetStatus().GetCode() != typev3.StatusCode_MovedPermanently {
+				t.Fatalf("status = %v, want %v", immediate.GetStatus().GetCode(), typev3.StatusCode_MovedPermanently)
+			}
+			setHeaders := immediate.GetHeaders().GetSetHeaders()
+			if len(setHeaders) != 1 {
+				t.Fatalf("len(set_headers) = %d, want 1", len(setHeaders))
+			}
+			if setHeaders[0].GetHeader().GetKey() != "Location" {
+				t.Errorf("header key = %q, want Location", setHeaders[0].GetHeader().GetKey())
+			}
+			if got := string(setHeaders[0].GetHeader().GetRawValue()); got != testCase.wantLocation {
+				t.Errorf("Location = %q, want %q", got, testCase.wantLocation)
+			}
+			if setHeaders[0].GetAppendAction() != corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD {
+				t.Errorf("append_action = %v, want OVERWRITE_IF_EXISTS_OR_ADD", setHeaders[0].GetAppendAction())
+			}
+			if len(immediate.GetBody()) != 0 {
+				t.Errorf("expected empty body for redirect, got %q", string(immediate.GetBody()))
+			}
+		})
 	}
 }
 
@@ -197,7 +218,7 @@ func TestExtProcRespond(t *testing.T) {
 
 	response := mustProcess(t, client, makeProcessingRequest(t, "k8s-io", "go-get", []*corev3.HeaderValue{
 		{Key: ":method", RawValue: []byte(http.MethodGet)},
-		{Key: ":scheme", Value: "https"},
+		{Key: ":scheme", Value: "HTTPS"},
 		{Key: ":authority", RawValue: []byte("K8S.IO:443")},
 		{Key: ":path", RawValue: []byte("/client-go?go-get=1&go-get=2")},
 		{Key: "X-Custom", RawValue: []byte("first")},
@@ -309,6 +330,15 @@ func TestExtProcErrors(t *testing.T) {
 		{
 			name:    "runtime division by zero",
 			request: makeProcessingRequest(t, "default", "runtime-error", baseHeaders),
+		},
+		{
+			name: "malformed percent-encoded path",
+			request: makeProcessingRequest(t, "default", "healthy", []*corev3.HeaderValue{
+				{Key: ":method", RawValue: []byte(http.MethodGet)},
+				{Key: ":scheme", RawValue: []byte("http")},
+				{Key: ":authority", RawValue: []byte("example.com")},
+				{Key: ":path", RawValue: []byte("/%ZZ")},
+			}),
 		},
 		{
 			name:    "missing request headers payload",
