@@ -110,22 +110,31 @@ func TestGitK8sIO(t *testing.T) {
 }
 
 func TestTrailingSlashSensitivity(t *testing.T) {
-	// Matches ci-test.k8s.io/e2e/ vs ci-test.k8s.io/e2e/file from #1601.
+	// Matches ci-test.k8s.io directory vs file redirects at arbitrary depth from #1601.
+	// Declare /{path=**} first to confirm specificity puts / and /{dir=**}/ ahead of it.
 	matcher, err := pathtemplate.NewMatcher(
 		pathtemplate.Rule{
-			Pattern: "/e2e/{file=**}",
+			Pattern: "/{path=**}",
 			Target: pathtemplate.Target{
 				Scheme:   "https",
 				Hostname: "storage.googleapis.com",
-				Path:     "/kubernetes-ci-logs/e2e/{file}",
+				Path:     "/kubernetes-ci-logs/{path}",
 			},
 		},
 		pathtemplate.Rule{
-			Pattern: "/e2e/",
+			Pattern: "/{dir=**}/",
 			Target: pathtemplate.Target{
 				Scheme:   "https",
 				Hostname: "gcsweb.k8s.io",
-				Path:     "/gcs/kubernetes-ci-logs/e2e/",
+				Path:     "/gcs/kubernetes-ci-logs/{dir}/",
+			},
+		},
+		pathtemplate.Rule{
+			Pattern: "/",
+			Target: pathtemplate.Target{
+				Scheme:   "https",
+				Hostname: "gcsweb.k8s.io",
+				Path:     "/gcs/kubernetes-ci-logs/",
 			},
 		},
 	)
@@ -133,20 +142,90 @@ func TestTrailingSlashSensitivity(t *testing.T) {
 		t.Fatalf("NewMatcher failed: %v", err)
 	}
 
-	got, ok := matcher.Match("/e2e/", "")
-	if !ok || got != "https://gcsweb.k8s.io/gcs/kubernetes-ci-logs/e2e/" {
-		t.Errorf("Match(/e2e/) = (%q, %v), want gcsweb directory redirect", got, ok)
+	cases := []struct {
+		name string
+		path string
+		want string
+		ok   bool
+	}{
+		{
+			name: "root directory",
+			path: "/",
+			want: "https://gcsweb.k8s.io/gcs/kubernetes-ci-logs/",
+			ok:   true,
+		},
+		{
+			name: "top-level directory",
+			path: "/e2e/",
+			want: "https://gcsweb.k8s.io/gcs/kubernetes-ci-logs/e2e/",
+			ok:   true,
+		},
+		{
+			name: "nested directory",
+			path: "/e2e/pr-logs/123/",
+			want: "https://gcsweb.k8s.io/gcs/kubernetes-ci-logs/e2e/pr-logs/123/",
+			ok:   true,
+		},
+		{
+			name: "file under directory",
+			path: "/e2e/build-log.txt",
+			want: "https://storage.googleapis.com/kubernetes-ci-logs/e2e/build-log.txt",
+			ok:   true,
+		},
+		{
+			name: "top-level path without trailing slash",
+			path: "/e2e",
+			want: "https://storage.googleapis.com/kubernetes-ci-logs/e2e",
+			ok:   true,
+		},
+		{
+			name: "leading empty segment is rejected",
+			path: "//evil.com/",
+			ok:   false,
+		},
 	}
 
-	got, ok = matcher.Match("/e2e/build-log.txt", "")
-	if !ok || got != "https://storage.googleapis.com/kubernetes-ci-logs/e2e/build-log.txt" {
-		t.Errorf("Match(/e2e/build-log.txt) = (%q, %v), want file redirect", got, ok)
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			got, ok := matcher.Match(testCase.path, "")
+			if ok != testCase.ok || got != testCase.want {
+				t.Errorf("Match(%q) = (%q, %v), want (%q, %v)", testCase.path, got, ok, testCase.want, testCase.ok)
+			}
+		})
 	}
 
-	// Without a /e2e rule, /e2e matches /e2e/{file=**} with zero trailing segments.
-	got, ok = matcher.Match("/e2e", "")
-	if !ok || got != "https://storage.googleapis.com/kubernetes-ci-logs/e2e/" {
-		t.Errorf("Match(/e2e) = (%q, %v), want zero-segment wildcard match", got, ok)
+	// Trailing-slash multi-segment wildcards require at least one segment before "/".
+	directoryTemplate, err := pathtemplate.Parse("/e2e/{dir=**}/")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	for _, nonMatch := range []string{"/e2e", "/e2e/", "/e2e//", "/e2e/file.txt", "/e2e//sub/"} {
+		if _, ok := directoryTemplate.Match(nonMatch); ok {
+			t.Errorf("expected %q not to match /e2e/{dir=**}/", nonMatch)
+		}
+	}
+	if captures, ok := directoryTemplate.Match("/e2e/sub/deep/"); !ok || captures["dir"] != "sub/deep" {
+		t.Errorf("Match(/e2e/sub/deep/) = (%v, %v), want (dir=sub/deep, true)", captures, ok)
+	}
+
+	// Open multi-segment wildcards still match zero trailing segments.
+	openTemplate, err := pathtemplate.Parse("/e2e/{file=**}")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if captures, ok := openTemplate.Match("/e2e"); !ok || captures["file"] != "" {
+		t.Errorf("Match(/e2e) = (%v, %v), want (file=\"\", true)", captures, ok)
+	}
+
+	anonymousDirectory, err := pathtemplate.Parse("/**/")
+	if err != nil {
+		t.Fatalf("Parse(/**/) failed: %v", err)
+	}
+	if _, ok := anonymousDirectory.Match("/"); ok {
+		t.Errorf("expected / not to match /**/")
+	}
+	if _, ok := anonymousDirectory.Match("/a/b/"); !ok {
+		t.Errorf("expected /a/b/ to match /**/")
 	}
 }
 
@@ -209,15 +288,17 @@ func TestGoK8sIOOwners(t *testing.T) {
 }
 
 func TestRelK8sIORetro(t *testing.T) {
-	matcher, err := pathtemplate.NewMatcher(pathtemplate.Rule{
-		Pattern: "/{ver}/retro",
-		Target: pathtemplate.Target{
-			Scheme:   "https",
-			Hostname: "github.com",
-			Path:     "/kubernetes/sig-release/tree/master/releases/release-{ver}/links.md",
-			Fragment: "retro",
-		},
-	})
+	// Declare bare /{ver}/retro before /v{ver}/retro to confirm the prefixed rule wins.
+	target := pathtemplate.Target{
+		Scheme:   "https",
+		Hostname: "github.com",
+		Path:     "/kubernetes/sig-release/tree/master/releases/release-{ver}/links.md",
+		Fragment: "retro",
+	}
+	matcher, err := pathtemplate.NewMatcher(
+		pathtemplate.Rule{Pattern: "/{ver}/retro", Target: target},
+		pathtemplate.Rule{Pattern: "/v{ver}/retro", Target: target},
+	)
 	if err != nil {
 		t.Fatalf("NewMatcher failed: %v", err)
 	}
@@ -234,15 +315,13 @@ func TestRelK8sIORetro(t *testing.T) {
 			want: "https://github.com/kubernetes/sig-release/tree/master/releases/release-1.32/links.md#retro",
 		},
 		{
-			// Segment-scoped {ver} captures the full segment rather than stripping a
-			// leading "v" prefix as regex ^/v?([0-9]+\.[0-9]+)/retro$ would.
-			name: "leading v is captured verbatim by segment-scoped variable",
+			name: "leading v prefix is stripped by /v{ver}/retro",
 			path: "/v1.32/retro",
-			want: "https://github.com/kubernetes/sig-release/tree/master/releases/release-v1.32/links.md#retro",
+			want: "https://github.com/kubernetes/sig-release/tree/master/releases/release-1.32/links.md#retro",
 		},
 		{
 			name:  "incoming query appears before fragment",
-			path:  "/1.32/retro",
+			path:  "/v1.32/retro",
 			query: "plain=1",
 			want:  "https://github.com/kubernetes/sig-release/tree/master/releases/release-1.32/links.md?plain=1#retro",
 		},
@@ -255,6 +334,74 @@ func TestRelK8sIORetro(t *testing.T) {
 				t.Errorf("Match(%q, %q) = (%q, %v), want (%q, true)", testCase.path, testCase.query, got, ok, testCase.want)
 			}
 		})
+	}
+}
+
+func TestIntraSegmentAffixes(t *testing.T) {
+	matcher, err := pathtemplate.NewMatcher(
+		pathtemplate.Rule{
+			Pattern: "/{name}",
+			Target:  pathtemplate.Target{Path: "/bare/{name}"},
+		},
+		pathtemplate.Rule{
+			Pattern: "/{name}.gz",
+			Target:  pathtemplate.Target{Path: "/gz/{name}"},
+		},
+		pathtemplate.Rule{
+			Pattern: "/{name}.tar.gz",
+			Target:  pathtemplate.Target{Path: "/targz/{name}"},
+		},
+		pathtemplate.Rule{
+			Pattern: "/release-{version=*}.tar.gz",
+			Target:  pathtemplate.Target{Path: "/release/{version}"},
+		},
+		pathtemplate.Rule{
+			Pattern: "/legacy/*.html",
+			Target:  pathtemplate.Target{Path: "/docs"},
+		},
+		pathtemplate.Rule{
+			Pattern: "/v*/old",
+			Target:  pathtemplate.Target{Path: "/archived"},
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewMatcher failed: %v", err)
+	}
+
+	cases := []struct {
+		path string
+		want string
+		ok   bool
+	}{
+		{"/release-1.32.tar.gz", "/release/1.32", true},
+		{"/archive.tar.gz", "/targz/archive", true},
+		{"/notes.gz", "/gz/notes", true},
+		{"/plain", "/bare/plain", true},
+		{"/.gz", "/bare/.gz", true},
+		{"/legacy/index.html", "/docs", true},
+		{"/legacy/.html", "", false},
+		{"/v1/old", "/archived", true},
+		{"/v/old", "", false},
+	}
+	for _, testCase := range cases {
+		got, ok := matcher.Match(testCase.path, "")
+		if ok != testCase.ok || got != testCase.want {
+			t.Errorf("Match(%q) = (%q, %v), want (%q, %v)", testCase.path, got, ok, testCase.want, testCase.ok)
+		}
+	}
+
+	// Overlapping prefix and suffix require at least one byte between them.
+	overlap, err := pathtemplate.Parse("/a{mid}a")
+	if err != nil {
+		t.Fatalf("Parse(/a{mid}a) failed: %v", err)
+	}
+	for _, nonMatch := range []string{"/a", "/aa"} {
+		if _, ok := overlap.Match(nonMatch); ok {
+			t.Errorf("expected %q not to match /a{mid}a", nonMatch)
+		}
+	}
+	if captures, ok := overlap.Match("/aba"); !ok || captures["mid"] != "b" {
+		t.Errorf("Match(/aba) = (%v, %v), want (mid=b, true)", captures, ok)
 	}
 }
 
@@ -519,14 +666,26 @@ func TestCompareSpecificity(t *testing.T) {
 		want  int
 	}{
 		{"/a/b", "/a/{x}", -1},
+		{"/v1.32/retro", "/v{ver}/retro", -1},
+		{"/v1.{minor}/retro", "/v{ver}/retro", -1},
+		{"/v{ver}/retro", "/{ver}/retro", -1},
+		{"/{name}.tar.gz", "/{name}.gz", -1},
 		{"/a/{x}", "/a/{x=**}", -1},
 		{"/{repo}", "/{repo}/{path=**}", -1},
+		{"/", "/{dir=**}/", -1},
 		{"/", "/{path=**}", -1},
+		{"/{repo}/", "/{dir=**}/", -1},
+		{"/{dir=**}/", "/{path=**}", -1},
+		{"/e2e/", "/e2e/{dir=**}/", -1},
+		{"/e2e/{dir=**}/", "/e2e/{file=**}", -1},
 		{"/a/{x}", "/{x}/a", -1},
 		{"/{a}", "/{b}", 0},
 		{"/{a=*}", "/{b}", 0},
 		{"/{a=**}", "/{b=**}", 0},
+		{"/{a=**}/", "/**/", 0},
+		{"/a{x}", "/{x}b", 0},
 		{"/a/{x=**}", "/a/{x}", 1},
+		{"/{path=**}", "/{dir=**}/", 1},
 	}
 
 	for _, testCase := range cases {
@@ -564,18 +723,23 @@ func TestInvalidTemplates(t *testing.T) {
 		"/{a.}",
 		"/{unclosed",
 		"/stray}",
-		"/pre{a}",
-		"/{a}suf",
 		"/{a}{b}",
-		"/foo*",
+		"/{a}-{b}",
+		"/*{a}",
+		"/{a}*",
+		"/*a*",
+		"/pre{a=**}",
+		"/{a=**}suf",
+		"/foo**",
+		"/**bar",
 		"/***",
 		"/{a}/{a}",
 		"/{a}/{a=**}",
 		"/{a=**}/tail",
 		"/{a=**}/{b}",
-		"/{a=**}/",
+		"/{a=**}//",
 		"/**/tail",
-		"/**/",
+		"/**//",
 	}
 
 	for _, pattern := range invalidPatterns {
@@ -740,6 +904,19 @@ func TestRelativeTargetMultiSegmentSafeCases(t *testing.T) {
 	}
 	if got, ok := relativeMatcher.Match("/evil.com/sub/page", ""); !ok || got != "/sub/page" {
 		t.Errorf("Match(/evil.com/sub/page) = (%q, %v), want (\"/sub/page\", true)", got, ok)
+	}
+
+	// Trailing-slash multi-segment captures are non-empty and never start with "/",
+	// so relative target "/{dir}/index.html" cannot expand to "//".
+	directoryMatcher, err := pathtemplate.NewMatcher(pathtemplate.Rule{
+		Pattern: "/{dir=**}/",
+		Target:  pathtemplate.Target{Path: "/{dir}/index.html"},
+	})
+	if err != nil {
+		t.Fatalf("NewMatcher failed for trailing-slash multi-segment relative target: %v", err)
+	}
+	if got, ok := directoryMatcher.Match("/docs/guide/", ""); !ok || got != "/docs/guide/index.html" {
+		t.Errorf("Match(/docs/guide/) = (%q, %v), want (\"/docs/guide/index.html\", true)", got, ok)
 	}
 
 	// Absolute targets keep static scheme and hostname so "/{rest}/{host}" is not protocol-relative.
