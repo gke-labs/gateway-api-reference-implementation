@@ -854,7 +854,7 @@ func (s *Server) SetupWithManager(mgr ctrl.Manager) error {
 	userHook := s.opts.OnGatewaysUpdate
 	wrappedHook := func(gateways []*gatewayv1.Gateway) {
 		s.proxySynced.Store(true)
-		newConfigs := make(map[string]appliedConfig, len(gateways))
+		dpConfigs := make(map[string]*state.DataplaneConfig, len(gateways))
 		for _, gw := range gateways {
 			if gw == nil {
 				continue
@@ -862,14 +862,30 @@ func (s *Server) SetupWithManager(mgr ctrl.Manager) error {
 			gwKey := types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}
 			if s.state != nil {
 				if dpCfg := s.state.GetDataplaneConfig(gwKey); dpCfg != nil && dpCfg.Revision != "" {
-					newConfigs[gwKey.String()] = appliedConfig{
-						appliedRevision: dpCfg.Revision,
-					}
+					dpConfigs[gwKey.String()] = dpCfg
 				}
 			}
 		}
 		s.appliedMu.Lock()
+		newConfigs := make(map[string]appliedConfig, len(dpConfigs))
+		for gatewayKey, dpCfg := range dpConfigs {
+			if s.pushServer != nil {
+				// Controller-only mode pushes configs to external data planes rather than
+				// binding listener ports on the in-process proxy.
+				newConfigs[gatewayKey] = appliedConfig{
+					appliedRevision: dpCfg.Revision,
+				}
+				continue
+			}
+			config := s.appliedConfigs[gatewayKey]
+			config.pendingRevision = dpCfg.Revision
+			config.pendingListeners = dpCfg.Listeners
+			newConfigs[gatewayKey] = config
+		}
 		s.appliedConfigs = newConfigs
+		if s.pushServer == nil {
+			s.promotePendingLocked()
+		}
 		s.appliedMu.Unlock()
 		if userHook != nil {
 			userHook(gateways)

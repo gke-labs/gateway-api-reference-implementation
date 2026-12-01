@@ -3762,3 +3762,205 @@ func TestDataplane_FailedConfigPreservesPendingRevision(t *testing.T) {
 		t.Fatalf("expected %q, got %q", "REV-2-BACKEND\n", line)
 	}
 }
+
+func TestSingleProcess_ListenerBindRetryListsRevision(t *testing.T) {
+	env := testenv.Start(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	skipNameValidation := true
+	mgr, err := ctrl.NewManager(env.Config, ctrl.Options{
+		Scheme:  env.Scheme,
+		Metrics: metricsserver.Options{BindAddress: "0"},
+		Controller: config.Controller{
+			SkipNameValidation: &skipNameValidation,
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to create manager: %v", err)
+	}
+
+	gatewayKey := types.NamespacedName{Namespace: "default", Name: "single-process-gw"}
+	hookRevisions := make(chan string, 16)
+	var server *Server
+	opts := DefaultOptions()
+	opts.LeaderElection = false
+	opts.DisableStatusUpdates = true
+	opts.MetricsAddr = "0"
+	opts.HealthProbeBindAddress = "0"
+	opts.ProxyAddr = ""
+	opts.ProxyHTTPSAddr = ""
+	opts.Scheme = env.Scheme
+	opts.OnGatewaysUpdate = func(gateways []*gatewayv1.Gateway) {
+		if server == nil || server.state == nil {
+			return
+		}
+		if dpCfg := server.state.GetDataplaneConfig(gatewayKey); dpCfg != nil && dpCfg.Revision != "" {
+			select {
+			case hookRevisions <- dpCfg.Revision:
+			default:
+			}
+		}
+	}
+
+	server, err = NewWithManager(mgr, opts)
+	if err != nil {
+		t.Fatalf("NewWithManager failed: %v", err)
+	}
+	server.Proxy().SetTCPBindHost("127.0.0.1")
+	bindFailedChannel := make(chan struct{}, 1)
+	server.Proxy().SetListenFunc(func(network, address string) (net.Listener, error) {
+		listener, listenErr := net.Listen(network, address)
+		if listenErr != nil {
+			select {
+			case bindFailedChannel <- struct{}{}:
+			default:
+			}
+		}
+		return listener, listenErr
+	})
+	t.Cleanup(func() {
+		if closeErr := server.Proxy().Close(); closeErr != nil {
+			t.Errorf("failed to close proxy: %v", closeErr)
+		}
+	})
+
+	mgrErrChannel := make(chan error, 1)
+	go func() {
+		mgrErrChannel <- mgr.Start(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if startErr := <-mgrErrChannel; startErr != nil && !errors.Is(startErr, context.Canceled) {
+			t.Errorf("manager.Start error: %v", startErr)
+		}
+	})
+
+	if !mgr.GetCache().WaitForCacheSync(ctx) {
+		t.Fatalf("timed out waiting for cache sync")
+	}
+
+	appliedHandler := server.healthEndpoints()["/_gari/applied"]
+	getAppliedRevisions := func() []string {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodGet, "/_gari/applied", nil)
+		appliedHandler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("GET /_gari/applied status = %d, want 200", recorder.Code)
+		}
+		var revisions []string
+		if decodeErr := json.NewDecoder(recorder.Body).Decode(&revisions); decodeErr != nil {
+			t.Fatalf("decoding /_gari/applied: %v", decodeErr)
+		}
+		return revisions
+	}
+
+	className := "gari-single-process-retry"
+	gatewayClass := &gatewayv1.GatewayClass{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: className,
+		},
+		Spec: gatewayv1.GatewayClassSpec{
+			ControllerName: gatewayv1.GatewayController(opts.ControllerName),
+		},
+	}
+	if err := env.Client.Create(ctx, gatewayClass); err != nil {
+		t.Fatalf("creating GatewayClass: %v", err)
+	}
+
+	gateway := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: gatewayKey.Namespace,
+			Name:      gatewayKey.Name,
+		},
+		Spec: gatewayv1.GatewaySpec{
+			GatewayClassName: gatewayv1.ObjectName(className),
+			Listeners: []gatewayv1.Listener{
+				{
+					Name:     "http",
+					Port:     80,
+					Protocol: gatewayv1.HTTPProtocolType,
+				},
+			},
+		},
+	}
+	if err := env.Client.Create(ctx, gateway); err != nil {
+		t.Fatalf("creating Gateway: %v", err)
+	}
+
+	var rev1 string
+	pollErr := wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+		rev1 = server.AppliedRevision(gatewayKey.String())
+		return rev1 != "", nil
+	})
+	if pollErr != nil {
+		t.Fatalf("timed out waiting for initial revision to be applied: %v", pollErr)
+	}
+	if revisions := getAppliedRevisions(); !slices.Equal(revisions, []string{rev1}) {
+		t.Fatalf("expected /_gari/applied = [%s], got %v", rev1, revisions)
+	}
+
+	// Occupy a TCP port and update the Gateway to add a listener on that blocked port.
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to bind TCP blocker: %v", err)
+	}
+	blockedPort := gatewayv1.PortNumber(blocker.Addr().(*net.TCPAddr).Port)
+
+	if err := env.Client.Get(ctx, gatewayKey, gateway); err != nil {
+		t.Fatalf("fetching Gateway: %v", err)
+	}
+	gateway.Spec.Listeners = append(gateway.Spec.Listeners, gatewayv1.Listener{
+		Name:     "tcp-blocked",
+		Port:     blockedPort,
+		Protocol: gatewayv1.TCPProtocolType,
+	})
+	if err := env.Client.Update(ctx, gateway); err != nil {
+		t.Fatalf("updating Gateway with blocked TCP listener: %v", err)
+	}
+
+	// Wait for wrappedHook to finish processing the new revision rev2.
+	var rev2 string
+	deadline := time.After(10 * time.Second)
+	for rev2 == "" {
+		select {
+		case revision := <-hookRevisions:
+			if revision != "" && revision != rev1 {
+				rev2 = revision
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for OnGatewaysUpdate hook with rev2")
+		}
+	}
+
+	// Wait for the in-process proxy to attempt and fail the initial bind on blockedPort.
+	select {
+	case <-bindFailedChannel:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for initial TCP bind failure on port %d", blockedPort)
+	}
+
+	// While the TCP port is blocked, /_gari/applied must keep listing rev1 and not rev2.
+	if got := server.AppliedRevision(gatewayKey.String()); got != rev1 {
+		t.Fatalf("expected AppliedRevision to remain %q while TCP port is blocked, got %q", rev1, got)
+	}
+	if revisions := getAppliedRevisions(); !slices.Equal(revisions, []string{rev1}) {
+		t.Fatalf("expected /_gari/applied = [%s] while TCP port is blocked, got %v", rev1, revisions)
+	}
+
+	// Free the blocked port; the retry must bind it and promote rev2 without a Gateway update.
+	if err := blocker.Close(); err != nil {
+		t.Fatalf("failed to close TCP blocker: %v", err)
+	}
+
+	pollErr = wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		return slices.Equal(getAppliedRevisions(), []string{rev2}), nil
+	})
+	if pollErr != nil {
+		t.Fatalf("timed out waiting for /_gari/applied to list %q, got %v", rev2, getAppliedRevisions())
+	}
+	if got := server.AppliedRevision(gatewayKey.String()); got != rev2 {
+		t.Fatalf("expected AppliedRevision = %q after TCP port bound, got %q", rev2, got)
+	}
+}

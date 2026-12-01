@@ -279,7 +279,7 @@ func (p *Proxy) SetListenPacketFunc(fn func(network, addr string) (net.PacketCon
 	p.listenPacketFunc = fn
 }
 
-// SetOnListenerBound registers a callback that the proxy invokes after a retried
+// SetOnListenerBound registers a callback that the proxy invokes after a new
 // TCP or UDP listener binds. The proxy invokes the callback after releasing its lock.
 func (p *Proxy) SetOnListenerBound(callback func()) {
 	p.mu.Lock()
@@ -453,9 +453,13 @@ func (p *Proxy) UpdateListeners(listeners []state.InternalListener) {
 	extProcPool := p.extProcPool
 	p.updateSNIConfigLocked(listeners)
 	p.updateClientValidationLocked(listeners)
-	p.updateTCPListenersLocked(listeners)
-	p.updateUDPListenersLocked(listeners)
+	tcpBound := p.updateTCPListenersLocked(listeners)
+	udpBound := p.updateUDPListenersLocked(listeners)
+	onListenerBound := p.onListenerBound
 	p.mu.Unlock()
+	if (tcpBound || udpBound) && onListenerBound != nil {
+		onListenerBound()
+	}
 	if extProcPool != nil {
 		extProcPool.EvictUnused(collectActiveExtProcTargets(listeners, routes))
 	}
@@ -468,18 +472,22 @@ func (p *Proxy) UpdateConfig(listeners []state.InternalListener, routes []state.
 	extProcPool := p.extProcPool
 	p.updateSNIConfigLocked(listeners)
 	p.updateClientValidationLocked(listeners)
-	p.updateTCPListenersLocked(listeners)
-	p.updateUDPListenersLocked(listeners)
+	tcpBound := p.updateTCPListenersLocked(listeners)
+	udpBound := p.updateUDPListenersLocked(listeners)
+	onListenerBound := p.onListenerBound
 	p.mu.Unlock()
+	if (tcpBound || udpBound) && onListenerBound != nil {
+		onListenerBound()
+	}
 	p.evictUnusedTransports(routes)
 	if extProcPool != nil {
 		extProcPool.EvictUnused(collectActiveExtProcTargets(listeners, routes))
 	}
 }
 
-func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) {
+func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) bool {
 	if p.closed {
-		return
+		return false
 	}
 	if p.tcpListeners == nil {
 		p.tcpListeners = make(map[gatewayv1.PortNumber]*tcpPortListener)
@@ -517,6 +525,7 @@ func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) {
 	}
 
 	// Update existing ports or open new ones
+	bound := false
 	for port, backends := range desired {
 		if pl, exists := p.tcpListeners[port]; exists {
 			p.applyTCPListenerConfigLocked(pl, backends)
@@ -533,8 +542,10 @@ func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) {
 				continue
 			}
 			p.installTCPListenerLocked(port, ln, backends)
+			bound = true
 		}
 	}
+	return bound
 }
 
 func (p *Proxy) applyTCPListenerConfigLocked(portListener *tcpPortListener, backends []state.InternalTCPBackend) {

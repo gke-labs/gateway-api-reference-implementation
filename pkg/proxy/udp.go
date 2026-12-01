@@ -170,9 +170,9 @@ func (pl *udpPortListener) backendReaderLoop(sess *udpSession) {
 	}
 }
 
-func (p *Proxy) updateUDPListenersLocked(listeners []state.InternalListener) {
+func (p *Proxy) updateUDPListenersLocked(listeners []state.InternalListener) bool {
 	if p.closed {
-		return
+		return false
 	}
 	if p.udpListeners == nil {
 		p.udpListeners = make(map[gatewayv1.PortNumber]*udpPortListener)
@@ -208,6 +208,7 @@ func (p *Proxy) updateUDPListenersLocked(listeners []state.InternalListener) {
 	}
 
 	// Update existing ports or open new ones
+	bound := false
 	for port, backends := range desired {
 		if pl, exists := p.udpListeners[port]; exists {
 			p.applyUDPListenerConfigLocked(pl, backends)
@@ -224,8 +225,10 @@ func (p *Proxy) updateUDPListenersLocked(listeners []state.InternalListener) {
 				continue
 			}
 			p.installUDPListenerLocked(port, conn, backends)
+			bound = true
 		}
 	}
+	return bound
 }
 
 func (p *Proxy) applyUDPListenerConfigLocked(portListener *udpPortListener, backends []state.InternalUDPBackend) {
