@@ -139,10 +139,10 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 		p.mu.Unlock()
 	}
 
-	return slices.Clone(p.addresses), p.readinessErrorForGateway(gw)
+	return slices.Clone(p.addresses), p.readinessErrorForGateway(effectiveListeners)
 }
 
-func (p *AddressProvider) readinessErrorForGateway(gw *gatewayv1.Gateway) error {
+func (p *AddressProvider) readinessErrorForGateway(effectiveListeners []*state.EffectiveListener) error {
 	if p.tunnelState == nil {
 		return &state.ConditionError{
 			Type:    string(gatewayv1.GatewayConditionProgrammed),
@@ -158,10 +158,7 @@ func (p *AddressProvider) readinessErrorForGateway(gw *gatewayv1.Gateway) error 
 		}
 	}
 
-	var hostnames []string
-	if gw != nil {
-		hostnames = ExtractHostnames([]*gatewayv1.Gateway{gw})
-	}
+	hostnames := ExtractHostnames(effectiveListeners)
 	if !p.tunnelState.HasRegisteredHostnames(hostnames) {
 		return &state.ConditionError{
 			Type:    string(gatewayv1.GatewayConditionProgrammed),

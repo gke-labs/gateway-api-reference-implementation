@@ -89,6 +89,17 @@ func (f *fakeTunnelState) setRegistered(hostnames ...string) {
 	}
 }
 
+func compileGatewayListeners(gw *gatewayv1.Gateway) []*state.EffectiveListener {
+	compiled := state.CompileModel(state.ModelInputs{
+		Gateways: []*gatewayv1.Gateway{gw},
+	})
+	compiledGateway := compiled.Gateways[types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}]
+	if compiledGateway == nil {
+		return nil
+	}
+	return compiledGateway.EffectiveListeners
+}
+
 func TestAddressProvider_ReadinessLogic(t *testing.T) {
 	fakeState := &fakeTunnelState{
 		connected:           false,
@@ -115,11 +126,12 @@ func TestAddressProvider_ReadinessLogic(t *testing.T) {
 			},
 		},
 	}
+	effectiveListeners := compileGatewayListeners(gw)
 
 	ctx := t.Context()
 
 	// 1. Initially disconnected: returns addresses and a Pending ConditionError with tunnel-specific message
-	addrs, err := provider.GatewayAddresses(ctx, gw, nil)
+	addrs, err := provider.GatewayAddresses(ctx, gw, effectiveListeners)
 	if len(addrs) != 2 {
 		t.Fatalf("expected 2 addresses, got %d", len(addrs))
 	}
@@ -136,7 +148,7 @@ func TestAddressProvider_ReadinessLogic(t *testing.T) {
 
 	// 2. Tunnel connects, but hostnames not registered yet: Pending ConditionError
 	fakeState.setConnected(true)
-	addrs, err = provider.GatewayAddresses(ctx, gw, nil)
+	addrs, err = provider.GatewayAddresses(ctx, gw, effectiveListeners)
 	if len(addrs) != 2 {
 		t.Fatalf("expected 2 addresses, got %d", len(addrs))
 	}
@@ -150,7 +162,7 @@ func TestAddressProvider_ReadinessLogic(t *testing.T) {
 
 	// 3. Register a different hostname: still Pending ConditionError for this Gateway
 	fakeState.setRegistered("other.example.com")
-	_, err = provider.GatewayAddresses(ctx, gw, nil)
+	_, err = provider.GatewayAddresses(ctx, gw, effectiveListeners)
 	condErr = nil
 	if !errors.As(err, &condErr) {
 		t.Fatalf("expected *state.ConditionError when this Gateway's hostname is not registered, got %v", err)
@@ -158,14 +170,14 @@ func TestAddressProvider_ReadinessLogic(t *testing.T) {
 
 	// 4. Register this Gateway's hostname: nil error (ready)
 	fakeState.setRegistered("echo.example.com")
-	_, err = provider.GatewayAddresses(ctx, gw, nil)
+	_, err = provider.GatewayAddresses(ctx, gw, effectiveListeners)
 	if err != nil {
 		t.Fatalf("expected nil error when tunnel is connected and hostnames are registered, got: %v", err)
 	}
 
 	// 5. Kill session (disconnect): flips back to Pending ConditionError
 	fakeState.setConnected(false)
-	_, err = provider.GatewayAddresses(ctx, gw, nil)
+	_, err = provider.GatewayAddresses(ctx, gw, effectiveListeners)
 	condErr = nil
 	if !errors.As(err, &condErr) {
 		t.Fatalf("expected *state.ConditionError after killing tunnel session, got %v", err)
@@ -176,7 +188,7 @@ func TestAddressProvider_ReadinessLogic(t *testing.T) {
 
 	// 6. Restore session: flips back to nil error (ready)
 	fakeState.setConnected(true)
-	_, err = provider.GatewayAddresses(ctx, gw, nil)
+	_, err = provider.GatewayAddresses(ctx, gw, effectiveListeners)
 	if err != nil {
 		t.Fatalf("expected nil error after restoring tunnel session, got: %v", err)
 	}
@@ -201,12 +213,13 @@ func TestAddressProvider_MultipleListeners(t *testing.T) {
 			},
 		},
 	}
+	effectiveListeners := compileGatewayListeners(gw)
 
 	ctx := t.Context()
 
 	// Only h1 registered
 	fakeState.setRegistered("echo1.example.com")
-	_, err := provider.GatewayAddresses(ctx, gw, nil)
+	_, err := provider.GatewayAddresses(ctx, gw, effectiveListeners)
 	var condErr *state.ConditionError
 	if !errors.As(err, &condErr) {
 		t.Fatalf("expected *state.ConditionError when only 1 of 2 listener hostnames is registered, got %v", err)
@@ -214,7 +227,7 @@ func TestAddressProvider_MultipleListeners(t *testing.T) {
 
 	// Register h2 as well
 	fakeState.setRegistered("echo2.example.com")
-	_, err = provider.GatewayAddresses(ctx, gw, nil)
+	_, err = provider.GatewayAddresses(ctx, gw, effectiveListeners)
 	if err != nil {
 		t.Fatalf("expected nil error when all listener hostnames are registered, got %v", err)
 	}
@@ -239,7 +252,7 @@ func TestAddressProvider_NoHostnamesGateway(t *testing.T) {
 	}
 
 	ctx := t.Context()
-	_, err := provider.GatewayAddresses(ctx, gw, nil)
+	_, err := provider.GatewayAddresses(ctx, gw, compileGatewayListeners(gw))
 	if err != nil {
 		t.Fatalf("expected nil error for Gateway with no SNI hostnames when tunnel is connected, got %v", err)
 	}
