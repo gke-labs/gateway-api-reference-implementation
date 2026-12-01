@@ -12,8 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package pathtemplate matches HTTP request paths against google.api.http-style
-// segment-scoped path templates and expands captures into structured redirect targets.
+// Package pathtemplate matches HTTP request paths against segment-scoped path
+// templates and expands captures into structured redirect targets.
+//
+// The template grammar extends google.api.http path templates with two
+// linear-time, unambiguous features common in HTTP redirect tables:
+//   - Intra-segment literal prefixes and suffixes around a single-segment
+//     wildcard, such as "/v{version}/retro" or "/{name}.json".
+//   - Trailing-slash distinction on terminal multi-segment wildcards, such as
+//     "/{dir=**}/" versus "/{path=**}".
+//
+// Multi-segment wildcards remain terminal, and each segment contains at most
+// one wildcard. Callers that need non-terminal multi-segment wildcards,
+// multiple captures in one segment, or optional regex groups should use
+// filterlang or an ext_proc extension instead.
 package pathtemplate
 
 import (
@@ -28,14 +40,23 @@ type segmentKind int
 
 const (
 	segmentMulti   segmentKind = 1
-	rankExactEnd               = 2
-	segmentSingle  segmentKind = 3
-	segmentLiteral segmentKind = 4
+	segmentSingle  segmentKind = 2
+	segmentLiteral segmentKind = 3
+)
+
+const (
+	rankMulti              = 1
+	rankMultiTrailingSlash = 2
+	rankExactEnd           = 3
+	rankSingle             = 4
+	rankLiteral            = 5
 )
 
 type segment struct {
-	kind  segmentKind
-	value string
+	kind   segmentKind
+	value  string
+	prefix string
+	suffix string
 }
 
 // Template is a compiled segment-scoped path template.
@@ -45,7 +66,13 @@ type Template struct {
 	variables     map[string]struct{}
 }
 
-// Parse compiles a google.api.http-style path template such as "/{repo}/{path=**}".
+// Parse compiles a segment-scoped path template such as "/{repo}/{path=**}",
+// "/v{version}/retro", or "/{dir=**}/".
+//
+// A segment may contain a literal, a bare single-segment wildcard ("*",
+// "{name}", or "{name=*}"), a single-segment wildcard with literal prefix or
+// suffix affixes ("/v{version}", "/{name}.json"), or a terminal multi-segment
+// wildcard ("**", "{name=**}", or with a trailing slash as "/{dir=**}/").
 func Parse(pattern string) (*Template, error) {
 	if !strings.HasPrefix(pattern, "/") || strings.ContainsAny(pattern, "?#") {
 		return nil, fmt.Errorf("invalid path template %q", pattern)
@@ -65,7 +92,7 @@ func Parse(pattern string) (*Template, error) {
 		if err != nil {
 			return nil, fmt.Errorf("path template %q: %w", pattern, err)
 		}
-		if parsed.kind == segmentMulti && (i != len(rawSegments)-1 || trailingSlash) {
+		if parsed.kind == segmentMulti && i != len(rawSegments)-1 {
 			return nil, fmt.Errorf("path template %q: multi-segment wildcard must be terminal", pattern)
 		}
 		template.segments = append(template.segments, parsed)
@@ -74,21 +101,31 @@ func Parse(pattern string) (*Template, error) {
 }
 
 func parseSegment(raw string, variables map[string]struct{}) (segment, error) {
-	switch raw {
-	case "":
+	if raw == "" {
 		return segment{}, fmt.Errorf("empty segment")
-	case "*":
-		return segment{kind: segmentSingle}, nil
-	case "**":
+	}
+	if raw == "**" {
 		return segment{kind: segmentMulti}, nil
 	}
-	if !strings.HasPrefix(raw, "{") || !strings.HasSuffix(raw, "}") {
-		if strings.ContainsAny(raw, "{}*") {
-			return segment{}, fmt.Errorf("invalid literal %q", raw)
-		}
+	if !strings.ContainsAny(raw, "{}*") {
 		return segment{kind: segmentLiteral, value: raw}, nil
 	}
-	name, expression, hasEquals := strings.Cut(raw[1:len(raw)-1], "=")
+	if !strings.ContainsAny(raw, "{}") {
+		prefix, suffix, _ := strings.Cut(raw, "*")
+		if strings.Contains(suffix, "*") {
+			return segment{}, fmt.Errorf("invalid wildcard segment %q", raw)
+		}
+		return segment{kind: segmentSingle, prefix: prefix, suffix: suffix}, nil
+	}
+	open, close := strings.IndexByte(raw, '{'), strings.IndexByte(raw, '}')
+	if open == -1 || close < open {
+		return segment{}, fmt.Errorf("invalid segment %q", raw)
+	}
+	prefix, inner, suffix := raw[:open], raw[open+1:close], raw[close+1:]
+	if strings.ContainsAny(prefix, "{}*") || strings.ContainsAny(suffix, "{}*") {
+		return segment{}, fmt.Errorf("invalid segment %q", raw)
+	}
+	name, expression, hasEquals := strings.Cut(inner, "=")
 	if !validVariableName(name) {
 		return segment{}, fmt.Errorf("invalid variable %q", raw)
 	}
@@ -97,18 +134,27 @@ func parseSegment(raw string, variables map[string]struct{}) (segment, error) {
 	}
 	kind := segmentSingle
 	if hasEquals && expression == "**" {
+		if prefix != "" || suffix != "" {
+			return segment{}, fmt.Errorf("multi-segment wildcard %q cannot have prefix or suffix", raw)
+		}
 		kind = segmentMulti
 	} else if hasEquals && expression != "*" {
 		return segment{}, fmt.Errorf("invalid wildcard %q", expression)
 	}
 	variables[name] = struct{}{}
-	return segment{kind: kind, value: name}, nil
+	return segment{kind: kind, value: name, prefix: prefix, suffix: suffix}, nil
 }
 
 // Match matches requestPath against the template and returns captured variables.
 //
-// Invariant: multi-segment wildcards reject a leading empty segment so "//host"
-// cannot match a root wildcard and produce a protocol-relative redirect.
+// Invariants:
+//   - Multi-segment wildcards reject a leading empty segment so "//host" cannot
+//     match a root wildcard and produce a protocol-relative redirect.
+//   - A trailing-slash multi-segment wildcard ("/{dir=**}/") requires at least
+//     one segment before the final "/" and strips that trailing "/" from the
+//     capture.
+//   - A single-segment wildcard, including an affixed segment such as
+//     "/v{version}" or "/{name}.json", requires a non-empty captured value.
 func (t *Template) Match(requestPath string) (map[string]string, bool) {
 	if !strings.HasPrefix(requestPath, "/") {
 		return nil, false
@@ -120,17 +166,37 @@ func (t *Template) Match(requestPath string) (map[string]string, bool) {
 			if strings.HasPrefix(remaining, "/") {
 				return nil, false
 			}
+			captured := remaining
+			if t.trailingSlash {
+				var ok bool
+				captured, ok = strings.CutSuffix(remaining, "/")
+				if !ok {
+					return nil, false
+				}
+			}
 			if current.value != "" {
-				captures[current.value] = remaining
+				captures[current.value] = captured
 			}
 			return captures, true
 		}
 		part, after, found := strings.Cut(remaining, "/")
-		if part == "" || (current.kind == segmentLiteral && part != current.value) {
+		if part == "" {
 			return nil, false
 		}
-		if current.kind == segmentSingle && current.value != "" {
-			captures[current.value] = part
+		switch current.kind {
+		case segmentLiteral:
+			if part != current.value {
+				return nil, false
+			}
+		case segmentSingle:
+			if len(part) <= len(current.prefix)+len(current.suffix) ||
+				!strings.HasPrefix(part, current.prefix) ||
+				!strings.HasSuffix(part, current.suffix) {
+				return nil, false
+			}
+			if current.value != "" {
+				captures[current.value] = part[len(current.prefix) : len(part)-len(current.suffix)]
+			}
 		}
 		remaining, hadSlash = after, found
 	}
@@ -141,22 +207,42 @@ func (t *Template) Match(requestPath string) (map[string]string, bool) {
 }
 
 // CompareSpecificity reports whether t is more specific than other (-1), equal (0),
-// or less specific (+1). Literals beat single wildcards, exact ends beat trailing
-// multi-segment wildcards, and single wildcards beat multi-segment wildcards.
+// or less specific (+1). Literals beat single-segment wildcards, longer literal
+// affixes on a single-segment wildcard beat shorter or bare wildcards, exact ends
+// beat multi-segment wildcards, and trailing-slash multi-segment wildcards beat
+// open multi-segment wildcards.
 func (t *Template) CompareSpecificity(other *Template) int {
 	for i := 0; i < max(len(t.segments), len(other.segments)); i++ {
-		left, right := rankExactEnd, rankExactEnd
-		if i < len(t.segments) {
-			left = int(t.segments[i].kind)
+		leftRank, leftAffix := t.specificityAt(i)
+		rightRank, rightAffix := other.specificityAt(i)
+		if order := cmp.Compare(rightRank, leftRank); order != 0 {
+			return order
 		}
-		if i < len(other.segments) {
-			right = int(other.segments[i].kind)
-		}
-		if order := cmp.Compare(right, left); order != 0 {
+		if order := cmp.Compare(rightAffix, leftAffix); order != 0 {
 			return order
 		}
 	}
 	return 0
+}
+
+func (t *Template) specificityAt(index int) (int, int) {
+	if index >= len(t.segments) {
+		return rankExactEnd, 0
+	}
+	current := t.segments[index]
+	switch current.kind {
+	case segmentLiteral:
+		return rankLiteral, 0
+	case segmentSingle:
+		return rankSingle, len(current.prefix) + len(current.suffix)
+	case segmentMulti:
+		if t.trailingSlash {
+			return rankMultiTrailingSlash, 0
+		}
+		return rankMulti, 0
+	default:
+		return rankExactEnd, 0
+	}
 }
 
 // QueryMode controls how a redirect combines incoming query parameters with Target.Query.
@@ -273,7 +359,7 @@ func compileRule(rule Rule) (compiledRule, error) {
 	if err != nil {
 		return compiledRule{}, fmt.Errorf("invalid target path %q: %w", target.Path, err)
 	}
-	if target.Scheme == "" && canExpandProtocolRelative(pathParts, template.multiVariable()) {
+	if target.Scheme == "" && canExpandProtocolRelative(pathParts, template.emptyableMultiVariable()) {
 		return compiledRule{}, fmt.Errorf("relative target path %q can expand to a protocol-relative URL", target.Path)
 	}
 	queryParts, err := parseTarget(target.Query, template.variables)
@@ -323,8 +409,8 @@ func (m *Matcher) Match(requestPath, incomingQuery string) (string, bool) {
 	return "", false
 }
 
-func (t *Template) multiVariable() string {
-	if len(t.segments) > 0 && t.segments[len(t.segments)-1].kind == segmentMulti {
+func (t *Template) emptyableMultiVariable() string {
+	if !t.trailingSlash && len(t.segments) > 0 && t.segments[len(t.segments)-1].kind == segmentMulti {
 		return t.segments[len(t.segments)-1].value
 	}
 	return ""
