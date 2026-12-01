@@ -16,6 +16,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -27,6 +28,9 @@ import (
 // reconcile function.
 //
 // Concurrency invariants:
+//   - At most one Run call may be active at a time; concurrent calls return an
+//     error without allocating a queue, and running stays true until Run exits
+//     after any in-flight reconcile returns.
 //   - Only the goroutine executing Run invokes reconcile, so reconcile calls
 //     execute sequentially.
 //   - Run allocates a fresh workqueue and shuts it down when ctx ends, so
@@ -34,7 +38,8 @@ import (
 //   - Enqueue buffers keys in pending while no Run is active, so calling
 //     Enqueue before Run neither drops keys nor leaks a workqueue goroutine.
 type workqueueRunner[K comparable] struct {
-	mu             sync.Mutex // guards queue and pending
+	mu             sync.Mutex // guards running, queue, and pending
+	running        bool
 	queue          workqueue.TypedRateLimitingInterface[K]
 	pending        map[K]struct{}
 	reconcile      func(ctx context.Context, key K) error
@@ -65,10 +70,26 @@ func (r *workqueueRunner[K]) Enqueue(key K) {
 }
 
 // Run drains buffered keys and reconciles keys sequentially until ctx ends.
-func (r *workqueueRunner[K]) Run(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
+// It returns an error if another Run is already active.
+func (r *workqueueRunner[K]) Run(ctx context.Context) error {
+	r.mu.Lock()
+	if r.running {
+		r.mu.Unlock()
+		return errors.New("workqueue runner is already running")
 	}
+	if ctx.Err() != nil {
+		r.mu.Unlock()
+		return nil
+	}
+	r.running = true
+	r.mu.Unlock()
+
+	defer func() {
+		r.mu.Lock()
+		r.running = false
+		r.mu.Unlock()
+	}()
+
 	rateLimiter := workqueue.NewTypedItemExponentialFailureRateLimiter[K](r.initialBackoff, r.maxBackoff)
 	queue := workqueue.NewTypedRateLimitingQueue[K](rateLimiter)
 
@@ -98,7 +119,7 @@ func (r *workqueueRunner[K]) Run(ctx context.Context) {
 	for {
 		key, shuttingDown := queue.Get()
 		if shuttingDown {
-			return
+			return nil
 		}
 		r.processItem(ctx, queue, key)
 	}

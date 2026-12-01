@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,7 +29,9 @@ func TestWorkqueueRunner(t *testing.T) {
 		exited := make(chan struct{})
 		go func() {
 			defer close(exited)
-			runner.Run(ctx)
+			if err := runner.Run(ctx); err != nil {
+				t.Errorf("unexpected Run error: %v", err)
+			}
 		}()
 		t.Cleanup(func() {
 			cancel()
@@ -100,11 +103,66 @@ func TestWorkqueueRunner(t *testing.T) {
 		cancelledCtx, cancelDone := context.WithCancel(t.Context())
 		cancelDone()
 		runner.Enqueue("after-restart")
-		runner.Run(cancelledCtx)
+		if err := runner.Run(cancelledCtx); err != nil {
+			t.Fatalf("expected nil error for already-cancelled Run, got %v", err)
+		}
 
 		startRunner(t, runner)
 		if got := wait(t, attempted); got != "after-restart" {
 			t.Fatalf("expected after-restart, got %q", got)
+		}
+	})
+
+	t.Run("rejects_concurrent_run", func(t *testing.T) {
+		entered := make(chan string, 2)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+		runner := newWorkqueueRunner(func(ctx context.Context, key string) error {
+			entered <- key
+			<-release
+			return nil
+		}, 5*time.Millisecond, 20*time.Millisecond)
+
+		cancel1, exited1 := startRunner(t, runner)
+		t.Cleanup(unblock)
+		runner.Enqueue("in-flight")
+		wait(t, entered)
+
+		// Concurrent Run fails while active.
+		if err := runner.Run(t.Context()); err == nil {
+			t.Fatalf("expected error from concurrent Run while active")
+		}
+
+		// Concurrent Run still fails after shutdown clears queue while reconcile is in flight.
+		cancel1()
+		cleared := false
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			runner.mu.Lock()
+			cleared = runner.queue == nil
+			runner.mu.Unlock()
+			if cleared {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if !cleared {
+			t.Fatalf("timed out waiting for shutdown to clear queue")
+		}
+		if err := runner.Run(t.Context()); err == nil {
+			t.Fatalf("expected error from concurrent Run while reconcile is winding down")
+		}
+
+		unblock()
+		<-exited1
+
+		// Once the previous Run exits, a new Run succeeds and reconciles keys.
+		startRunner(t, runner)
+		runner.Enqueue("after-exit")
+		if got := wait(t, entered); got != "after-exit" {
+			t.Fatalf("expected after-exit, got %q", got)
 		}
 	})
 }

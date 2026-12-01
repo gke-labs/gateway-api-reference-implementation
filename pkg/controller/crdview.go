@@ -500,9 +500,12 @@ func (v *CRDView) Start(ctx context.Context) error {
 		v.extProcRunner.Enqueue(crdName)
 	}
 
-	runnerCtx := ctx
+	startCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	runnerCtx := startCtx
 	if logger.GetSink() != nil {
-		runnerCtx = logr.NewContext(ctx, logger)
+		runnerCtx = logr.NewContext(startCtx, logger)
 	}
 
 	var wg sync.WaitGroup
@@ -510,12 +513,13 @@ func (v *CRDView) Start(ctx context.Context) error {
 		wg.Add(1)
 		go func(inf toolscache.SharedIndexInformer) {
 			defer wg.Done()
-			inf.RunWithContext(ctx)
+			inf.RunWithContext(startCtx)
 		}(inf)
 	}
-	v.extProcRunner.Run(runnerCtx)
+	err := v.extProcRunner.Run(runnerCtx)
+	cancel()
 	wg.Wait()
-	return nil
+	return err
 }
 
 // NeedLeaderElection implements manager.LeaderElectionRunnable.
