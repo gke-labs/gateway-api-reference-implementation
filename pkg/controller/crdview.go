@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/state"
 	"github.com/go-logr/logr"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/metadata/metadatainformer"
 	toolscache "k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
@@ -250,6 +252,20 @@ type crdRecord struct {
 	BundleVersion   string
 }
 
+const (
+	extProcRetryInitialBackoff = 100 * time.Millisecond
+	extProcRetryMaxBackoff     = 10 * time.Second
+)
+
+func newExtProcQueue() workqueue.TypedRateLimitingInterface[string] {
+	return workqueue.NewTypedRateLimitingQueue[string](
+		workqueue.NewTypedItemExponentialFailureRateLimiter[string](
+			extProcRetryInitialBackoff,
+			extProcRetryMaxBackoff,
+		),
+	)
+}
+
 type extProcCRDEntry struct {
 	groupKind schema.GroupKind
 	service   string
@@ -257,11 +273,19 @@ type extProcCRDEntry struct {
 
 // CRDView manages the CRD view: tracking Gateway API served kinds, bundle version,
 // ext-proc extension CRD annotations, and reacting to CRD changes at runtime.
+//
+// Concurrency invariant: only the single ext-proc worker goroutine started in Start
+// mutates extProcByCRD and invokes onExtProcServiceChanged, so callbacks are
+// delivered sequentially without holding mu.
 type CRDView struct {
-	// mu guards crds, extProcByCRD, snapshot, mapper, callbacks, informer, and registration.
-	mu                      sync.RWMutex
-	crds                    map[string]crdRecord
+	// mu guards crds, desiredExtProc, extProcByCRD, extProcQueue, snapshot, mapper,
+	// callbacks, informers, registration, and logger.
+	mu   sync.RWMutex
+	crds map[string]crdRecord
+	// desiredExtProc maps a CRD name to its desired ext-proc-service annotation value.
+	desiredExtProc          map[string]string
 	extProcByCRD            map[string]extProcCRDEntry
+	extProcQueue            workqueue.TypedRateLimitingInterface[string]
 	snapshot                CRDSnapshot
 	mapper                  meta.RESTMapper
 	onBundleVersionChanged  func(newVersion string)
@@ -290,9 +314,10 @@ func NewCRDView(ctx context.Context, mapper meta.RESTMapper, scheme *runtime.Sch
 	}
 
 	v := &CRDView{
-		crds:         make(map[string]crdRecord),
-		extProcByCRD: make(map[string]extProcCRDEntry),
-		mapper:       mapper,
+		crds:           make(map[string]crdRecord),
+		desiredExtProc: make(map[string]string),
+		extProcByCRD:   make(map[string]extProcCRDEntry),
+		mapper:         mapper,
 		snapshot: CRDSnapshot{
 			ServedKinds: servedKinds,
 		},
@@ -324,9 +349,10 @@ func NewCRDView(ctx context.Context, mapper meta.RESTMapper, scheme *runtime.Sch
 // NewCRDViewFromSnapshot creates a CRDView with a pre-configured snapshot (useful for unit testing).
 func NewCRDViewFromSnapshot(snapshot CRDSnapshot) *CRDView {
 	v := &CRDView{
-		crds:         make(map[string]crdRecord),
-		extProcByCRD: make(map[string]extProcCRDEntry),
-		snapshot:     snapshot,
+		crds:           make(map[string]crdRecord),
+		desiredExtProc: make(map[string]string),
+		extProcByCRD:   make(map[string]extProcCRDEntry),
+		snapshot:       snapshot,
 	}
 	if snapshot.BundleVersion != "" {
 		v.crds[GatewayCRDName] = crdRecord{
@@ -461,19 +487,36 @@ func (v *CRDView) RegisterWithManager(mgr ctrl.Manager) error {
 	return nil
 }
 
-// Start runs all registered CRD informers until ctx is cancelled.
+// Start runs all registered CRD informers and the ext-proc worker until ctx is cancelled.
 func (v *CRDView) Start(ctx context.Context) error {
-	v.mu.RLock()
+	v.mu.Lock()
+	if v.extProcQueue == nil || v.extProcQueue.ShuttingDown() {
+		v.extProcQueue = newExtProcQueue()
+	}
+	queue := v.extProcQueue
+	for crdName := range v.desiredExtProc {
+		queue.Add(crdName)
+	}
+	for crdName := range v.extProcByCRD {
+		if _, desired := v.desiredExtProc[crdName]; !desired {
+			queue.Add(crdName)
+		}
+	}
 	informers := make([]toolscache.SharedIndexInformer, len(v.informers))
 	copy(informers, v.informers)
-	v.mu.RUnlock()
-
-	if len(informers) == 0 {
-		<-ctx.Done()
-		return nil
-	}
+	v.mu.Unlock()
 
 	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-ctx.Done()
+		queue.ShutDown()
+	}()
+	go func() {
+		defer wg.Done()
+		v.runExtProcWorker(ctx, queue)
+	}()
 	for _, inf := range informers {
 		wg.Add(1)
 		go func(inf toolscache.SharedIndexInformer) {
@@ -666,62 +709,129 @@ func (v *CRDView) syncExtProcAnnotation(metaObj *metav1.PartialObjectMetadata) {
 	}
 
 	v.mu.Lock()
-	existing, exists := v.extProcByCRD[metaObj.Name]
-	if exists {
+	previous, hadDesired := v.desiredExtProc[metaObj.Name]
+	_, resolved := v.extProcByCRD[metaObj.Name]
+	if hadDesired && previous == serviceValue && resolved {
+		v.mu.Unlock()
+		return
+	}
+	v.desiredExtProc[metaObj.Name] = serviceValue
+	queue := v.extProcQueue
+	v.mu.Unlock()
+
+	if queue != nil {
+		queue.Add(metaObj.Name)
+	}
+}
+
+func (v *CRDView) deleteExtProcAnnotation(crdName string) {
+	v.mu.Lock()
+	_, hadDesired := v.desiredExtProc[crdName]
+	_, hadResolved := v.extProcByCRD[crdName]
+	if !hadDesired && !hadResolved {
+		v.mu.Unlock()
+		return
+	}
+	delete(v.desiredExtProc, crdName)
+	queue := v.extProcQueue
+	v.mu.Unlock()
+
+	if queue != nil {
+		queue.Add(crdName)
+	}
+}
+
+func (v *CRDView) runExtProcWorker(ctx context.Context, queue workqueue.TypedRateLimitingInterface[string]) {
+	for {
+		crdName, shutdown := queue.Get()
+		if shutdown {
+			return
+		}
+		v.processExtProcItem(ctx, queue, crdName)
+	}
+}
+
+func (v *CRDView) processExtProcItem(ctx context.Context, queue workqueue.TypedRateLimitingInterface[string], crdName string) {
+	defer queue.Done(crdName)
+	if ctx.Err() != nil {
+		return
+	}
+
+	v.mu.Lock()
+	serviceValue, desired := v.desiredExtProc[crdName]
+	existing, resolved := v.extProcByCRD[crdName]
+	if !desired {
+		if !resolved {
+			v.mu.Unlock()
+			queue.Forget(crdName)
+			return
+		}
+		delete(v.extProcByCRD, crdName)
+		callback := v.onExtProcServiceChanged
+		v.mu.Unlock()
+
+		queue.Forget(crdName)
+		if callback != nil {
+			callback(existing.groupKind, "", false)
+		}
+		return
+	}
+	if resolved {
 		if existing.service == serviceValue {
 			v.mu.Unlock()
+			queue.Forget(crdName)
 			return
 		}
 		existing.service = serviceValue
-		v.extProcByCRD[metaObj.Name] = existing
+		v.extProcByCRD[crdName] = existing
 		callback := v.onExtProcServiceChanged
 		v.mu.Unlock()
+
+		queue.Forget(crdName)
 		if callback != nil {
 			callback(existing.groupKind, serviceValue, true)
 		}
 		return
 	}
+	logger := v.logger
 	v.mu.Unlock()
 
-	groupKind, ok := v.resolveCRDGroupKind(metaObj.Name)
+	groupKind, ok := v.resolveCRDGroupKind(crdName)
+	if ctx.Err() != nil {
+		return
+	}
 	if !ok {
 		v.mu.RLock()
-		logger := v.logger
+		_, stillDesired := v.desiredExtProc[crdName]
 		v.mu.RUnlock()
-		logger.Info("unable to resolve GroupKind for ext-proc annotated CRD; will retry on update", "crd", metaObj.Name)
+		if !stillDesired {
+			queue.Forget(crdName)
+			return
+		}
+		if queue.NumRequeues(crdName) == 0 {
+			logger.Info("unable to resolve GroupKind for ext-proc annotated CRD; scheduling retry", "crd", crdName)
+		}
+		queue.AddRateLimited(crdName)
 		return
 	}
 
 	v.mu.Lock()
-	if previous, found := v.extProcByCRD[metaObj.Name]; found && previous.service == serviceValue && previous.groupKind == groupKind {
+	serviceValue, desired = v.desiredExtProc[crdName]
+	if !desired {
 		v.mu.Unlock()
+		queue.Forget(crdName)
 		return
 	}
-	v.extProcByCRD[metaObj.Name] = extProcCRDEntry{
+	v.extProcByCRD[crdName] = extProcCRDEntry{
 		groupKind: groupKind,
 		service:   serviceValue,
 	}
 	callback := v.onExtProcServiceChanged
 	v.mu.Unlock()
 
+	queue.Forget(crdName)
 	if callback != nil {
 		callback(groupKind, serviceValue, true)
-	}
-}
-
-func (v *CRDView) deleteExtProcAnnotation(crdName string) {
-	v.mu.Lock()
-	existing, exists := v.extProcByCRD[crdName]
-	if !exists {
-		v.mu.Unlock()
-		return
-	}
-	delete(v.extProcByCRD, crdName)
-	callback := v.onExtProcServiceChanged
-	v.mu.Unlock()
-
-	if callback != nil {
-		callback(existing.groupKind, "", false)
 	}
 }
 
