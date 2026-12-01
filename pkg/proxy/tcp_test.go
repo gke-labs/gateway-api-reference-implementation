@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -639,6 +640,272 @@ func TestProxy_TCPIdleTimeout(t *testing.T) {
 		}
 		if string(buf[:n]) != "still alive\n" {
 			t.Errorf("expected %q, got %q", "still alive\n", string(buf[:n]))
+		}
+	})
+}
+
+func startTCPLineBackend(t *testing.T, response string, holdOpen bool) (net.Listener, int) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to start TCP backend: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(clientConn net.Conn) {
+				defer func() { _ = clientConn.Close() }()
+				_, _ = io.WriteString(clientConn, response)
+				if holdOpen {
+					_, _ = io.Copy(io.Discard, clientConn)
+				}
+			}(conn)
+		}
+	}()
+
+	return listener, listener.Addr().(*net.TCPAddr).Port
+}
+
+func TestProxy_TCPBindRetryAfterPortFreed(t *testing.T) {
+	_, backendPort := startTCPLineBackend(t, "BACKEND-A\n", false)
+
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to bind blocker port: %v", err)
+	}
+	blockedPort := gatewayv1.PortNumber(blocker.Addr().(*net.TCPAddr).Port)
+
+	p := NewProxy()
+	p.SetTCPBindHost("127.0.0.1")
+	defer func() { _ = p.Close() }()
+
+	boundChannel := make(chan struct{}, 1)
+	p.SetOnListenerBound(func() {
+		select {
+		case boundChannel <- struct{}{}:
+		default:
+		}
+	})
+
+	p.UpdateConfig([]state.InternalListener{
+		{
+			Name:     "tcp-blocked",
+			Protocol: gatewayv1.TCPProtocolType,
+			Port:     blockedPort,
+			TCPBackends: []state.InternalTCPBackend{
+				{Target: fmt.Sprintf("127.0.0.1:%d", backendPort), Weight: 1},
+			},
+		},
+	}, nil)
+
+	if p.GetTCPListener(blockedPort) != nil {
+		t.Fatalf("expected TCP port %d not to be bound while blocker holds it", blockedPort)
+	}
+
+	if err := blocker.Close(); err != nil {
+		t.Fatalf("failed to close blocker: %v", err)
+	}
+
+	select {
+	case <-boundChannel:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for TCP port %d to bind after blocker closed", blockedPort)
+	}
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", blockedPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("failed to dial retried TCP port: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		t.Fatalf("failed to read response from retried TCP listener: %v", err)
+	}
+	if line != "BACKEND-A\n" {
+		t.Fatalf("expected %q, got %q", "BACKEND-A\n", line)
+	}
+}
+
+func TestProxy_TCPBindRetryUsesLatestConfigAndLimits(t *testing.T) {
+	_, backendAPort := startTCPLineBackend(t, "BACKEND-A\n", true)
+	_, backendBPort := startTCPLineBackend(t, "BACKEND-B\n", true)
+
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to bind blocker port: %v", err)
+	}
+	blockedPort := gatewayv1.PortNumber(blocker.Addr().(*net.TCPAddr).Port)
+
+	p := NewProxy()
+	p.SetTCPBindHost("127.0.0.1")
+	p.SetTCPMaxConnections(5)
+	defer func() { _ = p.Close() }()
+
+	boundChannel := make(chan struct{}, 1)
+	p.SetOnListenerBound(func() {
+		select {
+		case boundChannel <- struct{}{}:
+		default:
+		}
+	})
+
+	p.UpdateConfig([]state.InternalListener{
+		{
+			Name:     "tcp-blocked",
+			Protocol: gatewayv1.TCPProtocolType,
+			Port:     blockedPort,
+			TCPBackends: []state.InternalTCPBackend{
+				{Target: fmt.Sprintf("127.0.0.1:%d", backendAPort), Weight: 1},
+			},
+		},
+	}, nil)
+
+	if p.GetTCPListener(blockedPort) != nil {
+		t.Fatalf("expected TCP port %d to stay unbound while blocked", blockedPort)
+	}
+
+	// Update backends and connection limit while retry is pending.
+	p.SetTCPMaxConnections(1)
+	p.UpdateConfig([]state.InternalListener{
+		{
+			Name:     "tcp-blocked",
+			Protocol: gatewayv1.TCPProtocolType,
+			Port:     blockedPort,
+			TCPBackends: []state.InternalTCPBackend{
+				{Target: fmt.Sprintf("127.0.0.1:%d", backendBPort), Weight: 1},
+			},
+		},
+	}, nil)
+
+	if err := blocker.Close(); err != nil {
+		t.Fatalf("failed to close blocker: %v", err)
+	}
+
+	select {
+	case <-boundChannel:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for TCP port %d to bind", blockedPort)
+	}
+
+	address := fmt.Sprintf("127.0.0.1:%d", blockedPort)
+	conn1, err := net.DialTimeout("tcp", address, 2*time.Second)
+	if err != nil {
+		t.Fatalf("failed to dial first connection: %v", err)
+	}
+	defer func() { _ = conn1.Close() }()
+
+	_ = conn1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line, err := bufio.NewReader(conn1).ReadString('\n')
+	if err != nil {
+		t.Fatalf("failed to read from first connection: %v", err)
+	}
+	if line != "BACKEND-B\n" {
+		t.Fatalf("expected newest backend %q, got %q", "BACKEND-B\n", line)
+	}
+
+	// Verify the updated maxConnections=1 limit took effect when the retry bound.
+	conn2, err := net.DialTimeout("tcp", address, 2*time.Second)
+	if err != nil {
+		t.Fatalf("failed to dial second connection: %v", err)
+	}
+	defer func() { _ = conn2.Close() }()
+
+	_ = conn2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buffer := make([]byte, 32)
+	bytesRead, readErr := conn2.Read(buffer)
+	if readErr == nil || bytesRead != 0 {
+		t.Fatalf("expected second connection to be rejected by maxConnections=1, read %d bytes (%q), err=%v", bytesRead, string(buffer[:bytesRead]), readErr)
+	}
+}
+
+func TestProxy_TCPBindRetryStopsOnCloseAndRemoval(t *testing.T) {
+	t.Run("stops on Close", func(t *testing.T) {
+		p := NewProxy()
+		p.SetTCPBindHost("127.0.0.1")
+
+		var attempts atomic.Int64
+		retriedChannel := make(chan struct{}, 1)
+		p.SetListenFunc(func(network, address string) (net.Listener, error) {
+			if attempts.Add(1) >= 2 {
+				select {
+				case retriedChannel <- struct{}{}:
+				default:
+				}
+			}
+			return nil, errors.New("address already in use")
+		})
+
+		p.UpdateConfig([]state.InternalListener{
+			{
+				Name:     "tcp-blocked",
+				Protocol: gatewayv1.TCPProtocolType,
+				Port:     19991,
+			},
+		}, nil)
+
+		select {
+		case <-retriedChannel:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for TCP bind retry attempt")
+		}
+
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+
+		time.Sleep(50 * time.Millisecond)
+		attemptsAfterClose := attempts.Load()
+		time.Sleep(300 * time.Millisecond)
+		if got := attempts.Load(); got != attemptsAfterClose {
+			t.Fatalf("expected retries to stop after Close, attempts grew from %d to %d", attemptsAfterClose, got)
+		}
+	})
+
+	t.Run("stops when config removes port", func(t *testing.T) {
+		p := NewProxy()
+		p.SetTCPBindHost("127.0.0.1")
+		defer func() { _ = p.Close() }()
+
+		var attempts atomic.Int64
+		retriedChannel := make(chan struct{}, 1)
+		p.SetListenFunc(func(network, address string) (net.Listener, error) {
+			if attempts.Add(1) >= 2 {
+				select {
+				case retriedChannel <- struct{}{}:
+				default:
+				}
+			}
+			return nil, errors.New("address already in use")
+		})
+
+		p.UpdateConfig([]state.InternalListener{
+			{
+				Name:     "tcp-blocked",
+				Protocol: gatewayv1.TCPProtocolType,
+				Port:     19992,
+			},
+		}, nil)
+
+		select {
+		case <-retriedChannel:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for TCP bind retry attempt")
+		}
+
+		p.UpdateConfig(nil, nil)
+
+		time.Sleep(50 * time.Millisecond)
+		attemptsAfterRemoval := attempts.Load()
+		time.Sleep(300 * time.Millisecond)
+		if got := attempts.Load(); got != attemptsAfterRemoval {
+			t.Fatalf("expected retries to stop after port removal, attempts grew from %d to %d", attemptsAfterRemoval, got)
 		}
 	})
 }

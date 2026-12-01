@@ -3258,3 +3258,507 @@ func TestCertificateSources_OptionsWiring(t *testing.T) {
 		t.Errorf("expected CertificateSources[my-source] to be preserved")
 	}
 }
+
+type dataplaneRetryTestEnv struct {
+	server     *Server
+	pushServer *push.Server
+	gateway    *gatewayv1.Gateway
+	gatewayKey types.NamespacedName
+	healthAddr string
+	httpClient *http.Client
+}
+
+func startDataplaneRetryTestEnv(t *testing.T) (*dataplaneRetryTestEnv, context.Context) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+
+	const (
+		gatewayNamespace = "test-ns"
+		gatewayName      = "test-gw"
+		testToken        = "test-token"
+	)
+	gatewayKey := types.NamespacedName{Namespace: gatewayNamespace, Name: gatewayName}
+	serviceAccountName := state.ResourceNameForGateway(gatewayName)
+
+	caPEM, serverTLSCert, err := testdataplane.GenerateTestCAAndServerCert()
+	if err != nil {
+		t.Fatalf("generating TLS credentials: %v", err)
+	}
+
+	tempDir := t.TempDir()
+	caFile := filepath.Join(tempDir, "ca.crt")
+	if err := os.WriteFile(caFile, caPEM, 0o600); err != nil {
+		t.Fatalf("writing CA file: %v", err)
+	}
+	tokenFile := filepath.Join(tempDir, "token")
+	if err := os.WriteFile(tokenFile, []byte(testToken), 0o600); err != nil {
+		t.Fatalf("writing token file: %v", err)
+	}
+
+	reviewer := &testdataplane.StaticTokenReviewer{
+		ExpectedToken:  testToken,
+		Namespace:      gatewayNamespace,
+		ServiceAccount: serviceAccountName,
+	}
+	pushServer, err := push.NewServer(push.ServerOptions{TokenReviewer: reviewer})
+	if err != nil {
+		t.Fatalf("creating push server: %v", err)
+	}
+
+	internalAPIListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listening for internal API: %v", err)
+	}
+	grpcServer := grpc.NewServer(
+		grpc.Creds(credentials.NewServerTLSFromCert(&serverTLSCert)),
+		grpc.MaxRecvMsgSize(push.MaxMessageBytes),
+		grpc.MaxSendMsgSize(push.MaxMessageBytes),
+	)
+	push.RegisterPushServiceServer(grpcServer, pushServer)
+
+	grpcErrChannel := make(chan error, 1)
+	go func() {
+		grpcErrChannel <- grpcServer.Serve(internalAPIListener)
+	}()
+	t.Cleanup(func() {
+		grpcServer.Stop()
+		if serveErr := <-grpcErrChannel; serveErr != nil && !errors.Is(serveErr, grpc.ErrServerStopped) {
+			t.Errorf("internal API push server error: %v", serveErr)
+		}
+	})
+
+	healthListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocating health port: %v", err)
+	}
+	healthAddr := healthListener.Addr().String()
+	if err := healthListener.Close(); err != nil {
+		t.Fatalf("closing health listener: %v", err)
+	}
+
+	opts := DefaultOptions()
+	opts.DataplaneMode = true
+	opts.DataplaneGatewayNamespace = gatewayNamespace
+	opts.DataplaneGatewayName = gatewayName
+	opts.ProxyAddr = "127.0.0.1:0"
+	opts.ProxyHTTPSAddr = ""
+	opts.HealthProbeBindAddress = healthAddr
+	opts.MetricsAddr = "0"
+	opts.InternalAPIAddress = internalAPIListener.Addr().String()
+	opts.InternalAPICAFile = caFile
+	opts.InternalAPITokenFile = tokenFile
+
+	server, err := New(opts)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	server.Proxy().SetTCPBindHost("127.0.0.1")
+	server.Proxy().SetUDPBindHost("127.0.0.1")
+
+	startErrChannel := make(chan error, 1)
+	go func() {
+		startErrChannel <- server.Start(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if startErr := <-startErrChannel; startErr != nil && !errors.Is(startErr, context.Canceled) {
+			t.Errorf("server.Start error: %v", startErr)
+		}
+	})
+
+	env := &dataplaneRetryTestEnv{
+		server:     server,
+		pushServer: pushServer,
+		gateway: &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: gatewayNamespace,
+				Name:      gatewayName,
+			},
+		},
+		gatewayKey: gatewayKey,
+		healthAddr: healthAddr,
+		httpClient: &http.Client{Timeout: 2 * time.Second},
+	}
+
+	// Wait until the health endpoint is reachable.
+	pollErr := wait.PollUntilContextTimeout(ctx, 20*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		resp, getErr := env.httpClient.Get(fmt.Sprintf("http://%s/_gari/applied", healthAddr))
+		if getErr != nil {
+			return false, nil
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK, nil
+	})
+	if pollErr != nil {
+		t.Fatalf("health server never became reachable: %v", pollErr)
+	}
+
+	return env, ctx
+}
+
+func (e *dataplaneRetryTestEnv) getAppliedRevisions(t *testing.T) []string {
+	t.Helper()
+	resp, err := e.httpClient.Get(fmt.Sprintf("http://%s/_gari/applied", e.healthAddr))
+	if err != nil {
+		t.Fatalf("GET /_gari/applied failed: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /_gari/applied status = %d, want 200", resp.StatusCode)
+	}
+	var revisions []string
+	if err := json.NewDecoder(resp.Body).Decode(&revisions); err != nil {
+		t.Fatalf("decoding /_gari/applied response: %v", err)
+	}
+	return revisions
+}
+
+func (e *dataplaneRetryTestEnv) waitForAppliedRevision(ctx context.Context, t *testing.T, expectedRevision string) {
+	t.Helper()
+	var lastRevisions []string
+	pollErr := wait.PollUntilContextTimeout(ctx, 25*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		revisions := e.getAppliedRevisions(t)
+		lastRevisions = revisions
+		return slices.Contains(revisions, expectedRevision), nil
+	})
+	if pollErr != nil {
+		t.Fatalf("timed out waiting for revision %q in /_gari/applied, last got %v", expectedRevision, lastRevisions)
+	}
+}
+
+func TestDataplane_ListenerBindRetryListsRevision(t *testing.T) {
+	t.Run("TCP", func(t *testing.T) {
+		env, ctx := startDataplaneRetryTestEnv(t)
+
+		// Publish initial HTTP-only config rev-1.
+		rev1Config, err := state.BuildDataplaneConfig(env.gatewayKey, []state.InternalListener{
+			{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		}, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("BuildDataplaneConfig rev-1 failed: %v", err)
+		}
+		rev1Config.Revision = "rev-1"
+		if err := env.pushServer.PublishDataplaneConfig(ctx, env.gateway, rev1Config); err != nil {
+			t.Fatalf("PublishDataplaneConfig rev-1 failed: %v", err)
+		}
+		if _, err := env.pushServer.WaitApplied(ctx, env.gateway, rev1Config.Revision); err != nil {
+			t.Fatalf("WaitApplied rev-1 failed: %v", err)
+		}
+		env.waitForAppliedRevision(ctx, t, "rev-1")
+
+		// Start a TCP backend and occupy the target proxy port with a blocker.
+		backendListener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("failed to start TCP backend: %v", err)
+		}
+		t.Cleanup(func() { _ = backendListener.Close() })
+		go func() {
+			for {
+				conn, acceptErr := backendListener.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer func() { _ = c.Close() }()
+					_, _ = io.WriteString(c, "TCP-OK\n")
+				}(conn)
+			}
+		}()
+
+		blocker, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("failed to bind TCP blocker: %v", err)
+		}
+		blockedPort := gatewayv1.PortNumber(blocker.Addr().(*net.TCPAddr).Port)
+
+		// Publish rev-2 requiring the blocked TCP port.
+		rev2Config, err := state.BuildDataplaneConfig(env.gatewayKey, []state.InternalListener{
+			{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{
+				Name:     "tcp",
+				Port:     blockedPort,
+				Protocol: gatewayv1.TCPProtocolType,
+				TCPBackends: []state.InternalTCPBackend{
+					{Target: backendListener.Addr().String(), Weight: 1},
+				},
+			},
+		}, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("BuildDataplaneConfig rev-2 failed: %v", err)
+		}
+		rev2Config.Revision = "rev-2"
+		if err := env.pushServer.PublishDataplaneConfig(ctx, env.gateway, rev2Config); err != nil {
+			t.Fatalf("PublishDataplaneConfig rev-2 failed: %v", err)
+		}
+		if _, err := env.pushServer.WaitApplied(ctx, env.gateway, rev2Config.Revision); err != nil {
+			t.Fatalf("WaitApplied rev-2 failed: %v", err)
+		}
+
+		// While the port is blocked, /_gari/applied must keep listing rev-1 and omit rev-2.
+		if revisions := env.getAppliedRevisions(t); !slices.Equal(revisions, []string{"rev-1"}) {
+			t.Fatalf("expected /_gari/applied = [rev-1] while TCP port is blocked, got %v", revisions)
+		}
+
+		// Free the blocked port without pushing any new config.
+		if err := blocker.Close(); err != nil {
+			t.Fatalf("failed to close TCP blocker: %v", err)
+		}
+
+		env.waitForAppliedRevision(ctx, t, "rev-2")
+
+		// Verify traffic is served through the newly bound TCP port.
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", blockedPort), 2*time.Second)
+		if err != nil {
+			t.Fatalf("failed to dial TCP listener after retry: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil {
+			t.Fatalf("failed to read from TCP listener: %v", err)
+		}
+		if line != "TCP-OK\n" {
+			t.Fatalf("expected %q, got %q", "TCP-OK\n", line)
+		}
+	})
+
+	t.Run("UDP", func(t *testing.T) {
+		env, ctx := startDataplaneRetryTestEnv(t)
+
+		rev1Config, err := state.BuildDataplaneConfig(env.gatewayKey, []state.InternalListener{
+			{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		}, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("BuildDataplaneConfig rev-1 failed: %v", err)
+		}
+		rev1Config.Revision = "rev-1"
+		if err := env.pushServer.PublishDataplaneConfig(ctx, env.gateway, rev1Config); err != nil {
+			t.Fatalf("PublishDataplaneConfig rev-1 failed: %v", err)
+		}
+		if _, err := env.pushServer.WaitApplied(ctx, env.gateway, rev1Config.Revision); err != nil {
+			t.Fatalf("WaitApplied rev-1 failed: %v", err)
+		}
+		env.waitForAppliedRevision(ctx, t, "rev-1")
+
+		// Start a UDP echo backend and occupy the target proxy port with a blocker.
+		backendConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("failed to start UDP backend: %v", err)
+		}
+		t.Cleanup(func() { _ = backendConn.Close() })
+		go func() {
+			buffer := make([]byte, 1024)
+			for {
+				bytesRead, clientAddr, readErr := backendConn.ReadFrom(buffer)
+				if readErr != nil {
+					return
+				}
+				_, _ = backendConn.WriteTo(buffer[:bytesRead], clientAddr)
+			}
+		}()
+
+		blocker, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("failed to bind UDP blocker: %v", err)
+		}
+		blockedPort := gatewayv1.PortNumber(blocker.LocalAddr().(*net.UDPAddr).Port)
+
+		rev2Config, err := state.BuildDataplaneConfig(env.gatewayKey, []state.InternalListener{
+			{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{
+				Name:     "udp",
+				Port:     blockedPort,
+				Protocol: gatewayv1.UDPProtocolType,
+				UDPBackends: []state.InternalUDPBackend{
+					{Target: backendConn.LocalAddr().String(), Weight: 1},
+				},
+			},
+		}, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("BuildDataplaneConfig rev-2 failed: %v", err)
+		}
+		rev2Config.Revision = "rev-2"
+		if err := env.pushServer.PublishDataplaneConfig(ctx, env.gateway, rev2Config); err != nil {
+			t.Fatalf("PublishDataplaneConfig rev-2 failed: %v", err)
+		}
+		if _, err := env.pushServer.WaitApplied(ctx, env.gateway, rev2Config.Revision); err != nil {
+			t.Fatalf("WaitApplied rev-2 failed: %v", err)
+		}
+
+		if revisions := env.getAppliedRevisions(t); !slices.Equal(revisions, []string{"rev-1"}) {
+			t.Fatalf("expected /_gari/applied = [rev-1] while UDP port is blocked, got %v", revisions)
+		}
+
+		if err := blocker.Close(); err != nil {
+			t.Fatalf("failed to close UDP blocker: %v", err)
+		}
+
+		env.waitForAppliedRevision(ctx, t, "rev-2")
+
+		clientConn, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", blockedPort))
+		if err != nil {
+			t.Fatalf("failed to dial UDP listener after retry: %v", err)
+		}
+		defer func() { _ = clientConn.Close() }()
+		_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := clientConn.Write([]byte("udp-ok")); err != nil {
+			t.Fatalf("failed to send UDP datagram: %v", err)
+		}
+		buffer := make([]byte, 64)
+		bytesRead, err := clientConn.Read(buffer)
+		if err != nil {
+			t.Fatalf("failed to read UDP reply: %v", err)
+		}
+		if !bytes.Equal(buffer[:bytesRead], []byte("udp-ok")) {
+			t.Fatalf("expected %q, got %q", "udp-ok", string(buffer[:bytesRead]))
+		}
+	})
+}
+
+func TestDataplane_FailedConfigPreservesPendingRevision(t *testing.T) {
+	env, ctx := startDataplaneRetryTestEnv(t)
+
+	// 1. Apply rev-1 cleanly.
+	rev1Config, err := state.BuildDataplaneConfig(env.gatewayKey, []state.InternalListener{
+		{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+	}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildDataplaneConfig rev-1 failed: %v", err)
+	}
+	rev1Config.Revision = "rev-1"
+	if err := env.pushServer.PublishDataplaneConfig(ctx, env.gateway, rev1Config); err != nil {
+		t.Fatalf("PublishDataplaneConfig rev-1 failed: %v", err)
+	}
+	if _, err := env.pushServer.WaitApplied(ctx, env.gateway, rev1Config.Revision); err != nil {
+		t.Fatalf("WaitApplied rev-1 failed: %v", err)
+	}
+	env.waitForAppliedRevision(ctx, t, "rev-1")
+
+	// 2. Apply rev-2 with a blocked TCP port so rev-2 stays pending.
+	backendListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to start TCP backend: %v", err)
+	}
+	t.Cleanup(func() { _ = backendListener.Close() })
+	go func() {
+		for {
+			conn, acceptErr := backendListener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				_, _ = io.WriteString(c, "REV-2-BACKEND\n")
+			}(conn)
+		}
+	}()
+
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to bind TCP blocker: %v", err)
+	}
+	blockedPort := gatewayv1.PortNumber(blocker.Addr().(*net.TCPAddr).Port)
+
+	rev2Config, err := state.BuildDataplaneConfig(env.gatewayKey, []state.InternalListener{
+		{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		{
+			Name:     "tcp",
+			Port:     blockedPort,
+			Protocol: gatewayv1.TCPProtocolType,
+			TCPBackends: []state.InternalTCPBackend{
+				{Target: backendListener.Addr().String(), Weight: 1},
+			},
+		},
+	}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildDataplaneConfig rev-2 failed: %v", err)
+	}
+	rev2Config.Revision = "rev-2"
+	if err := env.pushServer.PublishDataplaneConfig(ctx, env.gateway, rev2Config); err != nil {
+		t.Fatalf("PublishDataplaneConfig rev-2 failed: %v", err)
+	}
+	if _, err := env.pushServer.WaitApplied(ctx, env.gateway, rev2Config.Revision); err != nil {
+		t.Fatalf("WaitApplied rev-2 failed: %v", err)
+	}
+	if revisions := env.getAppliedRevisions(t); !slices.Equal(revisions, []string{"rev-1"}) {
+		t.Fatalf("expected /_gari/applied = [rev-1] while rev-2 is pending, got %v", revisions)
+	}
+
+	// 3. Push rev-3 that fails ApplyDataplaneConfig (missing client certificate).
+	badRoute := state.InternalRoute{
+		Hostnames: []state.RouteHostname{state.NewRouteHostname("example.com", "example.com")},
+		Rules: []state.InternalRule{
+			{
+				Backends: []state.InternalBackend{
+					{
+						Host:      "127.0.0.1",
+						Port:      8080,
+						Weight:    1,
+						TLSConfig: &state.InternalTLSConfig{ClientCertID: "missing-cert"},
+					},
+				},
+			},
+		},
+	}
+	rev3Config, err := state.BuildDataplaneConfig(env.gatewayKey, []state.InternalListener{
+		{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Routes: []state.InternalRoute{badRoute}},
+	}, []state.InternalRoute{badRoute}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildDataplaneConfig rev-3 failed: %v", err)
+	}
+	rev3Config.Revision = "rev-3"
+	if err := env.pushServer.PublishDataplaneConfig(ctx, env.gateway, rev3Config); err != nil {
+		t.Fatalf("PublishDataplaneConfig rev-3 failed: %v", err)
+	}
+	rev3Result, err := env.pushServer.WaitApplied(ctx, env.gateway, rev3Config.Revision)
+	if err != nil {
+		t.Fatalf("WaitApplied rev-3 failed: %v", err)
+	}
+	if len(rev3Result.Rejections) != 1 {
+		t.Fatalf("expected rev-3 to be rejected, got %+v", rev3Result)
+	}
+
+	// 4. Push rev-4 that fails listener filter validation (invalid CIDR).
+	rev4Config, err := state.BuildDataplaneConfig(env.gatewayKey, []state.InternalListener{
+		{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+	}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildDataplaneConfig rev-4 failed: %v", err)
+	}
+	rev4Config.AllowedSourceCIDRs = []string{"not-a-cidr"}
+	rev4Config.Revision = "rev-4"
+	if err := env.pushServer.PublishDataplaneConfig(ctx, env.gateway, rev4Config); err != nil {
+		t.Fatalf("PublishDataplaneConfig rev-4 failed: %v", err)
+	}
+	rev4Result, err := env.pushServer.WaitApplied(ctx, env.gateway, rev4Config.Revision)
+	if err != nil {
+		t.Fatalf("WaitApplied rev-4 failed: %v", err)
+	}
+	if len(rev4Result.Rejections) != 1 {
+		t.Fatalf("expected rev-4 to be rejected, got %+v", rev4Result)
+	}
+
+	if revisions := env.getAppliedRevisions(t); !slices.Equal(revisions, []string{"rev-1"}) {
+		t.Fatalf("expected /_gari/applied = [rev-1] after failed configs, got %v", revisions)
+	}
+
+	// 5. Free the blocked port; rev-2 must still bind and become listed.
+	if err := blocker.Close(); err != nil {
+		t.Fatalf("failed to close TCP blocker: %v", err)
+	}
+	env.waitForAppliedRevision(ctx, t, "rev-2")
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", blockedPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("failed to dial rev-2 TCP listener: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		t.Fatalf("failed to read from rev-2 TCP listener: %v", err)
+	}
+	if line != "REV-2-BACKEND\n" {
+		t.Fatalf("expected %q, got %q", "REV-2-BACKEND\n", line)
+	}
+}

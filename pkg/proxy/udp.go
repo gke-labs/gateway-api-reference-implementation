@@ -177,6 +177,9 @@ func (p *Proxy) updateUDPListenersLocked(listeners []state.InternalListener) {
 	if p.udpListeners == nil {
 		p.udpListeners = make(map[gatewayv1.PortNumber]*udpPortListener)
 	}
+	if p.udpRetries == nil {
+		p.udpRetries = make(map[gatewayv1.PortNumber]chan struct{})
+	}
 
 	desired := make(map[gatewayv1.PortNumber][]state.InternalUDPBackend)
 	for _, lis := range listeners {
@@ -197,26 +200,18 @@ func (p *Proxy) updateUDPListenersLocked(listeners []state.InternalListener) {
 			delete(p.udpListeners, port)
 		}
 	}
+	for port, stopChannel := range p.udpRetries {
+		if _, exists := desired[port]; !exists {
+			close(stopChannel)
+			delete(p.udpRetries, port)
+		}
+	}
 
 	// Update existing ports or open new ones
 	for port, backends := range desired {
-		backendsCopy := make([]state.InternalUDPBackend, len(backends))
-		copy(backendsCopy, backends)
-
-		idleTimeout := p.udpIdleTimeout
-		if idleTimeout <= 0 {
-			idleTimeout = DefaultUDPIdleTimeout
-		}
-		maxSessions := p.udpMaxSessions
-		if maxSessions <= 0 {
-			maxSessions = DefaultUDPMaxSessions
-		}
-
 		if pl, exists := p.udpListeners[port]; exists {
-			pl.backends.Store(&backendsCopy)
-			pl.idleTimeout.Store(int64(idleTimeout))
-			pl.maxSessions.Store(int64(maxSessions))
-		} else {
+			p.applyUDPListenerConfigLocked(pl, backends)
+		} else if _, retrying := p.udpRetries[port]; !retrying {
 			listenPacketFn := p.listenPacketFunc
 			if listenPacketFn == nil {
 				listenPacketFn = net.ListenPacket
@@ -225,22 +220,69 @@ func (p *Proxy) updateUDPListenersLocked(listeners []state.InternalListener) {
 			conn, err := listenPacketFn("udp", addr)
 			if err != nil {
 				klog.Errorf("failed to listen on UDP port %d (%s): %v", port, addr, err)
+				p.startUDPListenRetryLocked(port)
 				continue
 			}
-			pl := &udpPortListener{
-				port:     port,
-				conn:     conn,
-				sessions: make(map[string]*udpSession),
-				pending:  make(map[string]bool),
-				done:     make(chan struct{}),
-			}
-			pl.idleTimeout.Store(int64(idleTimeout))
-			pl.maxSessions.Store(int64(maxSessions))
-			pl.backends.Store(&backendsCopy)
-			p.udpListeners[port] = pl
-			go p.udpReadLoop(pl)
+			p.installUDPListenerLocked(port, conn, backends)
 		}
 	}
+}
+
+func (p *Proxy) applyUDPListenerConfigLocked(portListener *udpPortListener, backends []state.InternalUDPBackend) {
+	backendsCopy := make([]state.InternalUDPBackend, len(backends))
+	copy(backendsCopy, backends)
+
+	idleTimeout := p.udpIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = DefaultUDPIdleTimeout
+	}
+	maxSessions := p.udpMaxSessions
+	if maxSessions <= 0 {
+		maxSessions = DefaultUDPMaxSessions
+	}
+	portListener.backends.Store(&backendsCopy)
+	portListener.idleTimeout.Store(int64(idleTimeout))
+	portListener.maxSessions.Store(int64(maxSessions))
+}
+
+func (p *Proxy) installUDPListenerLocked(port gatewayv1.PortNumber, conn net.PacketConn, backends []state.InternalUDPBackend) {
+	portListener := &udpPortListener{
+		port:     port,
+		conn:     conn,
+		sessions: make(map[string]*udpSession),
+		pending:  make(map[string]bool),
+		done:     make(chan struct{}),
+	}
+	p.applyUDPListenerConfigLocked(portListener, backends)
+	p.udpListeners[port] = portListener
+	go p.udpReadLoop(portListener)
+}
+
+func (p *Proxy) startUDPListenRetryLocked(port gatewayv1.PortNumber) {
+	stopChannel := make(chan struct{})
+	p.udpRetries[port] = stopChannel
+	go retryPortBind(p, "UDP", port, stopChannel, p.udpRetries,
+		func() (string, func() (net.PacketConn, error)) {
+			listenPacketFunction := p.listenPacketFunc
+			if listenPacketFunction == nil {
+				listenPacketFunction = net.ListenPacket
+			}
+			address := net.JoinHostPort(p.udpBindHost, strconv.Itoa(int(port)))
+			return address, func() (net.PacketConn, error) { return listenPacketFunction("udp", address) }
+		},
+		func(conn net.PacketConn) bool {
+			if p.udpListeners[port] != nil {
+				return false
+			}
+			for _, entry := range p.listeners {
+				if entry.Protocol == gatewayv1.UDPProtocolType && entry.Port == port {
+					p.installUDPListenerLocked(port, conn, entry.UDPBackends)
+					return true
+				}
+			}
+			return false
+		},
+	)
 }
 
 func (p *Proxy) udpReadLoop(pl *udpPortListener) {
