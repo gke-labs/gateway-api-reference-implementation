@@ -4096,3 +4096,190 @@ func TestSinglePodAddressProvider_DataplaneConfigFromInternalAPI(t *testing.T) {
 		})
 	}
 }
+
+func TestSinglePodAddressProvider_AddressRoutability(t *testing.T) {
+	ctx := t.Context()
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = gatewayv1.AddToScheme(scheme)
+
+	setupGateway := func(t *testing.T, name string, addrs []gatewayv1.GatewaySpecAddress) (*gatewayv1.Gateway, client.Client, *AddressProvider) {
+		t.Helper()
+		gw := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       name,
+				Namespace:  "test-ns",
+				UID:        types.UID("uid-" + name),
+				Generation: 1,
+			},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: "test-class",
+				Addresses:        addrs,
+				Listeners:        []gatewayv1.Listener{{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType}},
+			},
+		}
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(gw, testBundleConfigMap()).
+			WithReturnManagedFields().
+			WithInterceptorFuncs(ssaNoOpInterceptor()).
+			Build()
+		st := state.NewState()
+		st.SetControllerName("test-controller")
+		st.UpsertGatewayClass(&gatewayv1.GatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-class"},
+			Spec:       gatewayv1.GatewayClassSpec{ControllerName: "test-controller"},
+		})
+		st.UpsertGateway(gw)
+		st.Recompute()
+		return gw, c, NewAddressProvider(c, "default", WithState(st))
+	}
+
+	markDeployReady := func(t *testing.T, c client.Client, gwName string) {
+		t.Helper()
+		var deploy appsv1.Deployment
+		resName := state.ResourceNameForGateway(gwName)
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "test-ns", Name: resName}, &deploy); err != nil {
+			t.Fatalf("get deployment: %v", err)
+		}
+		deploy.Status.AvailableReplicas = 1
+		deploy.Status.ReadyReplicas = 1
+		if err := c.Status().Update(ctx, &deploy); err != nil {
+			t.Fatalf("update deployment status: %v", err)
+		}
+	}
+
+	t.Run("empty routability keeps LoadBalancer Service and nil status routability", func(t *testing.T) {
+		gw, c, p := setupGateway(t, "gw-default-routability", []gatewayv1.GatewaySpecAddress{{
+			Type:        state.Ptr(gatewayv1.IPAddressType),
+			Routability: gatewayv1.GatewayAddressRoutabilityDefault,
+		}})
+		_, err := p.GatewayAddresses(ctx, gw, nil)
+		requireConditionError(t, err)
+
+		resName := state.ResourceNameForGateway(gw.Name)
+		var svc corev1.Service
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "test-ns", Name: resName}, &svc); err != nil {
+			t.Fatalf("get service: %v", err)
+		}
+		if svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
+			t.Fatalf("expected ServiceType LoadBalancer, got %s", svc.Spec.Type)
+		}
+
+		markDeployReady(t, c, gw.Name)
+		svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "203.0.113.10"}}
+		if err := c.Status().Update(ctx, &svc); err != nil {
+			t.Fatalf("update service status: %v", err)
+		}
+
+		addrs, err := p.GatewayAddresses(ctx, gw, nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(addrs) != 1 || addrs[0].Value != "203.0.113.10" || addrs[0].Routability != nil {
+			t.Fatalf("expected LB IP with nil routability, got %+v", addrs)
+		}
+	})
+
+	t.Run("Cluster routability provisions ClusterIP Service and reports ClusterIP", func(t *testing.T) {
+		gw, c, p := setupGateway(t, "gw-cluster-routability", []gatewayv1.GatewaySpecAddress{{
+			Type:        state.Ptr(gatewayv1.IPAddressType),
+			Routability: gatewayv1.GatewayAddressRoutabilityCluster,
+		}})
+
+		// Initial reconcile: ClusterIP Service created, Deployment not yet ready
+		addrs, err := p.GatewayAddresses(ctx, gw, nil)
+		condErr := requireConditionError(t, err)
+		if len(addrs) != 0 || condErr.Reason != string(gatewayv1.GatewayReasonAddressNotAssigned) {
+			t.Fatalf("expected AddressNotAssigned with 0 addresses, got addrs=%+v err=%+v", addrs, condErr)
+		}
+
+		resName := state.ResourceNameForGateway(gw.Name)
+		var svc corev1.Service
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "test-ns", Name: resName}, &svc); err != nil {
+			t.Fatalf("get service: %v", err)
+		}
+		if svc.Spec.Type != corev1.ServiceTypeClusterIP {
+			t.Fatalf("expected ServiceType ClusterIP, got %s", svc.Spec.Type)
+		}
+		if svc.Spec.ExternalTrafficPolicy != "" {
+			t.Errorf("expected empty ExternalTrafficPolicy for ClusterIP, got %s", svc.Spec.ExternalTrafficPolicy)
+		}
+
+		// Simulate API server allocating a ClusterIP and Deployment becoming ready
+		svc.Spec.ClusterIP = "10.96.0.25"
+		if err := c.Update(ctx, &svc); err != nil {
+			t.Fatalf("update service ClusterIP: %v", err)
+		}
+		markDeployReady(t, c, gw.Name)
+
+		addrs, err = p.GatewayAddresses(ctx, gw, nil)
+		if err != nil {
+			t.Fatalf("expected ready, got error: %v", err)
+		}
+		if len(addrs) != 1 || state.ValueOf(addrs[0].Type) != gatewayv1.IPAddressType || addrs[0].Value != "10.96.0.25" ||
+			state.ValueOf(addrs[0].Routability) != gatewayv1.GatewayAddressRoutabilityCluster {
+			t.Fatalf("expected ClusterIP 10.96.0.25 with Cluster routability, got %+v", addrs)
+		}
+	})
+
+	t.Run("Cluster routability with static IP binds ClusterIP and rejects mismatch", func(t *testing.T) {
+		gw, c, p := setupGateway(t, "gw-cluster-static", []gatewayv1.GatewaySpecAddress{{
+			Type:        state.Ptr(gatewayv1.IPAddressType),
+			Value:       "10.96.0.42",
+			Routability: gatewayv1.GatewayAddressRoutabilityCluster,
+		}})
+
+		_, err := p.GatewayAddresses(ctx, gw, nil)
+		requireConditionError(t, err)
+
+		resName := state.ResourceNameForGateway(gw.Name)
+		var svc corev1.Service
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "test-ns", Name: resName}, &svc); err != nil {
+			t.Fatalf("get service: %v", err)
+		}
+		if svc.Spec.Type != corev1.ServiceTypeClusterIP || svc.Spec.ClusterIP != "10.96.0.42" {
+			t.Fatalf("expected ClusterIP Service with ClusterIP 10.96.0.42, got type=%s ip=%q", svc.Spec.Type, svc.Spec.ClusterIP)
+		}
+
+		markDeployReady(t, c, gw.Name)
+		addrs, err := p.GatewayAddresses(ctx, gw, nil)
+		if err != nil {
+			t.Fatalf("expected ready, got error: %v", err)
+		}
+		if len(addrs) != 1 || addrs[0].Value != "10.96.0.42" || state.ValueOf(addrs[0].Routability) != gatewayv1.GatewayAddressRoutabilityCluster {
+			t.Fatalf("expected 10.96.0.42 with Cluster routability, got %+v", addrs)
+		}
+
+		// Requesting a different IP than the existing Service ClusterIP returns AddressNotUsable
+		gw.Spec.Addresses[0].Value = "10.96.0.99"
+		_, err = p.GatewayAddresses(ctx, gw, nil)
+		condErr := requireConditionError(t, err)
+		if condErr.Reason != string(gatewayv1.GatewayReasonAddressNotUsable) {
+			t.Fatalf("expected AddressNotUsable, got %+v", condErr)
+		}
+	})
+
+	t.Run("mixed Cluster and default routability returns AddressNotUsable", func(t *testing.T) {
+		gw, _, p := setupGateway(t, "gw-mixed", []gatewayv1.GatewaySpecAddress{
+			{Type: state.Ptr(gatewayv1.IPAddressType), Routability: gatewayv1.GatewayAddressRoutabilityCluster},
+			{Type: state.Ptr(gatewayv1.IPAddressType)},
+		})
+		_, err := p.GatewayAddresses(ctx, gw, nil)
+		condErr := requireConditionError(t, err)
+		if condErr.Reason != string(gatewayv1.GatewayReasonAddressNotUsable) {
+			t.Fatalf("expected AddressNotUsable, got %+v", condErr)
+		}
+	})
+
+	t.Run("SupportedAddressRoutabilities default and override", func(t *testing.T) {
+		pDefault := NewAddressProvider(nil, "default")
+		if got := pDefault.SupportedAddressRoutabilities(); len(got) != 1 || got[0] != gatewayv1.GatewayAddressRoutabilityCluster {
+			t.Fatalf("expected default [Cluster], got %+v", got)
+		}
+		pDisabled := NewAddressProvider(nil, "default", WithSupportedAddressRoutabilities())
+		if got := pDisabled.SupportedAddressRoutabilities(); len(got) != 0 {
+			t.Fatalf("expected empty routabilities when disabled, got %+v", got)
+		}
+	})
+}

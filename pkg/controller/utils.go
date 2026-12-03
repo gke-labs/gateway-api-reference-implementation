@@ -158,6 +158,9 @@ func RegisterReconcilers(mgr ctrl.Manager, st *state.State, proxyServer *proxy.P
 		if atp, ok := opts.AddressProvider.(AddressTypeProvider); ok {
 			st.SetSupportedAddressTypes(atp.SupportedAddressTypes())
 		}
+		if arp, ok := opts.AddressProvider.(AddressRoutabilityProvider); ok {
+			st.SetSupportedAddressRoutabilities(arp.SupportedAddressRoutabilities())
+		}
 
 		dataplanePublisher := opts.DataplanePublisher
 		if dataplanePublisher != nil {

@@ -2263,6 +2263,139 @@ func TestGatewayReconciler_UnsupportedAddressType_NothingProvisioned(t *testing.
 	}
 }
 
+type fakeAddressRoutabilityProvider struct {
+	fakeAddressTypeProvider
+	supportedRoutabilities []gatewayv1.GatewayAddressRoutabilityType
+}
+
+func (f *fakeAddressRoutabilityProvider) SupportedAddressRoutabilities() []gatewayv1.GatewayAddressRoutabilityType {
+	return f.supportedRoutabilities
+}
+
+func TestGatewayReconciler_AddressRoutability(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = gatewayv1.AddToScheme(scheme)
+
+	cases := []struct {
+		name                   string
+		supportedRoutabilities []gatewayv1.GatewayAddressRoutabilityType
+		routability            gatewayv1.GatewayAddressRoutabilityType
+		wantCalled             bool
+		wantAccepted           metav1.ConditionStatus
+		wantReason             gatewayv1.GatewayConditionReason
+	}{
+		{
+			name:                   "unknown routability rejected without provisioning",
+			supportedRoutabilities: []gatewayv1.GatewayAddressRoutabilityType{gatewayv1.GatewayAddressRoutabilityCluster},
+			routability:            gatewayv1.GatewayAddressRoutabilityType("example.com/unknown"),
+			wantCalled:             false,
+			wantAccepted:           metav1.ConditionFalse,
+			wantReason:             gatewayv1.GatewayReasonUnsupportedAddress,
+		},
+		{
+			name:                   "Cluster routability rejected when unsupported by provider",
+			supportedRoutabilities: nil,
+			routability:            gatewayv1.GatewayAddressRoutabilityCluster,
+			wantCalled:             false,
+			wantAccepted:           metav1.ConditionFalse,
+			wantReason:             gatewayv1.GatewayReasonUnsupportedAddress,
+		},
+		{
+			name:                   "Cluster routability provisioned when supported by provider",
+			supportedRoutabilities: []gatewayv1.GatewayAddressRoutabilityType{gatewayv1.GatewayAddressRoutabilityCluster},
+			routability:            gatewayv1.GatewayAddressRoutabilityCluster,
+			wantCalled:             true,
+			wantAccepted:           metav1.ConditionTrue,
+			wantReason:             gatewayv1.GatewayReasonAccepted,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := state.NewState()
+			st.SetSupportedAddressTypes([]gatewayv1.AddressType{gatewayv1.IPAddressType})
+			st.SetSupportedAddressRoutabilities(tc.supportedRoutabilities)
+
+			gwClass := &gatewayv1.GatewayClass{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-class"},
+				Spec:       gatewayv1.GatewayClassSpec{ControllerName: "test-controller"},
+			}
+			st.UpsertGatewayClass(gwClass)
+
+			gw := &gatewayv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test-gw"},
+				Spec: gatewayv1.GatewaySpec{
+					GatewayClassName: "test-class",
+					Addresses: []gatewayv1.GatewaySpecAddress{{
+						Type:        state.Ptr(gatewayv1.IPAddressType),
+						Routability: tc.routability,
+					}},
+					Listeners: []gatewayv1.Listener{{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType}},
+				},
+			}
+			st.UpsertGateway(gw)
+			st.Recompute()
+
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(gwClass, gw).
+				WithStatusSubresource(&gatewayv1.Gateway{}).
+				Build()
+
+			provider := &fakeAddressRoutabilityProvider{
+				fakeAddressTypeProvider: fakeAddressTypeProvider{
+					fakeAddressProvider: fakeAddressProvider{
+						addresses: []gatewayv1.GatewayStatusAddress{{
+							Type:        state.Ptr(gatewayv1.IPAddressType),
+							Value:       "10.96.0.10",
+							Routability: state.Ptr(gatewayv1.GatewayAddressRoutabilityCluster),
+						}},
+					},
+					supportedTypes: []gatewayv1.AddressType{gatewayv1.IPAddressType},
+				},
+				supportedRoutabilities: tc.supportedRoutabilities,
+			}
+
+			r := &GatewayReconciler{
+				Client:          c,
+				Scheme:          scheme,
+				State:           st,
+				ControllerName:  "test-controller",
+				AddressProvider: provider,
+			}
+
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "test-gw"}}
+			if _, err := r.Reconcile(t.Context(), req); err != nil {
+				t.Fatalf("unexpected reconcile error: %v", err)
+			}
+			if provider.called != tc.wantCalled {
+				t.Errorf("provider.called = %v, want %v", provider.called, tc.wantCalled)
+			}
+			// Recompute state after provider updated addresses, then reconcile to flush status.
+			st.Recompute()
+			if _, err := r.Reconcile(t.Context(), req); err != nil {
+				t.Fatalf("unexpected second reconcile error: %v", err)
+			}
+
+			var reconciledGW gatewayv1.Gateway
+			if err := c.Get(t.Context(), req.NamespacedName, &reconciledGW); err != nil {
+				t.Fatalf("failed to get gateway: %v", err)
+			}
+			acceptedCond := findCondition(reconciledGW.Status.Conditions, string(gatewayv1.GatewayConditionAccepted))
+			if acceptedCond == nil || acceptedCond.Status != tc.wantAccepted || acceptedCond.Reason != string(tc.wantReason) {
+				t.Fatalf("expected Accepted=%s Reason=%s, got %+v", tc.wantAccepted, tc.wantReason, acceptedCond)
+			}
+			if tc.wantCalled {
+				if len(reconciledGW.Status.Addresses) != 1 || reconciledGW.Status.Addresses[0].Value != "10.96.0.10" ||
+					state.ValueOf(reconciledGW.Status.Addresses[0].Routability) != gatewayv1.GatewayAddressRoutabilityCluster {
+					t.Fatalf("expected ClusterIP status address with Cluster routability, got %+v", reconciledGW.Status.Addresses)
+				}
+			}
+		})
+	}
+}
+
 func containsGateway(gws []*state.GatewayState, key types.NamespacedName) bool {
 	for _, gw := range gws {
 		if gw.Gateway != nil && gw.Gateway.Namespace == key.Namespace && gw.Gateway.Name == key.Name {

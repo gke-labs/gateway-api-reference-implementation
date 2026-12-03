@@ -2948,6 +2948,142 @@ func TestState_GatewayAddresses_EmptyValueNormalAllocation(t *testing.T) {
 	}
 }
 
+func TestState_GatewayAddresses_Routability(t *testing.T) {
+	newState := func(supportedRoutabilities []gatewayv1.GatewayAddressRoutabilityType) *State {
+		st := NewState()
+		st.SetControllerName("example.net/gateway-controller")
+		st.SetSupportedAddressTypes([]gatewayv1.AddressType{gatewayv1.IPAddressType, gatewayv1.HostnameAddressType})
+		st.SetSupportedAddressRoutabilities(supportedRoutabilities)
+		st.UpsertGatewayClass(&gatewayv1.GatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-class"},
+			Spec:       gatewayv1.GatewayClassSpec{ControllerName: "example.net/gateway-controller"},
+		})
+		return st
+	}
+
+	makeGW := func(name string, addrs []gatewayv1.GatewaySpecAddress) *gatewayv1.Gateway {
+		return &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: "my-class",
+				Addresses:        addrs,
+				Listeners:        []gatewayv1.Listener{{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType}},
+			},
+		}
+	}
+
+	t.Run("empty routability preserves existing behavior", func(t *testing.T) {
+		st := newState([]gatewayv1.GatewayAddressRoutabilityType{gatewayv1.GatewayAddressRoutabilityCluster})
+		gw := makeGW("gw-default", []gatewayv1.GatewaySpecAddress{{Type: Ptr(gatewayv1.IPAddressType), Value: "192.0.2.1"}})
+		gwKey := types.NamespacedName{Namespace: "default", Name: gw.Name}
+		st.UpsertGateway(gw)
+		st.SetGatewayAddresses(gwKey, []gatewayv1.GatewayStatusAddress{{Type: Ptr(gatewayv1.IPAddressType), Value: "192.0.2.1"}})
+		st.Recompute()
+
+		status, ok := st.GetDesiredGatewayStatus(gwKey)
+		if !ok {
+			t.Fatalf("expected desired status")
+		}
+		if c := findCondition(status.Conditions, string(gatewayv1.GatewayConditionAccepted)); c == nil || c.Status != metav1.ConditionTrue {
+			t.Errorf("expected Accepted=True, got %+v", c)
+		}
+		if len(status.Addresses) != 1 || status.Addresses[0].Value != "192.0.2.1" || status.Addresses[0].Routability != nil {
+			t.Errorf("expected 192.0.2.1 with nil routability, got %+v", status.Addresses)
+		}
+	})
+
+	t.Run("Cluster routability dynamic and static preserve status routability", func(t *testing.T) {
+		for _, val := range []string{"", "10.96.0.42"} {
+			st := newState([]gatewayv1.GatewayAddressRoutabilityType{gatewayv1.GatewayAddressRoutabilityCluster})
+			gw := makeGW("gw-cluster", []gatewayv1.GatewaySpecAddress{{
+				Type:        Ptr(gatewayv1.IPAddressType),
+				Value:       val,
+				Routability: gatewayv1.GatewayAddressRoutabilityCluster,
+			}})
+			gwKey := types.NamespacedName{Namespace: "default", Name: gw.Name}
+			st.UpsertGateway(gw)
+			st.SetGatewayAddresses(gwKey, []gatewayv1.GatewayStatusAddress{{
+				Type:        Ptr(gatewayv1.IPAddressType),
+				Value:       "10.96.0.42",
+				Routability: Ptr(gatewayv1.GatewayAddressRoutabilityCluster),
+			}})
+			st.Recompute()
+
+			status, ok := st.GetDesiredGatewayStatus(gwKey)
+			if !ok {
+				t.Fatalf("expected desired status")
+			}
+			if c := findCondition(status.Conditions, string(gatewayv1.GatewayConditionAccepted)); c == nil || c.Status != metav1.ConditionTrue {
+				t.Errorf("val=%q: expected Accepted=True, got %+v", val, c)
+			}
+			if c := findCondition(status.Conditions, string(gatewayv1.GatewayConditionProgrammed)); c == nil || c.Status != metav1.ConditionTrue {
+				t.Errorf("val=%q: expected Programmed=True, got %+v", val, c)
+			}
+			if len(status.Addresses) != 1 || status.Addresses[0].Value != "10.96.0.42" || ValueOf(status.Addresses[0].Routability) != gatewayv1.GatewayAddressRoutabilityCluster {
+				t.Errorf("val=%q: expected Cluster routability address 10.96.0.42, got %+v", val, status.Addresses)
+			}
+		}
+	})
+
+	t.Run("unknown routability rejected with Accepted=False UnsupportedAddress", func(t *testing.T) {
+		st := newState([]gatewayv1.GatewayAddressRoutabilityType{gatewayv1.GatewayAddressRoutabilityCluster})
+		gw := makeGW("gw-unknown", []gatewayv1.GatewaySpecAddress{{
+			Type:        Ptr(gatewayv1.IPAddressType),
+			Routability: gatewayv1.GatewayAddressRoutabilityType("example.com/vpc"),
+		}})
+		gwKey := types.NamespacedName{Namespace: "default", Name: gw.Name}
+		st.UpsertGateway(gw)
+		st.Recompute()
+
+		status, ok := st.GetDesiredGatewayStatus(gwKey)
+		if !ok {
+			t.Fatalf("expected desired status")
+		}
+		if c := findCondition(status.Conditions, string(gatewayv1.GatewayConditionAccepted)); c == nil || c.Status != metav1.ConditionFalse || c.Reason != string(gatewayv1.GatewayReasonUnsupportedAddress) {
+			t.Errorf("expected Accepted=False Reason=UnsupportedAddress, got %+v", c)
+		}
+		if c := findCondition(status.Conditions, string(gatewayv1.GatewayConditionProgrammed)); c == nil || c.Status != metav1.ConditionFalse || c.Reason != string(gatewayv1.GatewayReasonInvalid) {
+			t.Errorf("expected Programmed=False Reason=Invalid, got %+v", c)
+		}
+	})
+
+	t.Run("Cluster routability rejected when provider does not support it or with Hostname", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			supported []gatewayv1.GatewayAddressRoutabilityType
+			addr      gatewayv1.GatewaySpecAddress
+		}{
+			{
+				name:      "provider without Cluster support",
+				supported: nil,
+				addr:      gatewayv1.GatewaySpecAddress{Type: Ptr(gatewayv1.IPAddressType), Routability: gatewayv1.GatewayAddressRoutabilityCluster},
+			},
+			{
+				name:      "Hostname with Cluster routability",
+				supported: []gatewayv1.GatewayAddressRoutabilityType{gatewayv1.GatewayAddressRoutabilityCluster},
+				addr:      gatewayv1.GatewaySpecAddress{Type: Ptr(gatewayv1.HostnameAddressType), Routability: gatewayv1.GatewayAddressRoutabilityCluster},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				st := newState(tc.supported)
+				gw := makeGW("gw-reject", []gatewayv1.GatewaySpecAddress{tc.addr})
+				gwKey := types.NamespacedName{Namespace: "default", Name: gw.Name}
+				st.UpsertGateway(gw)
+				st.Recompute()
+
+				status, ok := st.GetDesiredGatewayStatus(gwKey)
+				if !ok {
+					t.Fatalf("expected desired status")
+				}
+				if c := findCondition(status.Conditions, string(gatewayv1.GatewayConditionAccepted)); c == nil || c.Status != metav1.ConditionFalse || c.Reason != string(gatewayv1.GatewayReasonUnsupportedAddress) {
+					t.Errorf("expected Accepted=False Reason=UnsupportedAddress, got %+v", c)
+				}
+			})
+		}
+	})
+}
+
 func TestState_GatewayAddresses_NoSpecAddresses(t *testing.T) {
 	st := NewState()
 	st.SetControllerName("example.net/gateway-controller")

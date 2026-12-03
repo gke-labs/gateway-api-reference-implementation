@@ -140,6 +140,15 @@ type AddressTypeProvider interface {
 	SupportedAddressTypes() []gatewayv1.AddressType
 }
 
+// AddressRoutabilityProvider is an optional interface that an AddressProvider can implement
+// to declare which non-empty address routability values it supports for requested addresses
+// (spec.addresses). Empty routability is always supported for supported address types.
+// If not implemented, any Gateway requesting a non-empty routability receives Accepted=False
+// with reason UnsupportedAddress.
+type AddressRoutabilityProvider interface {
+	SupportedAddressRoutabilities() []gatewayv1.GatewayAddressRoutabilityType
+}
+
 // OwnershipConflictError indicates that an existing resource in the cluster is not owned by the Gateway being reconciled.
 type OwnershipConflictError = state.OwnershipConflictError
 
@@ -205,6 +214,13 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				supportedTypes = r.State.GetSupportedAddressTypes()
 			}
 
+			var supportedRoutabilities []gatewayv1.GatewayAddressRoutabilityType
+			if arp, ok := r.AddressProvider.(AddressRoutabilityProvider); ok {
+				supportedRoutabilities = arp.SupportedAddressRoutabilities()
+			} else if r.State != nil {
+				supportedRoutabilities = r.State.GetSupportedAddressRoutabilities()
+			}
+
 			var paramsErr error
 			if r.State != nil {
 				var found bool
@@ -222,6 +238,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				r.State.SetGatewayProvisioningErrors(req.NamespacedName, nil, nil)
 				r.State.SetGatewayAddresses(req.NamespacedName, nil)
 			} else if unsupp, _ := state.HasUnsupportedAddress(gw.Spec.Addresses, supportedTypes); unsupp {
+				r.State.SetGatewayProvisioningErrors(req.NamespacedName, nil, nil)
+				r.State.SetGatewayAddresses(req.NamespacedName, nil)
+			} else if unsupp, _ := state.HasUnsupportedAddressRoutability(gw.Spec.Addresses, supportedRoutabilities); unsupp {
 				r.State.SetGatewayProvisioningErrors(req.NamespacedName, nil, nil)
 				r.State.SetGatewayAddresses(req.NamespacedName, nil)
 			} else {
