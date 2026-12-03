@@ -1360,6 +1360,8 @@ func TestValidateListener_CertificateRefGroup(t *testing.T) {
 				secrets,
 				nil,
 				nil,
+				false,
+				nil,
 				nil,
 				nil,
 			)

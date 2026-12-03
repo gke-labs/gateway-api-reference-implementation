@@ -425,4 +425,63 @@ func TestRegisterReconcilers_PartialCRDs(t *testing.T) {
 	if disabledKinds[gatewayv1.Kind("TLSRoute")] {
 		t.Errorf("expected TLSRoute NOT to be disabled")
 	}
+	if !st.ClusterTrustBundleUnavailable() {
+		t.Errorf("expected ClusterTrustBundleUnavailable to be true when ClusterTrustBundle is not in RESTMapper")
+	}
+}
+
+func TestRegisterReconcilers_ClusterTrustBundleVersions(t *testing.T) {
+	certsV1 := schema.GroupVersion{Group: state.ClusterTrustBundleGroup, Version: "v1"}
+	certsV1Beta1 := schema.GroupVersion{Group: state.ClusterTrustBundleGroup, Version: "v1beta1"}
+
+	tests := []struct {
+		name            string
+		ctbGVK          *schema.GroupVersionKind
+		wantUnavailable bool
+	}{
+		{
+			name:            "v1 served",
+			ctbGVK:          &schema.GroupVersionKind{Group: certsV1.Group, Version: certsV1.Version, Kind: state.ClusterTrustBundleKind},
+			wantUnavailable: false,
+		},
+		{
+			name:            "v1beta1 served",
+			ctbGVK:          &schema.GroupVersionKind{Group: certsV1Beta1.Group, Version: certsV1Beta1.Version, Kind: state.ClusterTrustBundleKind},
+			wantUnavailable: false,
+		},
+		{
+			name:            "not served",
+			ctbGVK:          nil,
+			wantUnavailable: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newTestScheme()
+			gvks := allGatewayAPIGVKs()
+			mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{gwV1, gwV1Beta1, corev1.SchemeGroupVersion, certsV1, certsV1Beta1})
+			servedMap := make(map[schema.GroupKind]bool)
+			for _, gvk := range gvks {
+				mapper.Add(gvk, meta.RESTScopeNamespace)
+				servedMap[gvk.GroupKind()] = true
+			}
+			if tc.ctbGVK != nil {
+				mapper.Add(*tc.ctbGVK, meta.RESTScopeRoot)
+			}
+
+			mgr := &mockManager{
+				scheme: scheme,
+				mapper: mapper,
+				cache:  &fakeCache{scheme: scheme, served: servedMap},
+			}
+			st := state.NewState()
+			if err := RegisterReconcilers(mgr, st, nil, ReconcilerOptions{DisableStatusUpdates: true}); err != nil {
+				t.Fatalf("RegisterReconcilers failed: %v", err)
+			}
+			if got := st.ClusterTrustBundleUnavailable(); got != tc.wantUnavailable {
+				t.Errorf("ClusterTrustBundleUnavailable() = %v, want %v", got, tc.wantUnavailable)
+			}
+		})
+	}
 }
