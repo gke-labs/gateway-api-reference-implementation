@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -342,8 +343,23 @@ func (l *sniListener) terminateTLSToBackend(clientConn net.Conn, sniHostname str
 	var backendConn net.Conn
 	var err error
 	if backend.TLSConfig != nil {
-		// ServerName is derived from backend.TLSConfig.Hostname; Host is omitted.
+		targetHost, portText, splitErr := net.SplitHostPort(backend.Target)
+		var targetPort int32
+		if splitErr != nil {
+			klog.V(2).Infof("failed to split backend target %q: %v", backend.Target, splitErr)
+			targetHost = backend.Target
+		} else {
+			parsedPort, parseErr := strconv.Atoi(portText)
+			if parseErr != nil {
+				klog.V(2).Infof("failed to parse backend target port %q: %v", backend.Target, parseErr)
+			} else {
+				targetPort = int32(parsedPort)
+			}
+		}
+		// ServerName is derived from backend.TLSConfig.Hostname.
 		tlsConfig := l.p.buildBackendTLSConfig(state.InternalBackend{
+			Host:      targetHost,
+			Port:      targetPort,
 			TLSConfig: backend.TLSConfig,
 		})
 		backendConn, err = tls.DialWithDialer(dialer, "tcp", backend.Target, tlsConfig)

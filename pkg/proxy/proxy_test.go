@@ -43,11 +43,13 @@ import (
 	"time"
 
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/state"
+	"github.com/go-logr/logr"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -6224,4 +6226,417 @@ func TestProxy_AbortFailedResponseBody(t *testing.T) {
 			t.Errorf("server logged panic stack trace: %s", serverLog.String())
 		}
 	})
+}
+
+func parseTestServerHostPort(t *testing.T, serverURL string) (string, int32) {
+	t.Helper()
+	parsedURL, err := url.Parse(serverURL)
+	if err != nil {
+		t.Fatalf("failed to parse test server URL %q: %v", serverURL, err)
+	}
+	port, err := strconv.Atoi(parsedURL.Port())
+	if err != nil {
+		t.Fatalf("failed to parse test server port from %q: %v", serverURL, err)
+	}
+	return parsedURL.Hostname(), int32(port)
+}
+
+func TestTLSSessionCacheIsolation_HTTP1AndHTTP2SameServerName(t *testing.T) {
+	const sharedServerName = "abc.example.com"
+	serverCAPEM, serverCert := generateTestCAAndCert(t, []string{sharedServerName}, nil)
+	otherCAPEM, _ := generateTestCAAndCert(t, []string{sharedServerName}, nil)
+	httpsProtocol := "https"
+
+	var sharedTicketKey [32]byte
+	for i := range sharedTicketKey {
+		sharedTicketKey[i] = byte(i + 1)
+	}
+
+	t.Run("separate HTTP/1.1 and HTTP/2 backends sharing ServerName", func(t *testing.T) {
+		http1Server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			writer.WriteHeader(http.StatusOK)
+			_, _ = writer.Write([]byte("http1-ok"))
+		}))
+		http1Server.TLS = &tls.Config{
+			Certificates: []tls.Certificate{serverCert},
+			NextProtos:   []string{"http/1.1"},
+		}
+		http1Server.TLS.SetSessionTicketKeys([][32]byte{sharedTicketKey})
+		http1Server.StartTLS()
+		t.Cleanup(http1Server.Close)
+
+		var mu sync.Mutex
+		var http2Resumed []bool
+		var http2Protocols []string
+		http2Server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			writer.WriteHeader(http.StatusOK)
+			_, _ = writer.Write([]byte("http2-ok"))
+		}))
+		http2Server.EnableHTTP2 = true
+		http2Server.TLS = &tls.Config{
+			Certificates: []tls.Certificate{serverCert},
+			NextProtos:   []string{"h2"},
+			VerifyConnection: func(connectionState tls.ConnectionState) error {
+				mu.Lock()
+				http2Resumed = append(http2Resumed, connectionState.DidResume)
+				http2Protocols = append(http2Protocols, connectionState.NegotiatedProtocol)
+				mu.Unlock()
+				return nil
+			},
+		}
+		http2Server.TLS.SetSessionTicketKeys([][32]byte{sharedTicketKey})
+		http2Server.StartTLS()
+		t.Cleanup(http2Server.Close)
+
+		http1Host, http1Port := parseTestServerHostPort(t, http1Server.URL)
+		http2Host, http2Port := parseTestServerHostPort(t, http2Server.URL)
+
+		proxyHandler := NewProxy()
+		http1Backend := state.InternalBackend{
+			Host:        http1Host,
+			Port:        http1Port,
+			AppProtocol: &httpsProtocol,
+			HTTP2:       false,
+			Weight:      1,
+			TLSConfig: &state.InternalTLSConfig{
+				Hostname: sharedServerName,
+				CACerts:  [][]byte{serverCAPEM},
+			},
+		}
+		http2Backend := state.InternalBackend{
+			Host:        http2Host,
+			Port:        http2Port,
+			AppProtocol: &httpsProtocol,
+			HTTP2:       true,
+			Weight:      1,
+			TLSConfig: &state.InternalTLSConfig{
+				Hostname: sharedServerName,
+				CACerts:  [][]byte{serverCAPEM},
+			},
+		}
+		proxyHandler.UpdateRoutes([]state.InternalRoute{
+			{
+				Hostnames: testRouteHostnames("shared.example.com"),
+				Rules: []state.InternalRule{
+					{
+						Matches:  []state.InternalMatch{{Path: &state.InternalPathMatch{Type: gatewayv1.PathMatchPathPrefix, Value: "/http1"}}},
+						Backends: []state.InternalBackend{http1Backend},
+					},
+					{
+						Matches:  []state.InternalMatch{{Path: &state.InternalPathMatch{Type: gatewayv1.PathMatchPathPrefix, Value: "/http2"}}},
+						Backends: []state.InternalBackend{http2Backend},
+					},
+				},
+			},
+		})
+
+		http1Recorder := httptest.NewRecorder()
+		proxyHandler.ServeHTTP(http1Recorder, httptest.NewRequest(http.MethodGet, "http://shared.example.com/http1", nil))
+		if http1Recorder.Code != http.StatusOK {
+			t.Fatalf("HTTP/1.1 request status = %d, want %d; body = %q", http1Recorder.Code, http.StatusOK, http1Recorder.Body.String())
+		}
+
+		http2Recorder := httptest.NewRecorder()
+		proxyHandler.ServeHTTP(http2Recorder, httptest.NewRequest(http.MethodGet, "http://shared.example.com/http2", nil))
+		if http2Recorder.Code != http.StatusOK {
+			t.Fatalf("HTTP/2 request status = %d, want %d; body = %q", http2Recorder.Code, http.StatusOK, http2Recorder.Body.String())
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(http2Resumed) != 1 {
+			t.Fatalf("HTTP/2 handshake count = %d, want 1", len(http2Resumed))
+		}
+		if http2Resumed[0] {
+			t.Errorf("HTTP/2 backend resumed session ticket cached by HTTP/1.1 backend")
+		}
+		if http2Protocols[0] != "h2" {
+			t.Errorf("HTTP/2 negotiated protocol = %q, want %q", http2Protocols[0], "h2")
+		}
+	})
+
+	t.Run("same backend target with HTTP/1.1 and HTTP/2 routes", func(t *testing.T) {
+		var mu sync.Mutex
+		type handshakeRecord struct {
+			didResume bool
+			protocol  string
+		}
+		var handshakes []handshakeRecord
+
+		dualServer := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			writer.WriteHeader(http.StatusOK)
+			_, _ = writer.Write([]byte(fmt.Sprintf("proto=%d", request.ProtoMajor)))
+		}))
+		dualServer.EnableHTTP2 = true
+		dualServer.TLS = &tls.Config{
+			Certificates: []tls.Certificate{serverCert},
+			NextProtos:   []string{"h2", "http/1.1"},
+			VerifyConnection: func(connectionState tls.ConnectionState) error {
+				mu.Lock()
+				handshakes = append(handshakes, handshakeRecord{
+					didResume: connectionState.DidResume,
+					protocol:  connectionState.NegotiatedProtocol,
+				})
+				mu.Unlock()
+				return nil
+			},
+		}
+		dualServer.StartTLS()
+		t.Cleanup(dualServer.Close)
+
+		dualHost, dualPort := parseTestServerHostPort(t, dualServer.URL)
+
+		proxyHandler := NewProxy()
+		http1Backend := state.InternalBackend{
+			Host:        dualHost,
+			Port:        dualPort,
+			AppProtocol: &httpsProtocol,
+			HTTP2:       false,
+			Weight:      1,
+			TLSConfig: &state.InternalTLSConfig{
+				Hostname: sharedServerName,
+				CACerts:  [][]byte{serverCAPEM},
+			},
+		}
+		http2Backend := state.InternalBackend{
+			Host:        dualHost,
+			Port:        dualPort,
+			AppProtocol: &httpsProtocol,
+			HTTP2:       true,
+			Weight:      1,
+			TLSConfig: &state.InternalTLSConfig{
+				Hostname: sharedServerName,
+				CACerts:  [][]byte{serverCAPEM},
+			},
+		}
+		proxyHandler.UpdateRoutes([]state.InternalRoute{
+			{
+				Hostnames: testRouteHostnames("dual.example.com"),
+				Rules: []state.InternalRule{
+					{
+						Matches:  []state.InternalMatch{{Path: &state.InternalPathMatch{Type: gatewayv1.PathMatchPathPrefix, Value: "/http1"}}},
+						Backends: []state.InternalBackend{http1Backend},
+					},
+					{
+						Matches:  []state.InternalMatch{{Path: &state.InternalPathMatch{Type: gatewayv1.PathMatchPathPrefix, Value: "/http2"}}},
+						Backends: []state.InternalBackend{http2Backend},
+					},
+				},
+			},
+		})
+
+		http1Recorder := httptest.NewRecorder()
+		proxyHandler.ServeHTTP(http1Recorder, httptest.NewRequest(http.MethodGet, "http://dual.example.com/http1", nil))
+		if http1Recorder.Code != http.StatusOK || http1Recorder.Body.String() != "proto=1" {
+			t.Fatalf("HTTP/1.1 request status = %d body = %q, want 200 proto=1", http1Recorder.Code, http1Recorder.Body.String())
+		}
+
+		http2Recorder := httptest.NewRecorder()
+		proxyHandler.ServeHTTP(http2Recorder, httptest.NewRequest(http.MethodGet, "http://dual.example.com/http2", nil))
+		if http2Recorder.Code != http.StatusOK || http2Recorder.Body.String() != "proto=2" {
+			t.Fatalf("HTTP/2 request status = %d body = %q, want 200 proto=2", http2Recorder.Code, http2Recorder.Body.String())
+		}
+
+		// Close idle HTTP/2 connections to confirm HTTP/2 still resumes its own session.
+		proxyHandler.transportsMu.Lock()
+		http2Transport := proxyHandler.transports[backendTransportKey(http2Backend)]
+		http2Transport.(*http.Transport).CloseIdleConnections()
+		proxyHandler.transportsMu.Unlock()
+
+		http2SecondRecorder := httptest.NewRecorder()
+		proxyHandler.ServeHTTP(http2SecondRecorder, httptest.NewRequest(http.MethodGet, "http://dual.example.com/http2", nil))
+		if http2SecondRecorder.Code != http.StatusOK || http2SecondRecorder.Body.String() != "proto=2" {
+			t.Fatalf("second HTTP/2 request status = %d body = %q, want 200 proto=2", http2SecondRecorder.Code, http2SecondRecorder.Body.String())
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(handshakes) != 3 {
+			t.Fatalf("handshake count = %d, want 3", len(handshakes))
+		}
+		if handshakes[0].didResume {
+			t.Errorf("handshake 0 (HTTP/1.1) didResume = true, want false")
+		}
+		if handshakes[1].didResume {
+			t.Errorf("handshake 1 (first HTTP/2) resumed HTTP/1.1 session ticket")
+		}
+		if handshakes[1].protocol != "h2" {
+			t.Errorf("handshake 1 protocol = %q, want %q", handshakes[1].protocol, "h2")
+		}
+		if !handshakes[2].didResume {
+			t.Errorf("handshake 2 (second HTTP/2) didResume = false, want true")
+		}
+	})
+
+	t.Run("incompatible CA roots and SAN verification settings are isolated", func(t *testing.T) {
+		proxyHandler := NewProxy()
+		systemRoots := gatewayv1.WellKnownCACertificatesSystem
+		baseBackend := state.InternalBackend{
+			Host:        "10.0.0.1",
+			Port:        8443,
+			AppProtocol: &httpsProtocol,
+			TLSConfig: &state.InternalTLSConfig{
+				Hostname: sharedServerName,
+				CACerts:  [][]byte{serverCAPEM},
+			},
+		}
+		baseConfig := proxyHandler.buildBackendTLSConfig(baseBackend)
+		baseConfig.ClientSessionCache.Put(sharedServerName, &tls.ClientSessionState{})
+
+		incompatibleBackends := []struct {
+			name    string
+			backend state.InternalBackend
+		}{
+			{
+				name: "HTTP2 enabled",
+				backend: state.InternalBackend{
+					Host:        "10.0.0.1",
+					Port:        8443,
+					AppProtocol: &httpsProtocol,
+					HTTP2:       true,
+					TLSConfig: &state.InternalTLSConfig{
+						Hostname: sharedServerName,
+						CACerts:  [][]byte{serverCAPEM},
+					},
+				},
+			},
+			{
+				name: "different CA roots",
+				backend: state.InternalBackend{
+					Host:        "10.0.0.1",
+					Port:        8443,
+					AppProtocol: &httpsProtocol,
+					TLSConfig: &state.InternalTLSConfig{
+						Hostname: sharedServerName,
+						CACerts:  [][]byte{otherCAPEM},
+					},
+				},
+			},
+			{
+				name: "well-known system CA roots",
+				backend: state.InternalBackend{
+					Host:        "10.0.0.1",
+					Port:        8443,
+					AppProtocol: &httpsProtocol,
+					TLSConfig: &state.InternalTLSConfig{
+						Hostname:                sharedServerName,
+						WellKnownCACertificates: &systemRoots,
+					},
+				},
+			},
+			{
+				name: "SAN verification configured",
+				backend: state.InternalBackend{
+					Host:        "10.0.0.1",
+					Port:        8443,
+					AppProtocol: &httpsProtocol,
+					TLSConfig: &state.InternalTLSConfig{
+						Hostname: sharedServerName,
+						CACerts:  [][]byte{serverCAPEM},
+						SubjectAltNames: []gatewayv1.SubjectAltName{
+							{
+								Type:     gatewayv1.HostnameSubjectAltNameType,
+								Hostname: gatewayv1.Hostname(sharedServerName),
+							},
+						},
+					},
+				},
+			},
+		}
+
+		for _, testCase := range incompatibleBackends {
+			t.Run(testCase.name, func(t *testing.T) {
+				otherConfig := proxyHandler.buildBackendTLSConfig(testCase.backend)
+				if _, ok := otherConfig.ClientSessionCache.Get(sharedServerName); ok {
+					t.Errorf("backend %q unexpectedly hit session cache entry for base backend", testCase.name)
+				}
+			})
+		}
+	})
+}
+
+func TestProxyForward_LogsRoundTripErrorOnBadGateway(t *testing.T) {
+	serverCAPEM, serverCert := generateTestCAAndCert(t, []string{"grpc.backend.local"}, nil)
+
+	// Serve HTTP/1.1 only so an HTTP/2 backend request fails ALPN negotiation in RoundTrip.
+	backendServer := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+	}))
+	backendServer.EnableHTTP2 = false
+	backendServer.Config.ErrorLog = log.New(io.Discard, "", 0)
+	backendServer.TLS = &tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+	}
+	backendServer.StartTLS()
+	t.Cleanup(backendServer.Close)
+
+	backendHost, backendPort := parseTestServerHostPort(t, backendServer.URL)
+
+	httpsProtocol := "https"
+	proxyHandler := NewProxy()
+	proxyHandler.UpdateRoutes([]state.InternalRoute{
+		{
+			Hostnames: testRouteHostnames("grpc.example.com"),
+			Rules: []state.InternalRule{
+				{
+					Matches: []state.InternalMatch{
+						{Path: &state.InternalPathMatch{Type: gatewayv1.PathMatchPathPrefix, Value: "/"}},
+					},
+					Backends: []state.InternalBackend{
+						{
+							Host:        backendHost,
+							Port:        backendPort,
+							AppProtocol: &httpsProtocol,
+							HTTP2:       true,
+							Weight:      1,
+							TLSConfig: &state.InternalTLSConfig{
+								Hostname: "grpc.backend.local",
+								CACerts:  [][]byte{serverCAPEM},
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+
+	sink := &recordLogSink{}
+	request := httptest.NewRequest(http.MethodPost, "http://grpc.example.com/echo.Echo/Say", nil)
+	request = request.WithContext(ctrllog.IntoContext(request.Context(), logr.New(sink)))
+
+	recorder := httptest.NewRecorder()
+	proxyHandler.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusBadGateway)
+	}
+
+	sink.mu.Lock()
+	entries := make([]recordedLogEntry, len(sink.entries))
+	copy(entries, sink.entries)
+	sink.mu.Unlock()
+
+	var errorEntry *recordedLogEntry
+	for i := range entries {
+		if entries[i].err != nil {
+			errorEntry = &entries[i]
+			break
+		}
+	}
+	if errorEntry == nil {
+		t.Fatalf("expected an error log entry on 502 Bad Gateway, got %d entries: %+v", len(entries), entries)
+	}
+	if !strings.Contains(errorEntry.err.Error(), "no application protocol") {
+		t.Errorf("logged error = %v, want error containing %q", errorEntry.err, "no application protocol")
+	}
+	if got := errorEntry.keysAndValues["host"]; got != "grpc.example.com" {
+		t.Errorf("logged host = %v, want %q", got, "grpc.example.com")
+	}
+	if got := errorEntry.keysAndValues["path"]; got != "/echo.Echo/Say" {
+		t.Errorf("logged path = %v, want %q", got, "/echo.Echo/Say")
+	}
+	wantTarget := fmt.Sprintf("https://%s:%d/echo.Echo/Say", backendHost, backendPort)
+	if got := errorEntry.keysAndValues["target"]; got != wantTarget {
+		t.Errorf("logged target = %v, want %q", got, wantTarget)
+	}
 }

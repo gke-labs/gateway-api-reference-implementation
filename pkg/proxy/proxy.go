@@ -1909,19 +1909,13 @@ func (p *Proxy) buildBackendTLSConfig(backend state.InternalBackend) *tls.Config
 	return buildBackendTLSConfigWithCache(backend, p.getClientSessionCache())
 }
 
+// Invariant: the proxy namespaces ClientSessionCache entries by backendTLSKey
+// so a backend resumes a session ticket only when target address, HTTP/2 ALPN
+// mode, CA roots, SAN verification, and client certificate match.
 func buildBackendTLSConfigWithCache(backend state.InternalBackend, baseCache *sni.LRUClientSessionCache) *tls.Config {
-	var clientCertKey string
-	if backend.TLSConfig != nil {
-		if backend.TLSConfig.ClientCertID != "" {
-			clientCertKey = backend.TLSConfig.ClientCertID
-		} else if backend.TLSConfig.ClientCert != nil && len(backend.TLSConfig.ClientCert.Certificate) > 0 {
-			h := sha256.Sum256(backend.TLSConfig.ClientCert.Certificate[0])
-			clientCertKey = hex.EncodeToString(h[:])
-		}
-	}
 	var sessionCache tls.ClientSessionCache
 	if baseCache != nil {
-		sessionCache = sni.NewPrefixedClientSessionCache("client-cert:"+clientCertKey+":", baseCache)
+		sessionCache = sni.NewPrefixedClientSessionCache(backendTLSKey(backend)+"|", baseCache)
 	}
 
 	if backend.TLSConfig == nil {
@@ -2057,65 +2051,66 @@ func verifySubjectAltNames(cert *x509.Certificate, sans []gatewayv1.SubjectAltNa
 	return fmt.Errorf("certificate does not match configured SubjectAltNames")
 }
 
+func backendTLSKey(backend state.InternalBackend) string {
+	var builder strings.Builder
+	if backend.HTTP2 {
+		builder.WriteString("https-h2|")
+	} else {
+		builder.WriteString("https|")
+	}
+	fmt.Fprintf(&builder, "%s:%d|", backend.Host, backend.Port)
+	if backend.TLSConfig != nil {
+		builder.WriteString("host:")
+		builder.WriteString(backend.TLSConfig.Hostname)
+		builder.WriteString("|wk:")
+		if backend.TLSConfig.WellKnownCACertificates != nil {
+			builder.WriteString(string(*backend.TLSConfig.WellKnownCACertificates))
+		}
+		builder.WriteString("|cas:")
+		if len(backend.TLSConfig.CACerts) > 0 {
+			hash := sha256.New()
+			for _, ca := range backend.TLSConfig.CACerts {
+				hash.Write(ca)
+				hash.Write([]byte{0})
+			}
+			builder.WriteString(hex.EncodeToString(hash.Sum(nil)))
+		}
+		builder.WriteString("|sans:")
+		for i, san := range backend.TLSConfig.SubjectAltNames {
+			if i > 0 {
+				builder.WriteString(",")
+			}
+			builder.WriteString(string(san.Type))
+			builder.WriteString(":")
+			if san.Type == gatewayv1.HostnameSubjectAltNameType {
+				builder.WriteString(string(san.Hostname))
+			} else if san.Type == gatewayv1.URISubjectAltNameType {
+				builder.WriteString(string(san.URI))
+			}
+		}
+		builder.WriteString("|clientCert:")
+		if backend.TLSConfig.ClientCertID != "" {
+			builder.WriteString(backend.TLSConfig.ClientCertID)
+		} else if backend.TLSConfig.ClientCert != nil && len(backend.TLSConfig.ClientCert.Certificate) > 0 {
+			sum := sha256.Sum256(backend.TLSConfig.ClientCert.Certificate[0])
+			builder.WriteString(hex.EncodeToString(sum[:]))
+		}
+	} else {
+		builder.WriteString("system-roots|host:")
+		builder.WriteString(backend.Host)
+	}
+	return builder.String()
+}
+
 func backendTransportKey(backend state.InternalBackend) string {
 	appProto := strings.ToLower(state.ValueOf(backend.AppProtocol))
 	if !strings.EqualFold(appProto, "https") && appProto != "kubernetes.io/h2c" {
 		return "default"
 	}
-	target := fmt.Sprintf("%s:%d", backend.Host, backend.Port)
 	if appProto == "kubernetes.io/h2c" {
-		return fmt.Sprintf("h2c|%s", target)
+		return fmt.Sprintf("h2c|%s:%d", backend.Host, backend.Port)
 	}
-
-	var b strings.Builder
-	if backend.HTTP2 {
-		b.WriteString("https-h2|")
-	} else {
-		b.WriteString("https|")
-	}
-	b.WriteString(target)
-	b.WriteString("|")
-	if backend.TLSConfig != nil {
-		b.WriteString("host:")
-		b.WriteString(backend.TLSConfig.Hostname)
-		b.WriteString("|wk:")
-		if backend.TLSConfig.WellKnownCACertificates != nil {
-			b.WriteString(string(*backend.TLSConfig.WellKnownCACertificates))
-		}
-		b.WriteString("|cas:")
-		if len(backend.TLSConfig.CACerts) > 0 {
-			h := sha256.New()
-			for _, ca := range backend.TLSConfig.CACerts {
-				h.Write(ca)
-				h.Write([]byte{0})
-			}
-			b.WriteString(hex.EncodeToString(h.Sum(nil)))
-		}
-		b.WriteString("|sans:")
-		for i, san := range backend.TLSConfig.SubjectAltNames {
-			if i > 0 {
-				b.WriteString(",")
-			}
-			b.WriteString(string(san.Type))
-			b.WriteString(":")
-			if san.Type == gatewayv1.HostnameSubjectAltNameType {
-				b.WriteString(string(san.Hostname))
-			} else if san.Type == gatewayv1.URISubjectAltNameType {
-				b.WriteString(string(san.URI))
-			}
-		}
-		b.WriteString("|clientCert:")
-		if backend.TLSConfig.ClientCertID != "" {
-			b.WriteString(backend.TLSConfig.ClientCertID)
-		} else if backend.TLSConfig.ClientCert != nil && len(backend.TLSConfig.ClientCert.Certificate) > 0 {
-			h := sha256.Sum256(backend.TLSConfig.ClientCert.Certificate[0])
-			b.WriteString(hex.EncodeToString(h[:]))
-		}
-	} else {
-		b.WriteString("system-roots|host:")
-		b.WriteString(backend.Host)
-	}
-	return b.String()
+	return backendTLSKey(backend)
 }
 
 type idleConnCloser interface {
@@ -2871,6 +2866,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, backend state.In
 				p.respondRequestTimeout(w, r, responseController)
 				return
 			}
+			log.FromContext(r.Context()).Error(err, "Failed to forward request", "host", r.Host, "path", r.URL.Path, "target", targetURL.String())
 			http.Error(w, "Bad Gateway", http.StatusBadGateway)
 			return
 		}
