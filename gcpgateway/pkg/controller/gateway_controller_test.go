@@ -2901,3 +2901,48 @@ func TestGateway_HTTPOnlyHealthPolling(t *testing.T) {
 		})
 	}
 }
+
+func TestGatewayReconciler_RejectsUnsupportedAddressRoutability(t *testing.T) {
+	scheme := setupScheme()
+	ipAddressType := gatewayv1.IPAddressType
+
+	for _, routability := range []gatewayv1.GatewayAddressRoutabilityType{
+		gatewayv1.GatewayAddressRoutabilityCluster,
+		gatewayv1.GatewayAddressRoutabilityType("example.com/custom"),
+	} {
+		t.Run(string(routability), func(t *testing.T) {
+			gw := &gatewayv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "my-gw"},
+				Spec: gatewayv1.GatewaySpec{
+					GatewayClassName: "gcpgateway",
+					Addresses: []gatewayv1.GatewaySpecAddress{{
+						Type:        &ipAddressType,
+						Routability: routability,
+					}},
+					Listeners: []gatewayv1.Listener{{Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType}},
+				},
+			}
+			kubeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithStatusSubresource(&gatewayv1.Gateway{}).
+				WithObjects(gw).
+				Build()
+			fakeGCP := gcp.NewFakeComputeClient()
+			negRegistrar := registrar.NewRegistrar(kubeClient, fakeGCP, registrar.Config{ClusterID: "cluster-1", NegPrefix: "gcpgw", Project: "my-project", Zones: []string{"us-central1-a"}})
+			reconciler := NewGatewayReconciler(kubeClient, scheme, fakeGCP, negRegistrar, GatewayReconcilerConfig{ClusterID: "cluster-1", NegPrefix: "gcpgw", Project: "my-project", Zones: []string{"us-central1-a"}})
+
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "my-gw"}}
+			if _, err := reconciler.Reconcile(t.Context(), req); err != nil {
+				t.Fatalf("Reconcile failed: %v", err)
+			}
+
+			cached := reconciler.GetCachedStatus(req.NamespacedName)
+			if cached == nil {
+				t.Fatalf("expected cached status result")
+			}
+			if cached.AcceptedStatus != metav1.ConditionFalse || cached.ProgrammedStatus != metav1.ConditionFalse || cached.Reason != string(gatewayv1.GatewayReasonUnsupportedAddress) {
+				t.Fatalf("expected Accepted=False Programmed=False Reason=UnsupportedAddress, got %+v", cached)
+			}
+		})
+	}
+}
