@@ -89,6 +89,7 @@ type Proxy struct {
 	mu           sync.RWMutex
 	routes       []state.InternalRoute
 	listeners    []state.InternalListener
+	tlsListeners []state.InternalListener
 	certificates map[string]*tls.Certificate
 	defaultCert  *tls.Certificate
 
@@ -422,6 +423,7 @@ func (p *Proxy) UpdateListeners(listeners []state.InternalListener) {
 	p.listeners = listeners
 	routes := p.routes
 	extProcPool := p.extProcPool
+	p.updateTLSListenersLocked(listeners)
 	p.updateSNIConfigLocked(listeners)
 	p.updateClientValidationLocked(listeners)
 	p.updateTCPListenersLocked(listeners)
@@ -437,6 +439,7 @@ func (p *Proxy) UpdateConfig(listeners []state.InternalListener, routes []state.
 	p.listeners = listeners
 	p.routes = routes
 	extProcPool := p.extProcPool
+	p.updateTLSListenersLocked(listeners)
 	p.updateSNIConfigLocked(listeners)
 	p.updateClientValidationLocked(listeners)
 	p.updateTCPListenersLocked(listeners)
@@ -814,10 +817,132 @@ func (p *Proxy) UpdateChallenges(challenges []state.HTTP01Challenge) {
 	p.challenges.Store(&challengeMap)
 }
 
-func (p *Proxy) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+func isTLSTerminatingListener(l state.InternalListener) bool {
+	if l.Protocol == gatewayv1.HTTPSProtocolType {
+		return true
+	}
+	if l.Protocol == gatewayv1.TLSProtocolType {
+		return l.TLSMode == nil || *l.TLSMode == gatewayv1.TLSModeTerminate
+	}
+	return false
+}
 
+func (p *Proxy) updateTLSListenersLocked(listeners []state.InternalListener) {
+	var tlsListeners []state.InternalListener
+	for _, l := range listeners {
+		if isTLSTerminatingListener(l) {
+			tlsListeners = append(tlsListeners, l)
+		}
+	}
+	sort.Slice(tlsListeners, func(i, j int) bool {
+		if tlsListeners[i].Port != tlsListeners[j].Port {
+			return tlsListeners[i].Port < tlsListeners[j].Port
+		}
+		return tlsListeners[i].Name < tlsListeners[j].Name
+	})
+	p.tlsListeners = tlsListeners
+}
+
+func clientHelloLocalPort(hello *tls.ClientHelloInfo) (gatewayv1.PortNumber, bool) {
+	if hello == nil || hello.Conn == nil || hello.Conn.LocalAddr() == nil {
+		return 0, false
+	}
+	switch addr := hello.Conn.LocalAddr().(type) {
+	case *net.TCPAddr:
+		if addr.Port > 0 {
+			return gatewayv1.PortNumber(addr.Port), true
+		}
+	case *net.UDPAddr:
+		if addr.Port > 0 {
+			return gatewayv1.PortNumber(addr.Port), true
+		}
+	default:
+		_, portStr, err := net.SplitHostPort(addr.String())
+		if err != nil {
+			klog.V(4).Infof("failed to split local address %q: %v", addr.String(), err)
+			return 0, false
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil {
+			klog.V(4).Infof("failed to parse local port %q: %v", portStr, err)
+			return 0, false
+		}
+		if port > 0 {
+			return gatewayv1.PortNumber(port), true
+		}
+	}
+	return 0, false
+}
+
+func matchTLSListeners(listeners []state.InternalListener, localPort gatewayv1.PortNumber, hasPort bool, sni string) ([]state.InternalListener, state.MatchType) {
+	if hasPort {
+		var portMatched []state.InternalListener
+		for _, l := range listeners {
+			if l.Port == 0 || l.Port == localPort {
+				portMatched = append(portMatched, l)
+			}
+		}
+		if len(portMatched) > 0 {
+			matched, matchType := state.MatchListeners(portMatched, sni)
+			if matchType != state.NoMatch && len(matched) > 0 {
+				return matched, matchType
+			}
+			// In single-pod mode, the Service maps every HTTPS/TLS listener port onto
+			// DataPlaneHTTPSPort (8443). When a Gateway has listeners on both 8443 and
+			// another port (such as 443), traffic for the other port arrives on localPort
+			// 8443; if no port-8443 listener matched the SNI, fall back to all TLS listeners.
+			if localPort != state.DataPlaneHTTPSPort {
+				return nil, state.NoMatch
+			}
+		}
+	}
+	return state.MatchListeners(listeners, sni)
+}
+
+func selectListenerCertificate(listener state.InternalListener, matchType state.MatchType, hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if len(listener.Certificates) == 0 {
+		return nil, fmt.Errorf("listener %s has no certificates", listener.Name)
+	}
+
+	var lastErr error
+	if hello != nil {
+		for _, cert := range listener.Certificates {
+			if cert == nil {
+				continue
+			}
+			err := hello.SupportsCertificate(cert)
+			if err == nil {
+				return cert, nil
+			}
+			lastErr = err
+		}
+	}
+
+	// Beyond the Gateway API specification:
+	// When a catch-all listener (empty hostname or "*") matches and either SNI is empty or none
+	// of the listener's certificates is accepted by ClientHelloInfo.SupportsCertificate (for
+	// example, an SNI not covered by any certificate SAN), fall back to that listener's first
+	// certificate so the TLS handshake completes and HTTP-level routing (such as 404 or 421
+	// Misdirected Request) can handle the request.
+	if matchType == state.CatchAllMatch {
+		for _, cert := range listener.Certificates {
+			if cert != nil {
+				return cert, nil
+			}
+		}
+	}
+
+	sni := ""
+	if hello != nil {
+		sni = hello.ServerName
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("no supported certificate found on listener %s for server name %q: %w", listener.Name, sni, lastErr)
+	}
+	return nil, fmt.Errorf("no supported certificate found on listener %s for server name %q", listener.Name, sni)
+}
+
+func (p *Proxy) getLegacyCertificateLocked(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	if hello != nil && hello.ServerName != "" {
 		sni := strings.ToLower(hello.ServerName)
 		if cert, ok := p.certificates[sni]; ok {
@@ -840,6 +965,37 @@ func (p *Proxy) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, er
 		return nil, fmt.Errorf("no certificate found for server name %s", hello.ServerName)
 	}
 	return nil, fmt.Errorf("no default certificate available")
+}
+
+func (p *Proxy) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	if len(p.listeners) == 0 {
+		return p.getLegacyCertificateLocked(hello)
+	}
+
+	sni := ""
+	if hello != nil {
+		sni = hello.ServerName
+	}
+
+	if len(p.tlsListeners) == 0 {
+		return nil, fmt.Errorf("no TLS listener configured for server name %q", sni)
+	}
+
+	localPort, hasPort := clientHelloLocalPort(hello)
+	matched, matchType := matchTLSListeners(p.tlsListeners, localPort, hasPort, sni)
+	if matchType == state.NoMatch || len(matched) == 0 {
+		return nil, fmt.Errorf("no TLS listener matched port %d and server name %q", localPort, sni)
+	}
+
+	selected := matched[0]
+	if len(selected.Certificates) > 0 {
+		return selectListenerCertificate(selected, matchType, hello)
+	}
+
+	return p.getLegacyCertificateLocked(hello)
 }
 
 // HasCertificate reports whether a certificate exists in the proxy for the given SNI (exact or wildcard).
