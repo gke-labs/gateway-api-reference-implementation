@@ -435,6 +435,250 @@ func TestGetCertificate_SinglePodSharedHTTPSPortFallback(t *testing.T) {
 	if !bytes.Equal(got8443.Certificate[0], cert8443.Certificate[0]) {
 		t.Errorf("expected cert8443 for second-example.org")
 	}
+
+	t.Run("catch-all on DataPlaneHTTPSPort does not shadow exact listener on port 443", func(t *testing.T) {
+		_, exactCert := generateTestCAAndCert(t, []string{"exact.example.com"}, nil)
+		_, catchAllCert := generateTestCAAndCert(t, []string{"catchall.example.com"}, nil)
+
+		p := NewProxy()
+		p.UpdateConfig([]state.InternalListener{
+			{
+				Name:         "https-443-exact",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         443,
+				Hostname:     "exact.example.com",
+				Certificates: []*tls.Certificate{&exactCert},
+			},
+			{
+				Name:         "https-8443-catchall",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         state.DataPlaneHTTPSPort,
+				Hostname:     "",
+				Certificates: []*tls.Certificate{&catchAllCert},
+			},
+		}, nil)
+
+		gotExact, err := p.GetCertificate(&tls.ClientHelloInfo{
+			ServerName:        "exact.example.com",
+			Conn:              conn8443,
+			SupportedVersions: []uint16{tls.VersionTLS13},
+			SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+		})
+		if err != nil {
+			t.Fatalf("GetCertificate for exact.example.com failed: %v", err)
+		}
+		if !bytes.Equal(gotExact.Certificate[0], exactCert.Certificate[0]) {
+			t.Errorf("expected exact listener on port 443 to beat catch-all on DataPlaneHTTPSPort")
+		}
+
+		gotFallback, err := p.GetCertificate(&tls.ClientHelloInfo{
+			ServerName:        "other.example.com",
+			Conn:              conn8443,
+			SupportedVersions: []uint16{tls.VersionTLS13},
+			SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+		})
+		if err != nil {
+			t.Fatalf("GetCertificate for other.example.com failed: %v", err)
+		}
+		if !bytes.Equal(gotFallback.Certificate[0], catchAllCert.Certificate[0]) {
+			t.Errorf("expected catch-all on DataPlaneHTTPSPort for unmatched hostname")
+		}
+	})
+
+	t.Run("shorter wildcard on DataPlaneHTTPSPort does not shadow longer wildcard on port 443", func(t *testing.T) {
+		_, longerWildcardCert := generateTestCAAndCert(t, []string{"*.sub.example.com"}, nil)
+		_, shorterWildcardCert := generateTestCAAndCert(t, []string{"*.example.com"}, nil)
+
+		p := NewProxy()
+		p.UpdateConfig([]state.InternalListener{
+			{
+				Name:         "https-443-long",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         443,
+				Hostname:     "*.sub.example.com",
+				Certificates: []*tls.Certificate{&longerWildcardCert},
+			},
+			{
+				Name:         "https-8443-short",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         state.DataPlaneHTTPSPort,
+				Hostname:     "*.example.com",
+				Certificates: []*tls.Certificate{&shorterWildcardCert},
+			},
+		}, nil)
+
+		gotLong, err := p.GetCertificate(&tls.ClientHelloInfo{
+			ServerName:        "app.sub.example.com",
+			Conn:              conn8443,
+			SupportedVersions: []uint16{tls.VersionTLS13},
+			SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+		})
+		if err != nil {
+			t.Fatalf("GetCertificate for app.sub.example.com failed: %v", err)
+		}
+		if !bytes.Equal(gotLong.Certificate[0], longerWildcardCert.Certificate[0]) {
+			t.Errorf("expected longer wildcard on port 443 to beat shorter wildcard on DataPlaneHTTPSPort")
+		}
+
+		gotShort, err := p.GetCertificate(&tls.ClientHelloInfo{
+			ServerName:        "app.example.com",
+			Conn:              conn8443,
+			SupportedVersions: []uint16{tls.VersionTLS13},
+			SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+		})
+		if err != nil {
+			t.Fatalf("GetCertificate for app.example.com failed: %v", err)
+		}
+		if !bytes.Equal(gotShort.Certificate[0], shorterWildcardCert.Certificate[0]) {
+			t.Errorf("expected shorter wildcard on DataPlaneHTTPSPort for app.example.com")
+		}
+	})
+
+	t.Run("same hostname on port 443 and DataPlaneHTTPSPort keeps port 8443 on tie", func(t *testing.T) {
+		_, certPort443 := generateTestCAAndCert(t, []string{"shared.example.com"}, nil)
+		_, certPort8443 := generateTestCAAndCert(t, []string{"shared.example.com"}, nil)
+
+		p := NewProxy()
+		p.UpdateConfig([]state.InternalListener{
+			{
+				Name:         "https-443",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         443,
+				Hostname:     "shared.example.com",
+				Certificates: []*tls.Certificate{&certPort443},
+			},
+			{
+				Name:         "https-8443",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         state.DataPlaneHTTPSPort,
+				Hostname:     "shared.example.com",
+				Certificates: []*tls.Certificate{&certPort8443},
+			},
+		}, nil)
+
+		got, err := p.GetCertificate(&tls.ClientHelloInfo{
+			ServerName:        "shared.example.com",
+			Conn:              conn8443,
+			SupportedVersions: []uint16{tls.VersionTLS13},
+			SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+		})
+		if err != nil {
+			t.Fatalf("GetCertificate for shared.example.com failed: %v", err)
+		}
+		if !bytes.Equal(got.Certificate[0], certPort8443.Certificate[0]) {
+			t.Errorf("expected port 8443 listener to win tie on local port 8443")
+		}
+	})
+}
+
+func TestGetCertificate_TiedListenersAcrossPorts(t *testing.T) {
+	_, certA := generateTestCAAndCert(t, []string{"a.example.com"}, nil)
+	_, certB := generateTestCAAndCert(t, []string{"b.example.com"}, nil)
+
+	conn8443 := stubLocalAddrConn{
+		localAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: state.DataPlaneHTTPSPort},
+	}
+
+	t.Run("wildcard listeners on different ports try SupportsCertificate across all tied listeners", func(t *testing.T) {
+		p := NewProxy()
+		p.UpdateConfig([]state.InternalListener{
+			{
+				Name:         "https-443",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         443,
+				Hostname:     "*.example.com",
+				Certificates: []*tls.Certificate{&certA},
+			},
+			{
+				Name:         "https-8444",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         8444,
+				Hostname:     "*.example.com",
+				Certificates: []*tls.Certificate{&certB},
+			},
+		}, nil)
+
+		gotA, err := p.GetCertificate(&tls.ClientHelloInfo{
+			ServerName:        "a.example.com",
+			Conn:              conn8443,
+			SupportedVersions: []uint16{tls.VersionTLS13},
+			SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+		})
+		if err != nil {
+			t.Fatalf("GetCertificate for a.example.com failed: %v", err)
+		}
+		if !bytes.Equal(gotA.Certificate[0], certA.Certificate[0]) {
+			t.Errorf("expected certA for a.example.com")
+		}
+
+		gotB, err := p.GetCertificate(&tls.ClientHelloInfo{
+			ServerName:        "b.example.com",
+			Conn:              conn8443,
+			SupportedVersions: []uint16{tls.VersionTLS13},
+			SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+		})
+		if err != nil {
+			t.Fatalf("GetCertificate for b.example.com failed: %v", err)
+		}
+		if !bytes.Equal(gotB.Certificate[0], certB.Certificate[0]) {
+			t.Errorf("expected certB from second tied listener for b.example.com")
+		}
+
+		if _, err := p.GetCertificate(&tls.ClientHelloInfo{
+			ServerName:        "c.example.com",
+			Conn:              conn8443,
+			SupportedVersions: []uint16{tls.VersionTLS13},
+			SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+		}); err == nil {
+			t.Errorf("expected handshake error when no tied wildcard listener has a matching certificate")
+		}
+	})
+
+	t.Run("catch-all listeners on different ports check all tied listeners before falling back to first listener", func(t *testing.T) {
+		p := NewProxy()
+		p.UpdateConfig([]state.InternalListener{
+			{
+				Name:         "https-443",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         443,
+				Hostname:     "",
+				Certificates: []*tls.Certificate{&certA},
+			},
+			{
+				Name:         "https-8444",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         8444,
+				Hostname:     "",
+				Certificates: []*tls.Certificate{&certB},
+			},
+		}, nil)
+
+		gotB, err := p.GetCertificate(&tls.ClientHelloInfo{
+			ServerName:        "b.example.com",
+			Conn:              conn8443,
+			SupportedVersions: []uint16{tls.VersionTLS13},
+			SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+		})
+		if err != nil {
+			t.Fatalf("GetCertificate for b.example.com failed: %v", err)
+		}
+		if !bytes.Equal(gotB.Certificate[0], certB.Certificate[0]) {
+			t.Errorf("expected certB from second tied catch-all listener for b.example.com")
+		}
+
+		gotFallback, err := p.GetCertificate(&tls.ClientHelloInfo{
+			ServerName:        "unmatched.example.com",
+			Conn:              conn8443,
+			SupportedVersions: []uint16{tls.VersionTLS13},
+			SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+		})
+		if err != nil {
+			t.Fatalf("GetCertificate for unmatched.example.com failed: %v", err)
+		}
+		if !bytes.Equal(gotFallback.Certificate[0], certA.Certificate[0]) {
+			t.Errorf("expected fallback to first tied listener's first certificate (certA)")
+		}
+	})
 }
 
 func TestSNIListener_TLSTerminateUsesListenerCertificates(t *testing.T) {
