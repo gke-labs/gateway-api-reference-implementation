@@ -326,6 +326,7 @@ func (p *ExtProcPool) acquireConnection(target ExtProcTarget) (*pooledExtProcCon
 		tlsConfig := buildBackendTLSConfigWithCache(state.InternalBackend{
 			Host:      target.Host,
 			Port:      target.Port,
+			HTTP2:     true,
 			TLSConfig: target.TLSConfig,
 		}, p.sessionCache)
 		transportCredentials = credentials.NewTLS(tlsConfig)
