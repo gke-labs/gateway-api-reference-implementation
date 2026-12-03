@@ -28,6 +28,7 @@ import (
 var SupportedFeatures = []features.FeatureName{
 	features.SupportBackendTLSPolicy,
 	features.SupportBackendTLSPolicySANValidation,
+	features.SupportClusterTrustBundle,
 	features.SupportGRPCRoute,
 	features.SupportGRPCRouteNamedRouteRule,
 	features.SupportGRPCRouteRequestHeaderModifier,
@@ -82,8 +83,6 @@ var SupportedFeatures = []features.FeatureName{
 // Every upstream feature in features.AllFeatures must appear in exactly one of
 // SupportedFeatures or unsupportedFeatures.
 var unsupportedFeatures = []features.FeatureName{
-	// ClusterTrustBundle references in BackendTLSPolicy and Gateway frontend TLS validation are not implemented.
-	features.SupportClusterTrustBundle,
 	// Gateway address routability is experimental and not implemented.
 	features.SupportGatewayAddressRoutability,
 	// Cluster Gateway address routability is experimental and not implemented.

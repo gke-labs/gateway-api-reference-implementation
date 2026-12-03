@@ -21,6 +21,8 @@ import (
 
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/proxy"
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/state"
+	certificatesv1 "k8s.io/api/certificates/v1"
+	certificatesv1beta1 "k8s.io/api/certificates/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -630,6 +632,84 @@ func registerInformerHandlers(ctx context.Context, mgr ctrl.Manager, st *state.S
 		st.AddRegistration(reg)
 	}
 
+	return registerClusterTrustBundleInformer(ctx, mgr, st)
+}
+
+func registerClusterTrustBundleInformer(ctx context.Context, mgr ctrl.Manager, st *state.State) error {
+	mapper := mgr.GetRESTMapper()
+	if mapper == nil {
+		st.SetClusterTrustBundleUnavailable(true)
+		return nil
+	}
+
+	extract := func(obj any) (string, string, bool) {
+		if tombstone, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
+			obj = tombstone.Obj
+		}
+		switch ctb := obj.(type) {
+		case *certificatesv1.ClusterTrustBundle:
+			return ctb.Name, ctb.Spec.TrustBundle, true
+		case *certificatesv1beta1.ClusterTrustBundle:
+			return ctb.Name, ctb.Spec.TrustBundle, true
+		default:
+			return "", "", false
+		}
+	}
+
+	gk := schema.GroupKind{Group: state.ClusterTrustBundleGroup, Kind: state.ClusterTrustBundleKind}
+	candidates := []struct {
+		version string
+		obj     client.Object
+	}{
+		{certificatesv1.SchemeGroupVersion.Version, &certificatesv1.ClusterTrustBundle{}},
+		{certificatesv1beta1.SchemeGroupVersion.Version, &certificatesv1beta1.ClusterTrustBundle{}},
+	}
+
+	var obj client.Object
+	for _, c := range candidates {
+		if _, err := mapper.RESTMapping(gk, c.version); err == nil {
+			obj = c.obj
+			break
+		} else if !meta.IsNoMatchError(err) {
+			return fmt.Errorf("error checking ClusterTrustBundle %s API availability: %w", c.version, err)
+		}
+	}
+	if obj == nil {
+		setupLog.Info("ClusterTrustBundle API not served by cluster; ClusterTrustBundle CA references will be rejected")
+		st.SetClusterTrustBundleUnavailable(true)
+		return nil
+	}
+
+	informer, err := mgr.GetCache().GetInformer(ctx, obj)
+	if err != nil {
+		if meta.IsNoMatchError(err) {
+			setupLog.Info("ClusterTrustBundle API not served by cluster; ClusterTrustBundle CA references will be rejected")
+			st.SetClusterTrustBundleUnavailable(true)
+			return nil
+		}
+		return fmt.Errorf("error getting informer for %T: %w", obj, err)
+	}
+	reg, err := informer.AddEventHandler(toolscache.ResourceEventHandlerFuncs{
+		AddFunc: func(o any) {
+			if name, bundle, ok := extract(o); ok {
+				st.UpsertClusterTrustBundle(name, bundle)
+			}
+		},
+		UpdateFunc: func(_, newObj any) {
+			if name, bundle, ok := extract(newObj); ok {
+				st.UpsertClusterTrustBundle(name, bundle)
+			}
+		},
+		DeleteFunc: func(o any) {
+			if name, _, ok := extract(o); ok {
+				st.DeleteClusterTrustBundle(name)
+			}
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("error adding event handler for %T: %w", obj, err)
+	}
+	st.AddRegistration(reg)
 	return nil
 }
 

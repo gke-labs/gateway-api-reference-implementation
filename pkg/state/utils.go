@@ -156,6 +156,13 @@ func Ptr[T any](t T) *T {
 // ConfigMapCACertKey is the data key holding the PEM-encoded CA certificate in ConfigMaps referenced by BackendTLSPolicy.
 const ConfigMapCACertKey = "ca.crt"
 
+const (
+	// ClusterTrustBundleGroup is the API group for Kubernetes ClusterTrustBundle resources.
+	ClusterTrustBundleGroup = "certificates.k8s.io"
+	// ClusterTrustBundleKind is the Kind for Kubernetes ClusterTrustBundle resources.
+	ClusterTrustBundleKind = "ClusterTrustBundle"
+)
+
 // ExtractCACertFromConfigMap extracts and validates PEM-encoded CA certificate data from a ConfigMap's "ca.crt" key.
 // Returns the raw PEM bytes if valid, or an error if missing, empty, or not a valid PEM certificate.
 func ExtractCACertFromConfigMap(cm *corev1.ConfigMap) ([]byte, error) {
@@ -176,6 +183,30 @@ func ExtractCACertFromConfigMap(cm *corev1.ConfigMap) ([]byte, error) {
 		return nil, fmt.Errorf("ConfigMap %s/%s %q does not contain valid PEM-encoded certificate", cm.Namespace, cm.Name, ConfigMapCACertKey)
 	}
 	return data, nil
+}
+
+// ExtractCACertFromTrustBundle validates PEM-encoded CA certificate data from a ClusterTrustBundle's spec.trustBundle.
+func ExtractCACertFromTrustBundle(name, trustBundle string) ([]byte, error) {
+	if len(trustBundle) == 0 {
+		return nil, fmt.Errorf("ClusterTrustBundle %s has empty trustBundle", name)
+	}
+	data := []byte(trustBundle)
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("ClusterTrustBundle %s does not contain valid PEM-encoded certificate", name)
+	}
+	return data, nil
+}
+
+func resolveClusterTrustBundle(name string, bundles map[string]string, unavailable bool) ([]byte, error) {
+	if unavailable {
+		return nil, fmt.Errorf("ClusterTrustBundle %s cannot be resolved: ClusterTrustBundle API (%s) is not served by the cluster", name, ClusterTrustBundleGroup)
+	}
+	trustBundle, ok := bundles[name]
+	if !ok {
+		return nil, fmt.Errorf("ClusterTrustBundle %s not found", name)
+	}
+	return ExtractCACertFromTrustBundle(name, trustBundle)
 }
 
 // noPolicyTLSBackendHosts inspects compiled rules for backends and mirrors reached over TLS
