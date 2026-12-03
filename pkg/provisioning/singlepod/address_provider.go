@@ -222,7 +222,7 @@ type AddressProvider struct {
 }
 
 // WithSupportedAddressRoutabilities configures the non-empty Gateway address routability
-// values supported by singlepod. By default, GatewayAddressRoutabilityCluster is supported.
+// values supported by singlepod. By default, singlepod supports GatewayAddressRoutabilityCluster.
 func WithSupportedAddressRoutabilities(routabilities ...gatewayv1.GatewayAddressRoutabilityType) Option {
 	return func(p *AddressProvider) {
 		p.supportedRoutabilities = slices.Clone(routabilities)
@@ -356,12 +356,13 @@ func requestedHostnameAddresses(gw *gatewayv1.Gateway) []string {
 	return hosts
 }
 
-func requestedRoutabilities(gw *gatewayv1.Gateway) (hasCluster, hasDefault bool) {
+func requestedRoutabilities(gw *gatewayv1.Gateway) (bool, bool) {
 	if gw == nil {
 		return false, false
 	}
-	for _, addr := range gw.Spec.Addresses {
-		switch addr.Routability {
+	var hasCluster, hasDefault bool
+	for _, address := range gw.Spec.Addresses {
+		switch address.Routability {
 		case gatewayv1.GatewayAddressRoutabilityCluster:
 			hasCluster = true
 		case gatewayv1.GatewayAddressRoutabilityDefault:
@@ -858,6 +859,13 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 				svcApply.WithAnnotations(svcAnnos)
 			}
 			if err := p.client.Apply(ctx, svcApply, client.FieldOwner(FieldManager), client.ForceOwnership); err != nil {
+				if hasClusterRoutability && len(requestedIPs) > 0 && apierrors.IsInvalid(err) {
+					return nil, &state.ConditionError{
+						Type:    string(gatewayv1.GatewayConditionProgrammed),
+						Reason:  string(gatewayv1.GatewayReasonAddressNotUsable),
+						Message: fmt.Sprintf("Requested ClusterIP %s could not be bound to Service: %v", requestedIPs[0], err),
+					}
+				}
 				return nil, fmt.Errorf("failed to apply Service for Gateway %s/%s: %w", gw.Namespace, gw.Name, err)
 			}
 		}
@@ -888,52 +896,7 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 	}
 
 	if hasClusterRoutability {
-		var addresses []gatewayv1.GatewayStatusAddress
-		var clusterIP string
-		if err := p.client.Get(ctx, types.NamespacedName{Namespace: gwNamespace, Name: name}, &existingSvc); err != nil {
-			if !apierrors.IsNotFound(err) {
-				return nil, fmt.Errorf("getting Service %s/%s for address check: %w", gwNamespace, name, err)
-			}
-		} else if existingSvc.Spec.ClusterIP != "" && existingSvc.Spec.ClusterIP != corev1.ClusterIPNone {
-			clusterIP = existingSvc.Spec.ClusterIP
-			addresses = append(addresses, gatewayv1.GatewayStatusAddress{
-				Type:        state.Ptr(gatewayv1.IPAddressType),
-				Value:       clusterIP,
-				Routability: state.Ptr(gatewayv1.GatewayAddressRoutabilityCluster),
-			})
-		}
-
-		for i, reqIP := range requestedIPs {
-			if clusterIP != reqIP {
-				msg := fmt.Sprintf("Requested address %s could not be bound to Service", reqIP)
-				if i > 0 {
-					msg = fmt.Sprintf("Requested address %s could not be bound to Service: singlepod binds at most one requested IP", reqIP)
-				}
-				return addresses, &state.ConditionError{
-					Type:    string(gatewayv1.GatewayConditionProgrammed),
-					Reason:  string(gatewayv1.GatewayReasonAddressNotUsable),
-					Message: msg,
-				}
-			}
-		}
-
-		if !deployReady {
-			return nil, &state.ConditionError{
-				Type:    string(gatewayv1.GatewayConditionProgrammed),
-				Reason:  string(gatewayv1.GatewayReasonAddressNotAssigned),
-				Message: "Waiting for data-plane deployment to become available",
-			}
-		}
-
-		if len(addresses) == 0 {
-			return nil, &state.ConditionError{
-				Type:    string(gatewayv1.GatewayConditionProgrammed),
-				Reason:  string(gatewayv1.GatewayReasonAddressNotAssigned),
-				Message: "Waiting for address to be assigned to the Gateway",
-			}
-		}
-
-		return addresses, nil
+		return p.clusterRoutabilityAddresses(ctx, gwNamespace, name, requestedIPs, deployReady)
 	}
 
 	if params.ServiceType == corev1.ServiceTypeClusterIP {
@@ -1039,6 +1002,56 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 		// If an address is published before the data plane is ready, traffic may reach an IP
 		// that does not yet route to this Gateway's data plane (e.g. after IP reuse, kube-proxy
 		// can still route to another Gateway's data plane until kube-proxy converges).
+		return nil, &state.ConditionError{
+			Type:    string(gatewayv1.GatewayConditionProgrammed),
+			Reason:  string(gatewayv1.GatewayReasonAddressNotAssigned),
+			Message: "Waiting for data-plane deployment to become available",
+		}
+	}
+
+	if len(addresses) == 0 {
+		return nil, &state.ConditionError{
+			Type:    string(gatewayv1.GatewayConditionProgrammed),
+			Reason:  string(gatewayv1.GatewayReasonAddressNotAssigned),
+			Message: "Waiting for address to be assigned to the Gateway",
+		}
+	}
+
+	return addresses, nil
+}
+
+func (p *AddressProvider) clusterRoutabilityAddresses(ctx context.Context, gwNamespace, name string, requestedIPs []string, deployReady bool) ([]gatewayv1.GatewayStatusAddress, error) {
+	var existingSvc corev1.Service
+	var addresses []gatewayv1.GatewayStatusAddress
+	var clusterIP string
+	if err := p.client.Get(ctx, types.NamespacedName{Namespace: gwNamespace, Name: name}, &existingSvc); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("getting Service %s/%s for address check: %w", gwNamespace, name, err)
+		}
+	} else if existingSvc.Spec.ClusterIP != "" && existingSvc.Spec.ClusterIP != corev1.ClusterIPNone {
+		clusterIP = existingSvc.Spec.ClusterIP
+		addresses = append(addresses, gatewayv1.GatewayStatusAddress{
+			Type:        state.Ptr(gatewayv1.IPAddressType),
+			Value:       clusterIP,
+			Routability: state.Ptr(gatewayv1.GatewayAddressRoutabilityCluster),
+		})
+	}
+
+	for i, requestedIP := range requestedIPs {
+		if clusterIP != requestedIP {
+			message := fmt.Sprintf("Requested address %s could not be bound to Service", requestedIP)
+			if i > 0 {
+				message = fmt.Sprintf("Requested address %s could not be bound to Service: singlepod binds at most one requested IP", requestedIP)
+			}
+			return addresses, &state.ConditionError{
+				Type:    string(gatewayv1.GatewayConditionProgrammed),
+				Reason:  string(gatewayv1.GatewayReasonAddressNotUsable),
+				Message: message,
+			}
+		}
+	}
+
+	if !deployReady {
 		return nil, &state.ConditionError{
 			Type:    string(gatewayv1.GatewayConditionProgrammed),
 			Reason:  string(gatewayv1.GatewayReasonAddressNotAssigned),

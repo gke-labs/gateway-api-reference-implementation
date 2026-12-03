@@ -4260,6 +4260,55 @@ func TestSinglePodAddressProvider_AddressRoutability(t *testing.T) {
 		}
 	})
 
+	t.Run("Cluster routability static IP returning Invalid on Service apply reports AddressNotUsable", func(t *testing.T) {
+		gw := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "gw-cluster-invalid-ip",
+				Namespace:  "test-ns",
+				UID:        types.UID("uid-gw-cluster-invalid-ip"),
+				Generation: 1,
+			},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: "test-class",
+				Addresses: []gatewayv1.GatewaySpecAddress{{
+					Type:        state.Ptr(gatewayv1.IPAddressType),
+					Value:       "198.51.100.1",
+					Routability: gatewayv1.GatewayAddressRoutabilityCluster,
+				}},
+				Listeners: []gatewayv1.Listener{{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType}},
+			},
+		}
+		resName := state.ResourceNameForGateway(gw.Name)
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(gw, testBundleConfigMap()).
+			WithReturnManagedFields().
+			WithInterceptorFuncs(interceptor.Funcs{
+				Apply: func(ctx context.Context, cl client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+					if _, ok := obj.(*corev1ac.ServiceApplyConfiguration); ok {
+						return apierrors.NewInvalid(schema.GroupKind{Kind: "Service"}, resName, nil)
+					}
+					return ssaNoOpInterceptor().Apply(ctx, cl, obj, opts...)
+				},
+			}).
+			Build()
+		st := state.NewState()
+		st.SetControllerName("test-controller")
+		st.UpsertGatewayClass(&gatewayv1.GatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-class"},
+			Spec:       gatewayv1.GatewayClassSpec{ControllerName: "test-controller"},
+		})
+		st.UpsertGateway(gw)
+		st.Recompute()
+
+		p := NewAddressProvider(c, "default", WithState(st))
+		_, err := p.GatewayAddresses(ctx, gw, nil)
+		condErr := requireConditionError(t, err)
+		if condErr.Type != string(gatewayv1.GatewayConditionProgrammed) || condErr.Reason != string(gatewayv1.GatewayReasonAddressNotUsable) {
+			t.Fatalf("expected Programmed/AddressNotUsable ConditionError, got %+v", condErr)
+		}
+	})
+
 	t.Run("mixed Cluster and default routability returns AddressNotUsable", func(t *testing.T) {
 		gw, _, p := setupGateway(t, "gw-mixed", []gatewayv1.GatewaySpecAddress{
 			{Type: state.Ptr(gatewayv1.IPAddressType), Routability: gatewayv1.GatewayAddressRoutabilityCluster},

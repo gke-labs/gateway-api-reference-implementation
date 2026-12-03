@@ -1081,10 +1081,10 @@ func (s *State) snapshotInputsLocked() ModelInputs {
 		copy(suppAddrs, s.supportedAddressTypes)
 	}
 
-	var suppRoutabilities []gatewayv1.GatewayAddressRoutabilityType
+	var supportedRoutabilities []gatewayv1.GatewayAddressRoutabilityType
 	if s.supportedAddressRoutabilities != nil {
-		suppRoutabilities = make([]gatewayv1.GatewayAddressRoutabilityType, len(s.supportedAddressRoutabilities))
-		copy(suppRoutabilities, s.supportedAddressRoutabilities)
+		supportedRoutabilities = make([]gatewayv1.GatewayAddressRoutabilityType, len(s.supportedAddressRoutabilities))
+		copy(supportedRoutabilities, s.supportedAddressRoutabilities)
 	}
 
 	allInOne := false
@@ -1125,7 +1125,7 @@ func (s *State) snapshotInputsLocked() ModelInputs {
 		GatewayAddresses:              gwAddrs,
 		ProvisioningErrors:            gwProvErrs,
 		SupportedAddressTypes:         suppAddrs,
-		SupportedAddressRoutabilities: suppRoutabilities,
+		SupportedAddressRoutabilities: supportedRoutabilities,
 		ListenerSets:                  listenerSets,
 		HTTPRoutes:                    routes,
 		TLSRoutes:                     tlsRoutes,
@@ -1757,9 +1757,9 @@ func (s *State) GetSupportedAddressRoutabilities() []gatewayv1.GatewayAddressRou
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	res := make([]gatewayv1.GatewayAddressRoutabilityType, len(s.supportedAddressRoutabilities))
-	copy(res, s.supportedAddressRoutabilities)
-	return res
+	result := make([]gatewayv1.GatewayAddressRoutabilityType, len(s.supportedAddressRoutabilities))
+	copy(result, s.supportedAddressRoutabilities)
+	return result
 }
 
 func (s *State) GetEffectiveListeners(key types.NamespacedName) []*EffectiveListener {

@@ -1401,20 +1401,20 @@ func IsAddressRoutabilitySupported(routability gatewayv1.GatewayAddressRoutabili
 // HasUnsupportedAddressRoutability returns true and a reason message if any address
 // requests an unsupported routability value or pairs Cluster routability with a non-IP address type.
 func HasUnsupportedAddressRoutability(addresses []gatewayv1.GatewaySpecAddress, supported []gatewayv1.GatewayAddressRoutabilityType) (bool, string) {
-	for _, addr := range addresses {
-		if addr.Routability == gatewayv1.GatewayAddressRoutabilityDefault {
+	for _, address := range addresses {
+		if address.Routability == gatewayv1.GatewayAddressRoutabilityDefault {
 			continue
 		}
-		if !IsAddressRoutabilitySupported(addr.Routability, supported) {
-			return true, fmt.Sprintf("Address routability %q is not supported", addr.Routability)
+		if !IsAddressRoutabilitySupported(address.Routability, supported) {
+			return true, fmt.Sprintf("Address routability %q is not supported", address.Routability)
 		}
-		if addr.Routability == gatewayv1.GatewayAddressRoutabilityCluster {
-			addrType := gatewayv1.IPAddressType
-			if addr.Type != nil && *addr.Type != "" {
-				addrType = *addr.Type
+		if address.Routability == gatewayv1.GatewayAddressRoutabilityCluster {
+			addressType := gatewayv1.IPAddressType
+			if address.Type != nil && *address.Type != "" {
+				addressType = *address.Type
 			}
-			if addrType != gatewayv1.IPAddressType {
-				return true, fmt.Sprintf("Address routability %q is only supported for %q address type, got %q", addr.Routability, gatewayv1.IPAddressType, addrType)
+			if addressType != gatewayv1.IPAddressType {
+				return true, fmt.Sprintf("Address routability %q is only supported for %q address type, got %q", address.Routability, gatewayv1.IPAddressType, addressType)
 			}
 		}
 	}
@@ -1639,8 +1639,8 @@ func ComputeGatewayConditions(
 	}
 	if unsupported, unsupportedType := HasUnsupportedAddress(gw.Spec.Addresses, supportedAddressTypes); unsupported {
 		addAcceptedError(string(gatewayv1.GatewayReasonUnsupportedAddress), fmt.Sprintf("Address type %q is not supported", unsupportedType))
-	} else if unsupported, msg := HasUnsupportedAddressRoutability(gw.Spec.Addresses, supportedAddressRoutabilities); unsupported {
-		addAcceptedError(string(gatewayv1.GatewayReasonUnsupportedAddress), msg)
+	} else if unsupported, message := HasUnsupportedAddressRoutability(gw.Spec.Addresses, supportedAddressRoutabilities); unsupported {
+		addAcceptedError(string(gatewayv1.GatewayReasonUnsupportedAddress), message)
 	}
 	if totalListeners == 0 {
 		addAcceptedError(string(gatewayv1.GatewayReasonListenersNotValid), "No listeners configured on Gateway")
