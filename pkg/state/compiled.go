@@ -778,6 +778,10 @@ type ModelInputs struct {
 	BackendTLSPolicies []*gatewayv1.BackendTLSPolicy
 	// ConfigMaps provides compiled ConfigMaps (CA bundles and parameters) by namespaced name.
 	ConfigMaps map[types.NamespacedName]*CompiledConfigMap
+	// ClusterTrustBundles provides ClusterTrustBundle PEM trust bundles keyed by name.
+	ClusterTrustBundles map[string]string
+	// ClusterTrustBundleUnavailable indicates that the ClusterTrustBundle API is not served by the cluster.
+	ClusterTrustBundleUnavailable bool
 	// Secrets provides compiled Secrets (TLS certificate and key data) by namespaced name.
 	Secrets map[types.NamespacedName]*CompiledSecret
 	// Namespaces provides Namespace resources keyed by name for cross-namespace checks.
@@ -952,6 +956,8 @@ func ValidateListener(
 	generation int64,
 	secrets map[types.NamespacedName]*CompiledSecret,
 	configMaps map[types.NamespacedName]*CompiledConfigMap,
+	clusterTrustBundles map[string]string,
+	clusterTrustBundleUnavailable bool,
 	frontendValidation *gatewayv1.FrontendTLSValidation,
 	refValidator ReferenceGrantValidator,
 	certSources map[string]CertificateSource,
@@ -1173,6 +1179,21 @@ func ValidateListener(
 			for _, caRef := range frontendValidation.CACertificateRefs {
 				group := string(caRef.Group)
 				kind := string(caRef.Kind)
+				if group == ClusterTrustBundleGroup && kind == ClusterTrustBundleKind {
+					if caRef.Namespace != nil && string(*caRef.Namespace) != "" {
+						caInvalidReason = string(gatewayv1.ListenerReasonInvalidCACertificateRef)
+						caInvalidMessage = fmt.Sprintf("ClusterTrustBundle %s reference must not specify namespace", caRef.Name)
+						break
+					}
+					data, err := resolveClusterTrustBundle(string(caRef.Name), clusterTrustBundles, clusterTrustBundleUnavailable)
+					if err != nil {
+						caInvalidReason = string(gatewayv1.ListenerReasonInvalidCACertificateRef)
+						caInvalidMessage = err.Error()
+						break
+					}
+					caPEMs = append(caPEMs, data)
+					continue
+				}
 				if group != "" || kind != "ConfigMap" {
 					caInvalidReason = string(gatewayv1.ListenerReasonInvalidCACertificateKind)
 					caInvalidMessage = fmt.Sprintf("Unsupported CA certificate ref group %q kind %q", group, kind)
@@ -1329,6 +1350,8 @@ func BuildEffectiveListener(
 	generation int64,
 	secrets map[types.NamespacedName]*CompiledSecret,
 	configMaps map[types.NamespacedName]*CompiledConfigMap,
+	clusterTrustBundles map[string]string,
+	clusterTrustBundleUnavailable bool,
 	frontendValidation *gatewayv1.FrontendTLSValidation,
 	refValidator ReferenceGrantValidator,
 	certSources map[string]CertificateSource,
@@ -1341,6 +1364,8 @@ func BuildEffectiveListener(
 		generation,
 		secrets,
 		configMaps,
+		clusterTrustBundles,
+		clusterTrustBundleUnavailable,
 		frontendValidation,
 		refValidator,
 		certSources,
@@ -1945,6 +1970,7 @@ func CompileModel(inputs ModelInputs) *CompiledModel {
 		ListenerSets: make(map[types.NamespacedName]*gatewayv1.ListenerSet),
 	}
 	cm.BackendTLSPolicies = ResolveBackendTLSPolicyTargets(inputs.BackendTLSPolicies, inputs.Services)
+	cm.BackendTLSPolicies.SetClusterTrustBundles(inputs.ClusterTrustBundles, inputs.ClusterTrustBundleUnavailable)
 
 	for _, ls := range inputs.ListenerSets {
 		if ls != nil {
@@ -2000,6 +2026,8 @@ func CompileModel(inputs ModelInputs) *CompiledModel {
 				gw.Generation,
 				inputs.Secrets,
 				inputs.ConfigMaps,
+				inputs.ClusterTrustBundles,
+				inputs.ClusterTrustBundleUnavailable,
 				frontendVal,
 				refValidator,
 				inputs.CertificateSources,
@@ -2046,6 +2074,8 @@ func CompileModel(inputs ModelInputs) *CompiledModel {
 					ls.Generation,
 					inputs.Secrets,
 					inputs.ConfigMaps,
+					inputs.ClusterTrustBundles,
+					inputs.ClusterTrustBundleUnavailable,
 					frontendVal,
 					refValidator,
 					inputs.CertificateSources,
@@ -3667,8 +3697,16 @@ func ComputeDesiredBackendTLSPolicyStatus(
 	}
 
 	var unresolvedRefs []string
+	var unavailableMessages []string
 	hasInvalidKind := false
 	hasInvalidCACertRef := false
+
+	var clusterTrustBundles map[string]string
+	var clusterTrustBundleUnavailable bool
+	if resolution != nil {
+		clusterTrustBundles = resolution.clusterTrustBundles
+		clusterTrustBundleUnavailable = resolution.clusterTrustBundleUnavailable
+	}
 
 	if policy.Spec.Validation.WellKnownCACertificates != nil {
 		if *policy.Spec.Validation.WellKnownCACertificates != gatewayv1.WellKnownCACertificatesSystem {
@@ -3677,21 +3715,29 @@ func ComputeDesiredBackendTLSPolicyStatus(
 		}
 	} else {
 		for _, caRef := range policy.Spec.Validation.CACertificateRefs {
-			if string(caRef.Group) != "" || string(caRef.Kind) != "ConfigMap" {
-				unresolvedRefs = append(unresolvedRefs, string(caRef.Name))
-				hasInvalidKind = true
-			} else {
+			group, kind := string(caRef.Group), string(caRef.Kind)
+			switch {
+			case group == "" && kind == "ConfigMap":
 				cmKey := types.NamespacedName{Namespace: policy.Namespace, Name: string(caRef.Name)}
 				cm, ok := configMaps[cmKey]
 				if !ok || cm == nil {
 					unresolvedRefs = append(unresolvedRefs, string(caRef.Name))
 					hasInvalidCACertRef = true
-				} else {
-					if _, err := ExtractCACertFromConfigMap(cm); err != nil {
-						unresolvedRefs = append(unresolvedRefs, string(caRef.Name))
-						hasInvalidCACertRef = true
-					}
+				} else if _, err := ExtractCACertFromConfigMap(cm); err != nil {
+					unresolvedRefs = append(unresolvedRefs, string(caRef.Name))
+					hasInvalidCACertRef = true
 				}
+			case group == ClusterTrustBundleGroup && kind == ClusterTrustBundleKind:
+				if _, err := resolveClusterTrustBundle(string(caRef.Name), clusterTrustBundles, clusterTrustBundleUnavailable); err != nil {
+					unresolvedRefs = append(unresolvedRefs, string(caRef.Name))
+					if clusterTrustBundleUnavailable {
+						unavailableMessages = append(unavailableMessages, err.Error())
+					}
+					hasInvalidCACertRef = true
+				}
+			default:
+				unresolvedRefs = append(unresolvedRefs, string(caRef.Name))
+				hasInvalidKind = true
 			}
 		}
 	}
@@ -3704,6 +3750,9 @@ func ComputeDesiredBackendTLSPolicyStatus(
 		acceptedStatus = metav1.ConditionFalse
 		acceptedReason = string(gatewayv1.BackendTLSPolicyReasonNoValidCACertificate)
 		acceptedMessage = fmt.Sprintf("Unresolved or invalid CA certificate references: %v", unresolvedRefs)
+		if len(unavailableMessages) > 0 {
+			acceptedMessage = fmt.Sprintf("%s (%s)", acceptedMessage, strings.Join(unavailableMessages, "; "))
+		}
 	}
 
 	if isConflicted {
@@ -3719,7 +3768,11 @@ func ComputeDesiredBackendTLSPolicyStatus(
 		resolvedRefsProblems = append(resolvedRefsProblems, fmt.Sprintf("Unsupported or unknown CA certificate reference kind: %v", unresolvedRefs))
 	} else if hasInvalidCACertRef {
 		resolvedRefsFailureReason = string(gatewayv1.BackendTLSPolicyReasonInvalidCACertificateRef)
-		resolvedRefsProblems = append(resolvedRefsProblems, fmt.Sprintf("Unresolved or invalid CA certificate references: %v", unresolvedRefs))
+		msg := fmt.Sprintf("Unresolved or invalid CA certificate references: %v", unresolvedRefs)
+		if len(unavailableMessages) > 0 {
+			msg = fmt.Sprintf("%s (%s)", msg, strings.Join(unavailableMessages, "; "))
+		}
+		resolvedRefsProblems = append(resolvedRefsProblems, msg)
 	}
 
 	if len(missingPortMessages) > 0 {
@@ -4268,20 +4321,22 @@ func (s *State) CompileModel(controllerName string) *CompiledModel {
 	}
 
 	return CompileModel(ModelInputs{
-		Revision:           s.Revision(),
-		Gateways:           gateways,
-		GatewayClasses:     gatewayClasses,
-		GatewayAddresses:   s.GetGatewayAddresses(),
-		ListenerSets:       listenerSets,
-		HTTPRoutes:         routes,
-		Services:           s.GetServices(),
-		BackendTLSPolicies: backendTLSPolicies,
-		ConfigMaps:         s.GetConfigMaps(),
-		Secrets:            s.GetSecrets(),
-		Namespaces:         s.GetNamespaces(),
-		ReferenceGrants:    nil,
-		RefValidator:       s,
-		ControllerName:     controllerName,
-		ExtProcServices:    s.GetExtProcServices(),
+		Revision:                      s.Revision(),
+		Gateways:                      gateways,
+		GatewayClasses:                gatewayClasses,
+		GatewayAddresses:              s.GetGatewayAddresses(),
+		ListenerSets:                  listenerSets,
+		HTTPRoutes:                    routes,
+		Services:                      s.GetServices(),
+		BackendTLSPolicies:            backendTLSPolicies,
+		ConfigMaps:                    s.GetConfigMaps(),
+		ClusterTrustBundles:           s.GetClusterTrustBundles(),
+		ClusterTrustBundleUnavailable: s.ClusterTrustBundleUnavailable(),
+		Secrets:                       s.GetSecrets(),
+		Namespaces:                    s.GetNamespaces(),
+		ReferenceGrants:               nil,
+		RefValidator:                  s,
+		ControllerName:                controllerName,
+		ExtProcServices:               s.GetExtProcServices(),
 	})
 }

@@ -171,11 +171,13 @@ type State struct {
 	backendTLSPolicies            map[types.NamespacedName]*gatewayv1.BackendTLSPolicy
 	services                      map[types.NamespacedName]*corev1.Service
 	configMaps                    map[types.NamespacedName]*CompiledConfigMap
+	clusterTrustBundles           map[string]string
 	secrets                       map[types.NamespacedName]*CompiledSecret
 	referenceGrants               map[types.NamespacedName]*gatewayv1beta1.ReferenceGrant
 	namespaces                    map[string]*corev1.Namespace
 
-	certificateSources map[string]CertificateSource
+	certificateSources            map[string]CertificateSource
+	clusterTrustBundleUnavailable bool
 
 	controllerName          string
 	gatewayCRDBundleVersion *string
@@ -227,6 +229,7 @@ func NewState() *State {
 		backendTLSPolicies:     make(map[types.NamespacedName]*gatewayv1.BackendTLSPolicy),
 		services:               make(map[types.NamespacedName]*corev1.Service),
 		configMaps:             make(map[types.NamespacedName]*CompiledConfigMap),
+		clusterTrustBundles:    make(map[string]string),
 		secrets:                make(map[types.NamespacedName]*CompiledSecret),
 		referenceGrants:        make(map[types.NamespacedName]*gatewayv1beta1.ReferenceGrant),
 		namespaces:             make(map[string]*corev1.Namespace),
@@ -1078,6 +1081,14 @@ func (s *State) snapshotInputsLocked() ModelInputs {
 		configMaps[k] = v
 	}
 
+	var clusterTrustBundles map[string]string
+	if len(s.clusterTrustBundles) > 0 {
+		clusterTrustBundles = make(map[string]string, len(s.clusterTrustBundles))
+		for k, v := range s.clusterTrustBundles {
+			clusterTrustBundles[k] = v
+		}
+	}
+
 	secrets := make(map[types.NamespacedName]*CompiledSecret, len(s.secrets))
 	for k, v := range s.secrets {
 		secrets[k] = v
@@ -1153,6 +1164,8 @@ func (s *State) snapshotInputsLocked() ModelInputs {
 		Services:                      services,
 		BackendTLSPolicies:            backendTLSPolicies,
 		ConfigMaps:                    configMaps,
+		ClusterTrustBundles:           clusterTrustBundles,
+		ClusterTrustBundleUnavailable: s.clusterTrustBundleUnavailable,
 		Secrets:                       secrets,
 		Namespaces:                    namespaces,
 		ReferenceGrants:               referenceGrants,
@@ -1950,6 +1963,67 @@ func (s *State) GetConfigMaps() map[types.NamespacedName]*CompiledConfigMap {
 		configMaps[key] = compiled
 	}
 	return configMaps
+}
+
+// UpsertClusterTrustBundle stores or updates a ClusterTrustBundle's PEM trustBundle by name.
+func (s *State) UpsertClusterTrustBundle(name, trustBundle string) {
+	if name == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if old, ok := s.clusterTrustBundles[name]; ok && old == trustBundle {
+		return
+	}
+	s.clusterTrustBundles[name] = trustBundle
+	s.revision++
+	s.markDirtyLocked()
+}
+
+// DeleteClusterTrustBundle removes a ClusterTrustBundle by name.
+func (s *State) DeleteClusterTrustBundle(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, ok := s.clusterTrustBundles[name]; ok {
+		delete(s.clusterTrustBundles, name)
+		s.revision++
+		s.markDirtyLocked()
+	}
+}
+
+// GetClusterTrustBundles returns a copy of stored ClusterTrustBundles keyed by name.
+func (s *State) GetClusterTrustBundles() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	bundles := make(map[string]string, len(s.clusterTrustBundles))
+	for k, v := range s.clusterTrustBundles {
+		bundles[k] = v
+	}
+	return bundles
+}
+
+// SetClusterTrustBundleUnavailable records whether the ClusterTrustBundle API is unavailable on the cluster.
+func (s *State) SetClusterTrustBundleUnavailable(unavailable bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.clusterTrustBundleUnavailable == unavailable {
+		return
+	}
+	s.clusterTrustBundleUnavailable = unavailable
+	s.revision++
+	s.markDirtyLocked()
+}
+
+// ClusterTrustBundleUnavailable reports whether the ClusterTrustBundle API is unavailable on the cluster.
+func (s *State) ClusterTrustBundleUnavailable() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	return s.clusterTrustBundleUnavailable
 }
 
 func (s *State) UpsertService(svc *corev1.Service) {

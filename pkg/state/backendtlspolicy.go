@@ -63,6 +63,21 @@ type CompiledBackendTLSPolicies struct {
 
 	// targetResults maps each policy's namespaced name to the resolution results of its core Service targetRefs.
 	targetResults map[types.NamespacedName][]TargetRefResult
+
+	// clusterTrustBundles maps each ClusterTrustBundle name to its PEM trustBundle.
+	clusterTrustBundles map[string]string
+
+	// clusterTrustBundleUnavailable records whether the ClusterTrustBundle API is not served by the cluster.
+	clusterTrustBundleUnavailable bool
+}
+
+// SetClusterTrustBundles records the ClusterTrustBundle snapshot and API availability for CA resolution.
+func (resolution *CompiledBackendTLSPolicies) SetClusterTrustBundles(bundles map[string]string, unavailable bool) {
+	if resolution == nil {
+		return
+	}
+	resolution.clusterTrustBundles = bundles
+	resolution.clusterTrustBundleUnavailable = unavailable
 }
 
 // PolicyForService returns the winning BackendTLSPolicy for the given Service and port name.
