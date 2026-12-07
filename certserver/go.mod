@@ -5,9 +5,9 @@ go 1.27.2
 require (
 	github.com/gke-labs/gateway-api-reference-implementation/certserver/api v0.0.0
 	github.com/letsencrypt/pebble/v2 v2.10.3
-	github.com/miekg/dns v1.1.73
+	github.com/miekg/dns v1.1.74
 	github.com/prometheus/client_golang v1.25.0
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/time v0.16.0
 	google.golang.org/grpc v1.85.0
