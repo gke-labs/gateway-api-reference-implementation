@@ -99,6 +99,7 @@ func ParseExtProcServiceAnnotation(raw string) (string, string, int32, error) {
 func validateBackendTLSPolicyWithReason(
 	policy *gatewayv1.BackendTLSPolicy,
 	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	backendTLSPolicies *CompiledBackendTLSPolicies,
 ) ([][]byte, *ConditionError) {
 	if policy == nil {
 		return nil, nil
@@ -115,8 +116,27 @@ func validateBackendTLSPolicyWithReason(
 		return nil, nil
 	}
 
+	var bundles map[string]string
+	var bundleUnavailable bool
+	if backendTLSPolicies != nil {
+		bundles = backendTLSPolicies.clusterTrustBundles
+		bundleUnavailable = backendTLSPolicies.clusterTrustBundleUnavailable
+	}
+
 	var caCerts [][]byte
 	for _, caCertificateRef := range policy.Spec.Validation.CACertificateRefs {
+		if string(caCertificateRef.Group) == ClusterTrustBundleGroup && string(caCertificateRef.Kind) == ClusterTrustBundleKind {
+			certBytes, err := resolveClusterTrustBundle(string(caCertificateRef.Name), bundles, bundleUnavailable)
+			if err != nil {
+				return nil, &ConditionError{
+					Type:    string(gatewayv1.RouteConditionResolvedRefs),
+					Reason:  string(gatewayv1.BackendTLSPolicyReasonInvalidCACertificateRef),
+					Message: fmt.Sprintf("BackendTLSPolicy %s/%s %v", policy.Namespace, policy.Name, err),
+				}
+			}
+			caCerts = append(caCerts, certBytes)
+			continue
+		}
 		if string(caCertificateRef.Group) != "" || string(caCertificateRef.Kind) != "ConfigMap" {
 			return nil, &ConditionError{
 				Type:    string(gatewayv1.RouteConditionResolvedRefs),
@@ -231,7 +251,7 @@ func resolveExtensionRef(
 
 	var tlsConfig *InternalTLSConfig
 	if selectedPolicy := backendTLSPolicies.PolicyForService(serviceKey, matchedPort.Name); selectedPolicy != nil {
-		caCerts, policyError := validateBackendTLSPolicyWithReason(selectedPolicy, configMaps)
+		caCerts, policyError := validateBackendTLSPolicyWithReason(selectedPolicy, configMaps, backendTLSPolicies)
 		if policyError != nil {
 			return nil, targetBackendRef, policyError
 		}

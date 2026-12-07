@@ -643,7 +643,7 @@ func resolveBackendTarget(
 		https := "https"
 		appProtocol = &https
 
-		caCerts, isValid := validateBackendTLSPolicy(selectedPolicy, configMaps)
+		caCerts, isValid := validateBackendTLSPolicy(selectedPolicy, configMaps, backendTLSPolicies)
 		if !isValid {
 			tlsConfig = &InternalTLSConfig{
 				Hostname:        string(selectedPolicy.Spec.Validation.Hostname),
@@ -679,36 +679,13 @@ func resolveBackendTarget(
 func validateBackendTLSPolicy(
 	policy *gatewayv1.BackendTLSPolicy,
 	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	backendTLSPolicies *CompiledBackendTLSPolicies,
 ) ([][]byte, bool) {
 	if policy == nil {
 		return nil, false
 	}
-	if policy.Spec.Validation.WellKnownCACertificates != nil {
-		if *policy.Spec.Validation.WellKnownCACertificates == gatewayv1.WellKnownCACertificatesSystem {
-			return nil, true
-		}
-		return nil, false
-	}
-	if len(policy.Spec.Validation.CACertificateRefs) == 0 {
-		return nil, true
-	}
-	var caCerts [][]byte
-	for _, caRef := range policy.Spec.Validation.CACertificateRefs {
-		if string(caRef.Group) != "" || string(caRef.Kind) != "ConfigMap" {
-			return nil, false
-		}
-		cmKey := types.NamespacedName{Namespace: policy.Namespace, Name: string(caRef.Name)}
-		cm, ok := configMaps[cmKey]
-		if !ok || cm == nil {
-			return nil, false
-		}
-		data, err := ExtractCACertFromConfigMap(cm)
-		if err != nil {
-			return nil, false
-		}
-		caCerts = append(caCerts, data)
-	}
-	return caCerts, true
+	caCerts, condErr := validateBackendTLSPolicyWithReason(policy, configMaps, backendTLSPolicies)
+	return caCerts, condErr == nil
 }
 
 // compileURLRewriteFilter compiles an HTTPURLRewriteFilter into an InternalRewrite.
