@@ -421,9 +421,17 @@ type Server struct {
 	httpFilter   *proxyproto.Listener
 	httpsFilter  *proxyproto.Listener
 
-	// appliedMu guards appliedRevisions.
-	appliedMu        sync.RWMutex
-	appliedRevisions map[string]string
+	// appliedMu guards appliedConfigs.
+	appliedMu      sync.RWMutex
+	appliedConfigs map[string]appliedConfig
+}
+
+// appliedConfig holds the revision a Gateway currently serves and any newer
+// revision waiting for its TCP or UDP listener ports to bind.
+type appliedConfig struct {
+	appliedRevision  string
+	pendingRevision  string
+	pendingListeners []state.InternalListener
 }
 
 func (s *Server) listenerOptionsLocked() proxyproto.ListenerOptions {
@@ -437,12 +445,19 @@ func (s *Server) listenerOptionsLocked() proxyproto.ListenerOptions {
 	}
 }
 
-func (s *Server) updateListenerFilters(opts proxyproto.ListenerOptions) error {
+func validateListenerOptions(opts proxyproto.ListenerOptions) error {
 	if _, err := proxyproto.ParseCIDRs(opts.AllowedSourceCIDRs); err != nil {
 		return fmt.Errorf("parsing allowedSourceCIDRs: %w", err)
 	}
 	if _, err := proxyproto.ParseCIDRs(opts.ProxyProtocolTrustedCIDRs); err != nil {
 		return fmt.Errorf("parsing proxyProtocolTrustedCIDRs: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) updateListenerFilters(opts proxyproto.ListenerOptions) error {
+	if err := validateListenerOptions(opts); err != nil {
+		return err
 	}
 
 	s.filterMu.Lock()
@@ -555,6 +570,7 @@ func New(opts Options) (*Server, error) {
 		state: st,
 		proxy: p,
 	}
+	p.SetOnListenerBound(s.promotePending)
 
 	if opts.DataplaneMode {
 		// In data-plane mode, the data plane starts no controller manager because it needs
@@ -722,31 +738,80 @@ func (s *Server) healthzHandlers() (readyz http.Handler, healthzHandler http.Han
 	return rHandler, hHandler
 }
 
+func (s *Server) proxyListenersBound(listeners []state.InternalListener) bool {
+	if s.proxy == nil {
+		return true
+	}
+	for _, listener := range listeners {
+		switch listener.Protocol {
+		case gatewayv1.TCPProtocolType:
+			if s.proxy.GetTCPListener(listener.Port) == nil {
+				return false
+			}
+		case gatewayv1.UDPProtocolType:
+			if s.proxy.GetUDPListener(listener.Port) == nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// promotePendingLocked promotes any pending revision whose TCP and UDP listeners
+// are now bound. Callers must hold s.appliedMu.
+func (s *Server) promotePendingLocked() {
+	for gatewayKey, config := range s.appliedConfigs {
+		if config.pendingRevision != "" && s.proxyListenersBound(config.pendingListeners) {
+			config.appliedRevision = config.pendingRevision
+			config.pendingRevision = ""
+			config.pendingListeners = nil
+			s.appliedConfigs[gatewayKey] = config
+		}
+	}
+}
+
+func (s *Server) promotePending() {
+	s.appliedMu.Lock()
+	defer s.appliedMu.Unlock()
+	s.promotePendingLocked()
+}
+
 func (s *Server) appliedRevisionsList() []string {
 	s.appliedMu.RLock()
 	defer s.appliedMu.RUnlock()
-	revisions := make([]string, 0, len(s.appliedRevisions))
-	for _, rev := range s.appliedRevisions {
-		revisions = append(revisions, rev)
+	revisions := make([]string, 0, len(s.appliedConfigs))
+	for _, config := range s.appliedConfigs {
+		if config.appliedRevision != "" {
+			revisions = append(revisions, config.appliedRevision)
+		}
 	}
 	slices.Sort(revisions)
 	return revisions
 }
 
-func (s *Server) recordAppliedRevision(gatewayKey, revision string) {
+// recordConfigRevision stores revision as pending for gatewayKey and immediately
+// promotes it when every TCP and UDP listener it needs is already bound.
+// Because Proxy installs a newly bound listener before invoking promotePending,
+// calling promotePendingLocked here closes any window between bind completion
+// and revision recording.
+func (s *Server) recordConfigRevision(gatewayKey, revision string, listeners []state.InternalListener) {
 	s.appliedMu.Lock()
 	defer s.appliedMu.Unlock()
-	if s.appliedRevisions == nil {
-		s.appliedRevisions = make(map[string]string)
+	if s.appliedConfigs == nil {
+		s.appliedConfigs = make(map[string]appliedConfig)
 	}
-	s.appliedRevisions[gatewayKey] = revision
+	config := s.appliedConfigs[gatewayKey]
+	config.pendingRevision = revision
+	config.pendingListeners = listeners
+	s.appliedConfigs[gatewayKey] = config
+	s.promotePendingLocked()
 }
 
 // AppliedRevision returns the applied revision for the given gatewayKey, or empty string if none.
 func (s *Server) AppliedRevision(gatewayKey string) string {
 	s.appliedMu.RLock()
 	defer s.appliedMu.RUnlock()
-	return s.appliedRevisions[gatewayKey]
+	return s.appliedConfigs[gatewayKey].appliedRevision
 }
 
 func (s *Server) appliedHandler() http.Handler {
@@ -789,7 +854,7 @@ func (s *Server) SetupWithManager(mgr ctrl.Manager) error {
 	userHook := s.opts.OnGatewaysUpdate
 	wrappedHook := func(gateways []*gatewayv1.Gateway) {
 		s.proxySynced.Store(true)
-		newRevisions := make(map[string]string, len(gateways))
+		dpConfigs := make(map[string]*state.DataplaneConfig, len(gateways))
 		for _, gw := range gateways {
 			if gw == nil {
 				continue
@@ -797,12 +862,30 @@ func (s *Server) SetupWithManager(mgr ctrl.Manager) error {
 			gwKey := types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}
 			if s.state != nil {
 				if dpCfg := s.state.GetDataplaneConfig(gwKey); dpCfg != nil && dpCfg.Revision != "" {
-					newRevisions[gwKey.String()] = dpCfg.Revision
+					dpConfigs[gwKey.String()] = dpCfg
 				}
 			}
 		}
 		s.appliedMu.Lock()
-		s.appliedRevisions = newRevisions
+		newConfigs := make(map[string]appliedConfig, len(dpConfigs))
+		for gatewayKey, dpCfg := range dpConfigs {
+			if s.pushServer != nil {
+				// Controller-only mode pushes configs to external data planes rather than
+				// binding listener ports on the in-process proxy.
+				newConfigs[gatewayKey] = appliedConfig{
+					appliedRevision: dpCfg.Revision,
+				}
+				continue
+			}
+			config := s.appliedConfigs[gatewayKey]
+			config.pendingRevision = dpCfg.Revision
+			config.pendingListeners = dpCfg.Listeners
+			newConfigs[gatewayKey] = config
+		}
+		s.appliedConfigs = newConfigs
+		if s.pushServer == nil {
+			s.promotePendingLocked()
+		}
 		s.appliedMu.Unlock()
 		if userHook != nil {
 			userHook(gateways)
@@ -831,11 +914,6 @@ func (s *Server) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 func (s *Server) applyDataplaneConfig(data []byte) error {
-	if err := state.ApplyDataplaneConfig(s.proxy, data); err != nil {
-		return fmt.Errorf("failed to apply dataplane config: %w", err)
-	}
-	s.proxySynced.Store(true)
-
 	dpCfg, err := state.UnmarshalDataplaneConfig(data)
 	if err != nil {
 		return fmt.Errorf("failed to unmarshal dataplane config: %w", err)
@@ -846,12 +924,23 @@ func (s *Server) applyDataplaneConfig(data []byte) error {
 		ProxyProtocol:             dpCfg.ProxyProtocol,
 		ProxyProtocolTrustedCIDRs: dpCfg.ProxyProtocolTrustedCIDRs,
 	}
+	// Validate listener filter options before mutating the proxy or revision state
+	// so a failed apply leaves any earlier pending revision and its bind retries intact.
+	if err := validateListenerOptions(opts); err != nil {
+		return fmt.Errorf("failed to update listener filters: %w", err)
+	}
+
+	if err := state.ApplyDataplaneConfig(s.proxy, data); err != nil {
+		return fmt.Errorf("failed to apply dataplane config: %w", err)
+	}
+	s.proxySynced.Store(true)
+
 	if err := s.updateListenerFilters(opts); err != nil {
 		return fmt.Errorf("failed to update listener filters: %w", err)
 	}
 
 	if dpCfg.Revision != "" {
-		s.recordAppliedRevision(dpCfg.GatewayName.String(), dpCfg.Revision)
+		s.recordConfigRevision(dpCfg.GatewayName.String(), dpCfg.Revision, dpCfg.Listeners)
 	}
 
 	return nil

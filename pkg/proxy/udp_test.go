@@ -21,6 +21,7 @@ import (
 	"net"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -767,4 +768,260 @@ func TestProxy_UDPDropNoBackends(t *testing.T) {
 	if !errors.As(err, &netErr) || !netErr.Timeout() {
 		t.Fatalf("expected timeout error for dropped datagram, got: %v", err)
 	}
+}
+
+func TestProxy_UDPBindRetryAfterPortFreed(t *testing.T) {
+	backendConn, backendPort := startUDPIDBackend(t, "A:")
+	defer func() { _ = backendConn.Close() }()
+
+	blocker, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to bind UDP blocker port: %v", err)
+	}
+	blockedPort := gatewayv1.PortNumber(blocker.LocalAddr().(*net.UDPAddr).Port)
+
+	p := NewProxy()
+	p.SetUDPBindHost("127.0.0.1")
+	defer func() { _ = p.Close() }()
+
+	boundChannel := make(chan struct{}, 1)
+	p.SetOnListenerBound(func() {
+		select {
+		case boundChannel <- struct{}{}:
+		default:
+		}
+	})
+
+	p.UpdateConfig([]state.InternalListener{
+		{
+			Name:     "udp-blocked",
+			Protocol: gatewayv1.UDPProtocolType,
+			Port:     blockedPort,
+			UDPBackends: []state.InternalUDPBackend{
+				{Target: fmt.Sprintf("127.0.0.1:%d", backendPort), Weight: 1},
+			},
+		},
+	}, nil)
+
+	if p.GetUDPListener(blockedPort) != nil {
+		t.Fatalf("expected UDP port %d not to be bound while blocker holds it", blockedPort)
+	}
+
+	if err := blocker.Close(); err != nil {
+		t.Fatalf("failed to close UDP blocker: %v", err)
+	}
+
+	select {
+	case <-boundChannel:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for UDP port %d to bind after blocker closed", blockedPort)
+	}
+
+	clientConn, err := net.Dial("udp", fmt.Sprintf("127.0.0.1:%d", blockedPort))
+	if err != nil {
+		t.Fatalf("failed to dial retried UDP port: %v", err)
+	}
+	defer func() { _ = clientConn.Close() }()
+
+	_ = clientConn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := clientConn.Write([]byte("ping")); err != nil {
+		t.Fatalf("failed to send UDP datagram: %v", err)
+	}
+	buffer := make([]byte, 256)
+	bytesRead, err := clientConn.Read(buffer)
+	if err != nil {
+		t.Fatalf("failed to read UDP response: %v", err)
+	}
+	if string(buffer[:bytesRead]) != "A:ping" {
+		t.Fatalf("expected %q, got %q", "A:ping", string(buffer[:bytesRead]))
+	}
+}
+
+func TestProxy_UDPBindRetryUsesLatestConfigAndLimits(t *testing.T) {
+	backendAConn, backendAPort := startUDPIDBackend(t, "A:")
+	defer func() { _ = backendAConn.Close() }()
+	backendBConn, backendBPort := startUDPIDBackend(t, "B:")
+	defer func() { _ = backendBConn.Close() }()
+
+	blocker, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to bind UDP blocker port: %v", err)
+	}
+	blockedPort := gatewayv1.PortNumber(blocker.LocalAddr().(*net.UDPAddr).Port)
+
+	p := NewProxy()
+	p.SetUDPBindHost("127.0.0.1")
+	p.SetUDPMaxSessions(10)
+	defer func() { _ = p.Close() }()
+
+	boundChannel := make(chan struct{}, 1)
+	p.SetOnListenerBound(func() {
+		select {
+		case boundChannel <- struct{}{}:
+		default:
+		}
+	})
+
+	p.UpdateConfig([]state.InternalListener{
+		{
+			Name:     "udp-blocked",
+			Protocol: gatewayv1.UDPProtocolType,
+			Port:     blockedPort,
+			UDPBackends: []state.InternalUDPBackend{
+				{Target: fmt.Sprintf("127.0.0.1:%d", backendAPort), Weight: 1},
+			},
+		},
+	}, nil)
+
+	if p.GetUDPListener(blockedPort) != nil {
+		t.Fatalf("expected UDP port %d to stay unbound while blocked", blockedPort)
+	}
+
+	// Update backends and session limit while retry is pending.
+	p.SetUDPMaxSessions(1)
+	p.UpdateConfig([]state.InternalListener{
+		{
+			Name:     "udp-blocked",
+			Protocol: gatewayv1.UDPProtocolType,
+			Port:     blockedPort,
+			UDPBackends: []state.InternalUDPBackend{
+				{Target: fmt.Sprintf("127.0.0.1:%d", backendBPort), Weight: 1},
+			},
+		},
+	}, nil)
+
+	if err := blocker.Close(); err != nil {
+		t.Fatalf("failed to close UDP blocker: %v", err)
+	}
+
+	select {
+	case <-boundChannel:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for UDP port %d to bind", blockedPort)
+	}
+
+	address := fmt.Sprintf("127.0.0.1:%d", blockedPort)
+	client1, err := net.Dial("udp", address)
+	if err != nil {
+		t.Fatalf("failed to dial first UDP client: %v", err)
+	}
+	defer func() { _ = client1.Close() }()
+
+	_ = client1.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client1.Write([]byte("hello")); err != nil {
+		t.Fatalf("failed to write from first UDP client: %v", err)
+	}
+	buffer := make([]byte, 256)
+	bytesRead, err := client1.Read(buffer)
+	if err != nil {
+		t.Fatalf("failed to read from first UDP client: %v", err)
+	}
+	if string(buffer[:bytesRead]) != "B:hello" {
+		t.Fatalf("expected newest backend %q, got %q", "B:hello", string(buffer[:bytesRead]))
+	}
+
+	// Verify the updated maxSessions=1 limit took effect when the retry bound.
+	client2, err := net.Dial("udp", address)
+	if err != nil {
+		t.Fatalf("failed to dial second UDP client: %v", err)
+	}
+	defer func() { _ = client2.Close() }()
+
+	_ = client2.SetDeadline(time.Now().Add(150 * time.Millisecond))
+	if _, err := client2.Write([]byte("second")); err != nil {
+		t.Fatalf("failed to write from second UDP client: %v", err)
+	}
+	_, readErr := client2.Read(buffer)
+	if readErr == nil {
+		t.Fatalf("expected second UDP client to be dropped by maxSessions=1")
+	}
+	var netErr net.Error
+	if !errors.As(readErr, &netErr) || !netErr.Timeout() {
+		t.Fatalf("expected timeout for dropped second UDP client, got: %v", readErr)
+	}
+}
+
+func TestProxy_UDPBindRetryStopsOnCloseAndRemoval(t *testing.T) {
+	t.Run("stops on Close", func(t *testing.T) {
+		p := NewProxy()
+		p.SetUDPBindHost("127.0.0.1")
+
+		var attempts atomic.Int64
+		retriedChannel := make(chan struct{}, 1)
+		p.SetListenPacketFunc(func(network, address string) (net.PacketConn, error) {
+			if attempts.Add(1) >= 2 {
+				select {
+				case retriedChannel <- struct{}{}:
+				default:
+				}
+			}
+			return nil, errors.New("address already in use")
+		})
+
+		p.UpdateConfig([]state.InternalListener{
+			{
+				Name:     "udp-blocked",
+				Protocol: gatewayv1.UDPProtocolType,
+				Port:     19993,
+			},
+		}, nil)
+
+		select {
+		case <-retriedChannel:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for UDP bind retry attempt")
+		}
+
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+
+		time.Sleep(50 * time.Millisecond)
+		attemptsAfterClose := attempts.Load()
+		time.Sleep(300 * time.Millisecond)
+		if got := attempts.Load(); got != attemptsAfterClose {
+			t.Fatalf("expected UDP retries to stop after Close, attempts grew from %d to %d", attemptsAfterClose, got)
+		}
+	})
+
+	t.Run("stops when config removes port", func(t *testing.T) {
+		p := NewProxy()
+		p.SetUDPBindHost("127.0.0.1")
+		defer func() { _ = p.Close() }()
+
+		var attempts atomic.Int64
+		retriedChannel := make(chan struct{}, 1)
+		p.SetListenPacketFunc(func(network, address string) (net.PacketConn, error) {
+			if attempts.Add(1) >= 2 {
+				select {
+				case retriedChannel <- struct{}{}:
+				default:
+				}
+			}
+			return nil, errors.New("address already in use")
+		})
+
+		p.UpdateConfig([]state.InternalListener{
+			{
+				Name:     "udp-blocked",
+				Protocol: gatewayv1.UDPProtocolType,
+				Port:     19994,
+			},
+		}, nil)
+
+		select {
+		case <-retriedChannel:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for UDP bind retry attempt")
+		}
+
+		p.UpdateConfig(nil, nil)
+
+		time.Sleep(50 * time.Millisecond)
+		attemptsAfterRemoval := attempts.Load()
+		time.Sleep(300 * time.Millisecond)
+		if got := attempts.Load(); got != attemptsAfterRemoval {
+			t.Fatalf("expected UDP retries to stop after port removal, attempts grew from %d to %d", attemptsAfterRemoval, got)
+		}
+	})
 }

@@ -83,6 +83,14 @@ const (
 
 	// MaxBufferedBodySize is the maximum request body size buffered in memory for mirroring or retry replay.
 	MaxBufferedBodySize = 8 * 1024 * 1024
+
+	// listenRetryInitialBackoff is the first delay before retrying a failed TCP or UDP listener bind.
+	// A short initial delay lets a port recover quickly after a transient conflict such as a process restart.
+	listenRetryInitialBackoff = 50 * time.Millisecond
+
+	// listenRetryMaxBackoff caps the exponential backoff between failed TCP or UDP listener bind attempts.
+	// A 30-second ceiling prevents a port held indefinitely by another process from logging an error every second.
+	listenRetryMaxBackoff = 30 * time.Second
 )
 
 type Proxy struct {
@@ -99,6 +107,7 @@ type Proxy struct {
 	debugErrorResponses atomic.Bool
 
 	tcpListeners      map[gatewayv1.PortNumber]*tcpPortListener
+	tcpRetries        map[gatewayv1.PortNumber]chan struct{}
 	tcpBindHost       string
 	tcpIdleTimeout    time.Duration
 	tcpMaxConnections int
@@ -107,6 +116,7 @@ type Proxy struct {
 	bodyReadTimeout   time.Duration
 
 	udpListeners     map[gatewayv1.PortNumber]*udpPortListener
+	udpRetries       map[gatewayv1.PortNumber]chan struct{}
 	udpBindHost      string
 	udpIdleTimeout   time.Duration
 	udpMaxSessions   int
@@ -126,7 +136,8 @@ type Proxy struct {
 	// to key authorization. Readers load the pointer atomically without acquiring mu.
 	challenges atomic.Pointer[map[challengeKey]string]
 
-	closed bool
+	closed          bool
+	onListenerBound func()
 }
 
 type challengeKey struct {
@@ -164,10 +175,12 @@ func NewProxy() *Proxy {
 		listeners:          []state.InternalListener{},
 		certificates:       make(map[string]*tls.Certificate),
 		tcpListeners:       make(map[gatewayv1.PortNumber]*tcpPortListener),
+		tcpRetries:         make(map[gatewayv1.PortNumber]chan struct{}),
 		tcpIdleTimeout:     DefaultTCPIdleTimeout,
 		tcpMaxConnections:  DefaultTCPMaxConnections,
 		bodyReadTimeout:    DefaultBodyReadTimeout,
 		udpListeners:       make(map[gatewayv1.PortNumber]*udpPortListener),
+		udpRetries:         make(map[gatewayv1.PortNumber]chan struct{}),
 		udpIdleTimeout:     DefaultUDPIdleTimeout,
 		udpMaxSessions:     DefaultUDPMaxSessions,
 		clientSessionCache: clientSessionCache,
@@ -264,6 +277,14 @@ func (p *Proxy) SetListenPacketFunc(fn func(network, addr string) (net.PacketCon
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.listenPacketFunc = fn
+}
+
+// SetOnListenerBound registers a callback that the proxy invokes after a new
+// TCP or UDP listener binds. The proxy invokes the callback after releasing its lock.
+func (p *Proxy) SetOnListenerBound(callback func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.onListenerBound = callback
 }
 
 func (p *Proxy) SetDialFunc(fn func(network, addr string) (net.Conn, error)) {
@@ -371,6 +392,14 @@ func (p *Proxy) Close() error {
 	p.mu.Lock()
 	p.closed = true
 	var errs []error
+	for port, stopChannel := range p.tcpRetries {
+		close(stopChannel)
+		delete(p.tcpRetries, port)
+	}
+	for port, stopChannel := range p.udpRetries {
+		close(stopChannel)
+		delete(p.udpRetries, port)
+	}
 	for port, pl := range p.tcpListeners {
 		pl.closed.Store(true)
 		close(pl.done)
@@ -424,9 +453,13 @@ func (p *Proxy) UpdateListeners(listeners []state.InternalListener) {
 	extProcPool := p.extProcPool
 	p.updateSNIConfigLocked(listeners)
 	p.updateClientValidationLocked(listeners)
-	p.updateTCPListenersLocked(listeners)
-	p.updateUDPListenersLocked(listeners)
+	tcpBound := p.updateTCPListenersLocked(listeners)
+	udpBound := p.updateUDPListenersLocked(listeners)
+	onListenerBound := p.onListenerBound
 	p.mu.Unlock()
+	if (tcpBound || udpBound) && onListenerBound != nil {
+		onListenerBound()
+	}
 	if extProcPool != nil {
 		extProcPool.EvictUnused(collectActiveExtProcTargets(listeners, routes))
 	}
@@ -439,21 +472,28 @@ func (p *Proxy) UpdateConfig(listeners []state.InternalListener, routes []state.
 	extProcPool := p.extProcPool
 	p.updateSNIConfigLocked(listeners)
 	p.updateClientValidationLocked(listeners)
-	p.updateTCPListenersLocked(listeners)
-	p.updateUDPListenersLocked(listeners)
+	tcpBound := p.updateTCPListenersLocked(listeners)
+	udpBound := p.updateUDPListenersLocked(listeners)
+	onListenerBound := p.onListenerBound
 	p.mu.Unlock()
+	if (tcpBound || udpBound) && onListenerBound != nil {
+		onListenerBound()
+	}
 	p.evictUnusedTransports(routes)
 	if extProcPool != nil {
 		extProcPool.EvictUnused(collectActiveExtProcTargets(listeners, routes))
 	}
 }
 
-func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) {
+func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) bool {
 	if p.closed {
-		return
+		return false
 	}
 	if p.tcpListeners == nil {
 		p.tcpListeners = make(map[gatewayv1.PortNumber]*tcpPortListener)
+	}
+	if p.tcpRetries == nil {
+		p.tcpRetries = make(map[gatewayv1.PortNumber]chan struct{})
 	}
 
 	desired := make(map[gatewayv1.PortNumber][]state.InternalTCPBackend)
@@ -477,21 +517,19 @@ func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) {
 			delete(p.tcpListeners, port)
 		}
 	}
+	for port, stopChannel := range p.tcpRetries {
+		if _, exists := desired[port]; !exists {
+			close(stopChannel)
+			delete(p.tcpRetries, port)
+		}
+	}
 
 	// Update existing ports or open new ones
+	bound := false
 	for port, backends := range desired {
-		backendsCopy := make([]state.InternalTCPBackend, len(backends))
-		copy(backendsCopy, backends)
-
-		maxConns := p.tcpMaxConnections
-		if maxConns <= 0 {
-			maxConns = DefaultTCPMaxConnections
-		}
-
 		if pl, exists := p.tcpListeners[port]; exists {
-			pl.backends.Store(&backendsCopy)
-			pl.maxConns.Store(int64(maxConns))
-		} else {
+			p.applyTCPListenerConfigLocked(pl, backends)
+		} else if _, retrying := p.tcpRetries[port]; !retrying {
 			listenFn := p.listenFunc
 			if listenFn == nil {
 				listenFn = net.Listen
@@ -500,18 +538,135 @@ func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) {
 			ln, err := listenFn("tcp", addr)
 			if err != nil {
 				klog.Errorf("failed to listen on TCP port %d (%s): %v", port, addr, err)
+				p.startTCPListenRetryLocked(port)
 				continue
 			}
-			pl := &tcpPortListener{
-				port: port,
-				ln:   ln,
-				done: make(chan struct{}),
-			}
-			pl.backends.Store(&backendsCopy)
-			pl.maxConns.Store(int64(maxConns))
-			p.tcpListeners[port] = pl
-			go p.tcpAcceptLoop(pl)
+			p.installTCPListenerLocked(port, ln, backends)
+			bound = true
 		}
+	}
+	return bound
+}
+
+func (p *Proxy) applyTCPListenerConfigLocked(portListener *tcpPortListener, backends []state.InternalTCPBackend) {
+	backendsCopy := make([]state.InternalTCPBackend, len(backends))
+	copy(backendsCopy, backends)
+
+	maxConnections := p.tcpMaxConnections
+	if maxConnections <= 0 {
+		maxConnections = DefaultTCPMaxConnections
+	}
+	portListener.backends.Store(&backendsCopy)
+	portListener.maxConns.Store(int64(maxConnections))
+}
+
+func (p *Proxy) installTCPListenerLocked(port gatewayv1.PortNumber, listener net.Listener, backends []state.InternalTCPBackend) {
+	portListener := &tcpPortListener{
+		port: port,
+		ln:   listener,
+		done: make(chan struct{}),
+	}
+	p.applyTCPListenerConfigLocked(portListener, backends)
+	p.tcpListeners[port] = portListener
+	go p.tcpAcceptLoop(portListener)
+}
+
+func (p *Proxy) startTCPListenRetryLocked(port gatewayv1.PortNumber) {
+	stopChannel := make(chan struct{})
+	p.tcpRetries[port] = stopChannel
+	go retryPortBind(p, "TCP", port, stopChannel, p.tcpRetries,
+		func() (string, func() (net.Listener, error)) {
+			listenFunction := p.listenFunc
+			if listenFunction == nil {
+				listenFunction = net.Listen
+			}
+			address := net.JoinHostPort(p.tcpBindHost, strconv.Itoa(int(port)))
+			return address, func() (net.Listener, error) { return listenFunction("tcp", address) }
+		},
+		func(listener net.Listener) bool {
+			if p.tcpListeners[port] != nil {
+				return false
+			}
+			for _, entry := range p.listeners {
+				if entry.Protocol == gatewayv1.TCPProtocolType && entry.Port == port {
+					p.installTCPListenerLocked(port, listener, entry.TCPBackends)
+					return true
+				}
+			}
+			return false
+		},
+	)
+}
+
+// retryPortBind retries a failed TCP or UDP listener bind with exponential backoff
+// until it binds, the config no longer needs the port, or the proxy closes.
+//
+// Invariants:
+//   - Only the caller that deletes a port from retries under p.mu closes stopChannel.
+//   - Each attempt binds outside p.mu, then verifies channel identity and installs the
+//     socket using current config and limits read under p.mu.
+//   - The proxy invokes onListenerBound after releasing p.mu to keep lock order fixed.
+func retryPortBind[T io.Closer](
+	p *Proxy,
+	protocol string,
+	port gatewayv1.PortNumber,
+	stopChannel chan struct{},
+	retries map[gatewayv1.PortNumber]chan struct{},
+	prepareLocked func() (string, func() (T, error)),
+	installLocked func(T) bool,
+) {
+	backoff := listenRetryInitialBackoff
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-stopChannel:
+			return
+		case <-timer.C:
+		}
+
+		p.mu.RLock()
+		if p.closed || retries[port] != stopChannel {
+			p.mu.RUnlock()
+			return
+		}
+		address, bind := prepareLocked()
+		p.mu.RUnlock()
+
+		socket, err := bind()
+		if err != nil {
+			p.mu.RLock()
+			stopped := p.closed || retries[port] != stopChannel
+			p.mu.RUnlock()
+			if stopped {
+				return
+			}
+			klog.Errorf("failed to listen on %s port %d (%s): %v", protocol, port, address, err)
+			backoff = min(backoff*2, listenRetryMaxBackoff)
+			timer.Reset(backoff)
+			continue
+		}
+
+		p.mu.Lock()
+		installed := false
+		if !p.closed && retries[port] == stopChannel {
+			installed = installLocked(socket)
+			delete(retries, port)
+		}
+		onListenerBound := p.onListenerBound
+		p.mu.Unlock()
+
+		if !installed {
+			if closeErr := socket.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				klog.V(2).Infof("failed to close unneeded %s listener on port %d: %v", protocol, port, closeErr)
+			}
+			return
+		}
+		if onListenerBound != nil {
+			onListenerBound()
+		}
+		return
 	}
 }
 
