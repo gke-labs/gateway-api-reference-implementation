@@ -73,6 +73,10 @@ type AddressWatcher = controller.AddressWatcher
 // to declare which address types it supports for requested addresses (spec.addresses).
 type AddressTypeProvider = controller.AddressTypeProvider
 
+// AddressRoutabilityProvider is an optional interface an AddressProvider can implement
+// to declare which non-empty address routability values it supports for requested addresses.
+type AddressRoutabilityProvider = controller.AddressRoutabilityProvider
+
 // GatewayStatusHook is an optional hook called by GARI's Gateway reconciler after computing
 // the desired status and before writing it to the API server.
 type GatewayStatusHook = controller.GatewayStatusHook
