@@ -2,7 +2,7 @@ module github.com/gke-labs/gateway-api-reference-implementation
 
 go 1.27.2
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/envoyproxy/go-control-plane/envoy v1.40.0
@@ -14,7 +14,7 @@ require (
 	github.com/quic-go/quic-go v0.66.0
 	go.etcd.io/bbolt v1.5.1
 	golang.org/x/crypto v0.60.0
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	google.golang.org/grpc v1.85.0
