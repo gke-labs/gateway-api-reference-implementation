@@ -121,11 +121,6 @@ func TestClientCertificateValidation_RealSockets(t *testing.T) {
 
 	// 4. Initialize Proxy
 	p := NewProxy()
-	p.UpdateCertificates(map[string]*tls.Certificate{
-		"a.example.com": &serverCert,
-		"b.example.com": &serverCert,
-		"c.example.com": &serverCert,
-	}, &serverCert)
 
 	routeA := state.InternalRoute{
 		Hostnames: testRouteHostnames("a.example.com"),
@@ -171,33 +166,36 @@ func TestClientCertificateValidation_RealSockets(t *testing.T) {
 	// - d.example.com: HTTP listener on port 8000
 	listeners := []state.InternalListener{
 		{
-			Name:     "https-a",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Port:     8443,
-			Hostname: "a.example.com",
-			Routes:   []state.InternalRoute{routeA},
+			Name:         "https-a",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         8443,
+			Hostname:     "a.example.com",
+			Routes:       []state.InternalRoute{routeA},
+			Certificates: []*tls.Certificate{&serverCert},
 			ClientValidation: &state.InternalClientValidation{
 				CACertPEMs: [][]byte{ca1PEM},
 				Mode:       gatewayv1.AllowValidOnly,
 			},
 		},
 		{
-			Name:     "https-b",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Port:     8443,
-			Hostname: "b.example.com",
-			Routes:   []state.InternalRoute{routeB},
+			Name:         "https-b",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         8443,
+			Hostname:     "b.example.com",
+			Routes:       []state.InternalRoute{routeB},
+			Certificates: []*tls.Certificate{&serverCert},
 			ClientValidation: &state.InternalClientValidation{
 				CACertPEMs: [][]byte{ca2PEM},
 				Mode:       gatewayv1.AllowValidOnly,
 			},
 		},
 		{
-			Name:     "https-c-unvalidated",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Port:     8443,
-			Hostname: "c.example.com",
-			Routes:   []state.InternalRoute{routeC},
+			Name:         "https-c-unvalidated",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         8443,
+			Hostname:     "c.example.com",
+			Routes:       []state.InternalRoute{routeC},
+			Certificates: []*tls.Certificate{&serverCert},
 		},
 		{
 			Name:     "http-d",
@@ -373,11 +371,12 @@ func TestClientCertificateValidation_RealSockets(t *testing.T) {
 		// Swap: a.example.com now requires CA2 instead of CA1
 		updatedListeners := []state.InternalListener{
 			{
-				Name:     "https-a",
-				Protocol: gatewayv1.HTTPSProtocolType,
-				Port:     8443,
-				Hostname: "a.example.com",
-				Routes:   []state.InternalRoute{routeA},
+				Name:         "https-a",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         8443,
+				Hostname:     "a.example.com",
+				Routes:       []state.InternalRoute{routeA},
+				Certificates: []*tls.Certificate{&serverCert},
 				ClientValidation: &state.InternalClientValidation{
 					CACertPEMs: [][]byte{ca2PEM},
 					Mode:       gatewayv1.AllowValidOnly,
@@ -433,12 +432,6 @@ func TestClientCertificateValidation_FailClosedInvalidConfiguration(t *testing.T
 	serverCAPool.AppendCertsFromPEM(serverCAPEM)
 
 	p := NewProxy()
-	p.UpdateCertificates(map[string]*tls.Certificate{
-		"empty-cas.example.com":        &serverCert,
-		"unparseable-pem.example.com":  &serverCert,
-		"unsupported-mode.example.com": &serverCert,
-		"sibling.example.com":          &serverCert,
-	}, &serverCert)
 
 	routeFor := func(host string) state.InternalRoute {
 		return state.InternalRoute{
@@ -459,44 +452,48 @@ func TestClientCertificateValidation_FailClosedInvalidConfiguration(t *testing.T
 	// 4. sibling listener without validation
 	listeners := []state.InternalListener{
 		{
-			Name:     "https-empty-cas",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Port:     8443,
-			Hostname: "empty-cas.example.com",
-			Routes:   []state.InternalRoute{routeFor("empty-cas.example.com")},
+			Name:         "https-empty-cas",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         8443,
+			Hostname:     "empty-cas.example.com",
+			Routes:       []state.InternalRoute{routeFor("empty-cas.example.com")},
+			Certificates: []*tls.Certificate{&serverCert},
 			ClientValidation: &state.InternalClientValidation{
 				CACertPEMs: [][]byte{},
 				Mode:       gatewayv1.AllowValidOnly,
 			},
 		},
 		{
-			Name:     "https-unparseable-pem",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Port:     8443,
-			Hostname: "unparseable-pem.example.com",
-			Routes:   []state.InternalRoute{routeFor("unparseable-pem.example.com")},
+			Name:         "https-unparseable-pem",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         8443,
+			Hostname:     "unparseable-pem.example.com",
+			Routes:       []state.InternalRoute{routeFor("unparseable-pem.example.com")},
+			Certificates: []*tls.Certificate{&serverCert},
 			ClientValidation: &state.InternalClientValidation{
 				CACertPEMs: [][]byte{[]byte("not a valid pem block")},
 				Mode:       gatewayv1.AllowValidOnly,
 			},
 		},
 		{
-			Name:     "https-unsupported-mode",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Port:     8443,
-			Hostname: "unsupported-mode.example.com",
-			Routes:   []state.InternalRoute{routeFor("unsupported-mode.example.com")},
+			Name:         "https-unsupported-mode",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         8443,
+			Hostname:     "unsupported-mode.example.com",
+			Routes:       []state.InternalRoute{routeFor("unsupported-mode.example.com")},
+			Certificates: []*tls.Certificate{&serverCert},
 			ClientValidation: &state.InternalClientValidation{
 				CACertPEMs: [][]byte{validCAPEM},
 				Mode:       gatewayv1.FrontendValidationModeType("UnsupportedMode"),
 			},
 		},
 		{
-			Name:     "https-sibling",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Port:     8443,
-			Hostname: "sibling.example.com",
-			Routes:   []state.InternalRoute{routeFor("sibling.example.com")},
+			Name:         "https-sibling",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         8443,
+			Hostname:     "sibling.example.com",
+			Routes:       []state.InternalRoute{routeFor("sibling.example.com")},
+			Certificates: []*tls.Certificate{&serverCert},
 		},
 	}
 
@@ -629,10 +626,6 @@ func TestClientCertificateValidation_AllowInsecureFallback(t *testing.T) {
 	serverCAPool.AppendCertsFromPEM(serverCAPEM)
 
 	p := NewProxy()
-	p.UpdateCertificates(map[string]*tls.Certificate{
-		"fallback.example.com": &serverCert,
-		"valid.example.com":    &serverCert,
-	}, &serverCert)
 
 	routeFallback := state.InternalRoute{
 		Hostnames: testRouteHostnames("fallback.example.com"),
@@ -658,22 +651,24 @@ func TestClientCertificateValidation_AllowInsecureFallback(t *testing.T) {
 	// 2. valid.example.com with AllowValidOnly
 	listeners := []state.InternalListener{
 		{
-			Name:     "https-fallback",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Port:     8443,
-			Hostname: "fallback.example.com",
-			Routes:   []state.InternalRoute{routeFallback},
+			Name:         "https-fallback",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         8443,
+			Hostname:     "fallback.example.com",
+			Routes:       []state.InternalRoute{routeFallback},
+			Certificates: []*tls.Certificate{&serverCert},
 			ClientValidation: &state.InternalClientValidation{
 				CACertPEMs: [][]byte{ca1PEM},
 				Mode:       gatewayv1.AllowInsecureFallback,
 			},
 		},
 		{
-			Name:     "https-valid",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Port:     8443,
-			Hostname: "valid.example.com",
-			Routes:   []state.InternalRoute{routeValid},
+			Name:         "https-valid",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         8443,
+			Hostname:     "valid.example.com",
+			Routes:       []state.InternalRoute{routeValid},
+			Certificates: []*tls.Certificate{&serverCert},
 			ClientValidation: &state.InternalClientValidation{
 				CACertPEMs: [][]byte{ca1PEM},
 				Mode:       gatewayv1.AllowValidOnly,
@@ -823,9 +818,6 @@ func TestTLSSessionResumption_ValidatedListener(t *testing.T) {
 	}
 
 	p := NewProxy()
-	p.UpdateCertificates(map[string]*tls.Certificate{
-		"validated.example.com": &serverCert,
-	}, &serverCert)
 
 	route := state.InternalRoute{
 		Hostnames: testRouteHostnames("validated.example.com"),
@@ -846,10 +838,11 @@ func TestTLSSessionResumption_ValidatedListener(t *testing.T) {
 	}
 
 	listenerCA1 := state.InternalListener{
-		Name:     "validated-listener",
-		Protocol: gatewayv1.HTTPSProtocolType,
-		Port:     8443,
-		Hostname: "validated.example.com",
+		Name:         "validated-listener",
+		Protocol:     gatewayv1.HTTPSProtocolType,
+		Port:         8443,
+		Hostname:     "validated.example.com",
+		Certificates: []*tls.Certificate{&serverCert},
 		ClientValidation: &state.InternalClientValidation{
 			CACertPEMs: [][]byte{clientCA1PEM},
 			Mode:       gatewayv1.AllowValidOnly,
@@ -934,10 +927,11 @@ func TestTLSSessionResumption_ValidatedListener(t *testing.T) {
 
 	// Step 3: Update config: Swap CA to CA2
 	listenerCA2 := state.InternalListener{
-		Name:     "validated-listener",
-		Protocol: gatewayv1.HTTPSProtocolType,
-		Port:     8443,
-		Hostname: "validated.example.com",
+		Name:         "validated-listener",
+		Protocol:     gatewayv1.HTTPSProtocolType,
+		Port:         8443,
+		Hostname:     "validated.example.com",
+		Certificates: []*tls.Certificate{&serverCert},
 		ClientValidation: &state.InternalClientValidation{
 			CACertPEMs: [][]byte{clientCA2PEM},
 			Mode:       gatewayv1.AllowValidOnly,

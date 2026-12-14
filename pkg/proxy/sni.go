@@ -310,7 +310,7 @@ func (l *sniListener) terminateTLSToBackend(clientConn net.Conn, selected state.
 	default:
 	}
 
-	if len(selected.Certificates) == 0 && !l.p.HasCertificate(sniHostname) {
+	if len(selected.Certificates) == 0 {
 		klog.Errorf("no certificate found for SNI %q", sniHostname)
 		closeConn(clientConn)
 		return

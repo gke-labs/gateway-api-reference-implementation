@@ -3120,10 +3120,10 @@ func TestGatewayReconciler_CertificateSource_Served(t *testing.T) {
 	if !ok || dpCfg == nil {
 		t.Fatalf("expected DataplaneConfig for gateway")
 	}
-	certID, ok := dpCfg.HostCertificates["example.com"]
-	if !ok || certID == "" {
-		t.Fatalf("expected HostCertificates[example.com] to be set, got %v", dpCfg.HostCertificates)
+	if len(dpCfg.Listeners) == 0 || len(dpCfg.Listeners[0].CertificateIDs) == 0 {
+		t.Fatalf("expected listener CertificateIDs to be set, got %+v", dpCfg.Listeners)
 	}
+	certID := dpCfg.Listeners[0].CertificateIDs[0]
 	if _, ok := dpCfg.Certificates[certID]; !ok {
 		t.Fatalf("expected Certificates[%s] to be populated", certID)
 	}
@@ -3514,10 +3514,12 @@ func TestGatewayReconciler_CertificateSource_CertificateRefsTogetherWithOption(t
 	if dpCfg == nil {
 		t.Fatalf("expected DataplaneConfig")
 	}
-	certID := dpCfg.HostCertificates["example.com"]
-	data := dpCfg.Certificates[certID]
-	if !strings.Contains(string(data.Certificate[0]), "") {
-		_ = data
+	if len(dpCfg.Listeners) == 0 || len(dpCfg.Listeners[0].CertificateIDs) == 0 {
+		t.Fatalf("expected listener CertificateIDs to be set")
+	}
+	certID := dpCfg.Listeners[0].CertificateIDs[0]
+	if _, ok := dpCfg.Certificates[certID]; !ok {
+		t.Fatalf("expected Certificates[%s] to be populated", certID)
 	}
 }
 
@@ -3957,13 +3959,10 @@ func TestSecretsCertificateSource_SecretRotation(t *testing.T) {
 	outputs1 := st.Recompute()
 
 	dpCfg1 := outputs1.DataplaneConfigs[types.NamespacedName{Namespace: "default", Name: "test-gw"}]
-	if dpCfg1 == nil || len(dpCfg1.Certificates) == 0 {
-		t.Fatalf("expected initial DataplaneConfig with certificates")
+	if dpCfg1 == nil || len(dpCfg1.Certificates) == 0 || len(dpCfg1.Listeners) == 0 || len(dpCfg1.Listeners[0].CertificateIDs) == 0 {
+		t.Fatalf("expected initial DataplaneConfig with listener certificates")
 	}
-	defaultCertID1 := dpCfg1.DefaultCertID
-	if defaultCertID1 == "" {
-		t.Fatalf("expected DefaultCertID to be set initially")
-	}
+	certID1 := dpCfg1.Listeners[0].CertificateIDs[0]
 
 	// Rotate the secret with a new keypair
 	cert2PEM, key2PEM := generateTestCertPEM(t)
@@ -3978,16 +3977,13 @@ func TestSecretsCertificateSource_SecretRotation(t *testing.T) {
 	outputs2 := st.Recompute()
 
 	dpCfg2 := outputs2.DataplaneConfigs[types.NamespacedName{Namespace: "default", Name: "test-gw"}]
-	if dpCfg2 == nil || len(dpCfg2.Certificates) == 0 {
-		t.Fatalf("expected updated DataplaneConfig with certificates")
+	if dpCfg2 == nil || len(dpCfg2.Certificates) == 0 || len(dpCfg2.Listeners) == 0 || len(dpCfg2.Listeners[0].CertificateIDs) == 0 {
+		t.Fatalf("expected updated DataplaneConfig with listener certificates")
 	}
-	defaultCertID2 := dpCfg2.DefaultCertID
-	if defaultCertID2 == "" {
-		t.Fatalf("expected DefaultCertID to be set after rotation")
-	}
+	certID2 := dpCfg2.Listeners[0].CertificateIDs[0]
 
-	certData1 := dpCfg1.Certificates[defaultCertID1]
-	certData2 := dpCfg2.Certificates[defaultCertID2]
+	certData1 := dpCfg1.Certificates[certID1]
+	certData2 := dpCfg2.Certificates[certID2]
 	if bytes.Equal(certData1.Certificate[0], certData2.Certificate[0]) {
 		t.Errorf("expected rotated certificate in data plane, but certificate bytes did not change")
 	}

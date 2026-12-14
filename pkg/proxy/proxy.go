@@ -90,8 +90,6 @@ type Proxy struct {
 	routes       []state.InternalRoute
 	listeners    []state.InternalListener
 	tlsListeners []state.InternalListener
-	certificates map[string]*tls.Certificate
-	defaultCert  *tls.Certificate
 
 	sniConfig              atomic.Pointer[sniConfig]
 	clientValidationConfig atomic.Pointer[clientValidationConfig]
@@ -163,7 +161,6 @@ func NewProxy() *Proxy {
 	p := &Proxy{
 		routes:             []state.InternalRoute{},
 		listeners:          []state.InternalListener{},
-		certificates:       make(map[string]*tls.Certificate),
 		tcpListeners:       make(map[gatewayv1.PortNumber]*tcpPortListener),
 		tcpIdleTimeout:     DefaultTCPIdleTimeout,
 		tcpMaxConnections:  DefaultTCPMaxConnections,
@@ -189,12 +186,6 @@ func NewProxy() *Proxy {
 	emptyChallenges := make(map[challengeKey]string)
 	p.challenges.Store(&emptyChallenges)
 	return p
-}
-
-func (p *Proxy) SetDefaultCertificate(cert *tls.Certificate) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.defaultCert = cert
 }
 
 func (p *Proxy) SetTCPBindHost(host string) {
@@ -798,15 +789,6 @@ func (p *Proxy) TLSConfig() *tls.Config {
 	return p.baseTLSConfig.Clone()
 }
 
-func (p *Proxy) UpdateCertificates(certs map[string]*tls.Certificate, defaultCert *tls.Certificate) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.certificates = certs
-	if defaultCert != nil {
-		p.defaultCert = defaultCert
-	}
-}
-
 // UpdateChallenges updates the pending ACME HTTP-01 challenges served directly from memory.
 func (p *Proxy) UpdateChallenges(challenges []state.HTTP01Challenge) {
 	challengeMap := make(map[challengeKey]string, len(challenges))
@@ -959,38 +941,9 @@ func selectMatchedListenersCertificate(matched []state.InternalListener, matchTy
 	return nil, fmt.Errorf("no supported certificate found on listener %s for server name %q", matched[0].Name, sni)
 }
 
-func (p *Proxy) getLegacyCertificateLocked(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	if hello != nil && hello.ServerName != "" {
-		sni := strings.ToLower(hello.ServerName)
-		if cert, ok := p.certificates[sni]; ok {
-			return cert, nil
-		}
-		parts := strings.Split(sni, ".")
-		if len(parts) > 1 {
-			wildcard := "*." + strings.Join(parts[1:], ".")
-			if cert, ok := p.certificates[wildcard]; ok {
-				return cert, nil
-			}
-		}
-	}
-
-	if p.defaultCert != nil {
-		return p.defaultCert, nil
-	}
-
-	if hello != nil && hello.ServerName != "" {
-		return nil, fmt.Errorf("no certificate found for server name %s", hello.ServerName)
-	}
-	return nil, fmt.Errorf("no default certificate available")
-}
-
 func (p *Proxy) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-
-	if len(p.listeners) == 0 {
-		return p.getLegacyCertificateLocked(hello)
-	}
 
 	sni := ""
 	if hello != nil {
@@ -1007,35 +960,7 @@ func (p *Proxy) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, er
 		return nil, fmt.Errorf("no TLS listener matched port %d and server name %q", localPort, sni)
 	}
 
-	for _, listener := range matched {
-		if len(listener.Certificates) > 0 {
-			return selectMatchedListenersCertificate(matched, matchType, hello)
-		}
-	}
-
-	return p.getLegacyCertificateLocked(hello)
-}
-
-// HasCertificate reports whether a certificate exists in the proxy for the given SNI (exact or wildcard).
-func (p *Proxy) HasCertificate(sni string) bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-
-	if sni == "" {
-		return false
-	}
-	s := strings.ToLower(sni)
-	if _, ok := p.certificates[s]; ok {
-		return true
-	}
-	parts := strings.Split(s, ".")
-	if len(parts) > 1 {
-		wildcard := "*." + strings.Join(parts[1:], ".")
-		if _, ok := p.certificates[wildcard]; ok {
-			return true
-		}
-	}
-	return false
+	return selectMatchedListenersCertificate(matched, matchType, hello)
 }
 
 func splitHostPort(hostPort string, defaultPort int32) (string, int32, bool) {

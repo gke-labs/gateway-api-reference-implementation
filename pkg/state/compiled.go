@@ -846,10 +846,6 @@ type Outputs struct {
 	ProxyListeners []InternalListener
 	// ProxyRoutes holds internal HTTP routes configured for the data-plane proxy engine.
 	ProxyRoutes []InternalRoute
-	// CertificatesMap indexes TLS certificates by hostname for SNI matching in the proxy.
-	CertificatesMap map[string]*tls.Certificate
-	// DefaultCert is the fallback TLS certificate used when no hostname matches.
-	DefaultCert *tls.Certificate
 
 	// ResolvedGateways holds deep copies of Gateways reflecting status updates.
 	ResolvedGateways []*gatewayv1.Gateway
@@ -2870,125 +2866,6 @@ func bindUDPRouteParentRef(
 	)
 }
 
-// ExtractCertificates extracts TLS certificates once per effective listener across all compiled gateways.
-func ExtractCertificates(gateways []*CompiledGateway) (map[string]*tls.Certificate, *tls.Certificate) {
-	certsMap := make(map[string]*tls.Certificate)
-	listenerHosts := make(map[string]*EffectiveListener)
-	var defaultCert *tls.Certificate
-
-	type listenerCert struct {
-		el           *EffectiveListener
-		listenerHost string
-		cert         *tls.Certificate
-	}
-	var validCerts []listenerCert
-
-	for _, cg := range gateways {
-		if cg == nil {
-			continue
-		}
-		for _, el := range cg.EffectiveListeners {
-			if !el.IsAccepted() || !el.IsProgrammed() {
-				continue
-			}
-			if (el.Protocol != gatewayv1.HTTPSProtocolType && el.Protocol != gatewayv1.TLSProtocolType) || el.TLS == nil {
-				continue
-			}
-			if el.Protocol == gatewayv1.TLSProtocolType && (el.TLS.Mode != nil && *el.TLS.Mode == gatewayv1.TLSModePassthrough) {
-				continue
-			}
-
-			var listenerHost string
-			if el.Hostname != nil && string(*el.Hostname) != "" {
-				listenerHost = strings.ToLower(string(*el.Hostname))
-			}
-
-			for _, cert := range el.ListenerInfo.Certificates {
-				if cert == nil || len(cert.Certificate) == 0 {
-					continue
-				}
-				certCopy := new(tls.Certificate)
-				*certCopy = *cert
-				leaf := certCopy.Leaf
-				if leaf == nil {
-					var err error
-					leaf, err = x509.ParseCertificate(certCopy.Certificate[0])
-					if err != nil {
-						continue
-					}
-					certCopy.Leaf = leaf
-				}
-
-				if el.Owner.Kind == "Gateway" && (listenerHost == "" || defaultCert == nil) {
-					defaultCert = certCopy
-				}
-
-				validCerts = append(validCerts, listenerCert{
-					el:           el,
-					listenerHost: listenerHost,
-					cert:         certCopy,
-				})
-			}
-		}
-	}
-
-	// Pass 1: key every listener by its own hostname.
-	for _, lc := range validCerts {
-		if lc.listenerHost == "" {
-			continue
-		}
-		if prevListener, exists := listenerHosts[lc.listenerHost]; exists {
-			if prevListener != lc.el {
-				klog.V(2).Infof("listener %s certificate for hostname %q would overwrite existing certificate from listener %s, skipping", lc.el.Name, lc.listenerHost, prevListener.Name)
-			}
-			continue
-		}
-		listenerHosts[lc.listenerHost] = lc.el
-		certsMap[lc.listenerHost] = lc.cert
-	}
-
-	// Pass 2: add SAN-derived keys only where no listener hostname already owns the name.
-	for _, lc := range validCerts {
-		leaf := lc.cert.Leaf
-		if leaf == nil {
-			continue
-		}
-		var sans []string
-		if leaf.Subject.CommonName != "" {
-			sans = append(sans, leaf.Subject.CommonName)
-		}
-		sans = append(sans, leaf.DNSNames...)
-		for _, san := range sans {
-			cleanSAN := strings.ToLower(san)
-			if !sanFallsWithinListener(cleanSAN, lc.listenerHost) {
-				continue
-			}
-			if _, exists := listenerHosts[cleanSAN]; exists {
-				continue
-			}
-			if _, exists := certsMap[cleanSAN]; exists {
-				continue
-			}
-			certsMap[cleanSAN] = lc.cert
-		}
-	}
-
-	return certsMap, defaultCert
-}
-
-func sanFallsWithinListener(san, listenerHost string) bool {
-	if listenerHost == "" || listenerHost == "*" {
-		return true
-	}
-	if san == listenerHost {
-		return true
-	}
-	if strings.HasPrefix(listenerHost, "*.") && MatchesWildcard(listenerHost, san) {
-		return true
-	}
-	return false
-}
-
 // BuildProxyConfig constructs the proxy listeners and routes from compiled gateways.
 func BuildProxyConfig(gateways []*CompiledGateway) ([]InternalListener, []InternalRoute) {
 	var proxyListeners []InternalListener
@@ -3164,14 +3041,11 @@ func ComputeOutputs(inputs ModelInputs) *Outputs {
 		}
 	}
 
-	// 6. Proxy Config & Certs
+	// 6. Proxy Config
 	proxyListeners, proxyRoutes := BuildProxyConfig(compiled.GatewaysList())
-	certsMap, defaultCert := ExtractCertificates(compiled.GatewaysList())
 
 	outputs.ProxyListeners = proxyListeners
 	outputs.ProxyRoutes = proxyRoutes
-	outputs.CertificatesMap = certsMap
-	outputs.DefaultCert = defaultCert
 	outputs.ResolvedGateways = compiled.ResolvedGateways()
 	outputs.CompiledGateways = compiled.Gateways
 

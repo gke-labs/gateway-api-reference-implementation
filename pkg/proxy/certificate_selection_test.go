@@ -86,8 +86,7 @@ func TestGetCertificate_SameHostnameDifferentPorts(t *testing.T) {
 	addr1, port1 := startTLSListenerOnPort(t, p)
 	addr2, port2 := startTLSListenerOnPort(t, p)
 
-	// Apply through DataplaneConfig serialization/deserialization to exercise the full pipeline,
-	// including the colliding flat HostCertificates map.
+	// Apply through DataplaneConfig serialization/deserialization to exercise the full pipeline.
 	listeners := []state.InternalListener{
 		{
 			Name:         "https-port1",
@@ -104,15 +103,10 @@ func TestGetCertificate_SameHostnameDifferentPorts(t *testing.T) {
 			Certificates: []*tls.Certificate{&cert2},
 		},
 	}
-	flatCerts := map[string]*tls.Certificate{
-		"shared.example.com": &cert1,
-	}
 	dpCfg, err := state.BuildDataplaneConfig(
 		types.NamespacedName{Namespace: "default", Name: "gw"},
 		listeners,
 		nil,
-		flatCerts,
-		&cert1,
 		nil,
 	)
 	if err != nil {
@@ -305,13 +299,41 @@ func TestGetCertificate_MultipleCertsAndCatchAllFallback(t *testing.T) {
 func TestGetCertificate_NoMatchingListenerFailsHandshake(t *testing.T) {
 	_, certA := generateTestCAAndCert(t, []string{"a.example.com"}, nil)
 	_, certB := generateTestCAAndCert(t, []string{"b.example.com"}, nil)
-	_, defaultCert := generateTestCAAndCert(t, []string{"default.example.com"}, nil)
 
-	t.Run("unmatched SNI fails instead of serving global default cert", func(t *testing.T) {
+	t.Run("no listeners configured fails handshake", func(t *testing.T) {
+		p := NewProxy()
+		addr, _ := startTLSListenerOnPort(t, p)
+
+		if _, err := dialAndGetLeafDER(t, addr, "a.example.com"); err == nil {
+			t.Errorf("expected TLS handshake to fail when no listeners are configured")
+		}
+		if _, err := dialAndGetLeafDER(t, addr, ""); err == nil {
+			t.Errorf("expected TLS handshake to fail for empty SNI when no listeners are configured")
+		}
+	})
+
+	t.Run("matched listener without certificates fails handshake", func(t *testing.T) {
 		p := NewProxy()
 		addr, port := startTLSListenerOnPort(t, p)
 
-		p.UpdateCertificates(map[string]*tls.Certificate{"a.example.com": &certA}, &defaultCert)
+		p.UpdateConfig([]state.InternalListener{
+			{
+				Name:     "https-empty-certs",
+				Protocol: gatewayv1.HTTPSProtocolType,
+				Port:     port,
+				Hostname: "a.example.com",
+			},
+		}, nil)
+
+		if _, err := dialAndGetLeafDER(t, addr, "a.example.com"); err == nil {
+			t.Errorf("expected TLS handshake to fail when matched listener has no certificates")
+		}
+	})
+
+	t.Run("unmatched SNI fails handshake", func(t *testing.T) {
+		p := NewProxy()
+		addr, port := startTLSListenerOnPort(t, p)
+
 		p.UpdateConfig([]state.InternalListener{
 			{
 				Name:         "https-a",
@@ -335,10 +357,6 @@ func TestGetCertificate_NoMatchingListenerFailsHandshake(t *testing.T) {
 		addr1, port1 := startTLSListenerOnPort(t, p)
 		addr2, port2 := startTLSListenerOnPort(t, p)
 
-		p.UpdateCertificates(map[string]*tls.Certificate{
-			"a.example.com": &certA,
-			"b.example.com": &certB,
-		}, &defaultCert)
 		p.UpdateConfig([]state.InternalListener{
 			{
 				Name:         "https-a",
@@ -368,7 +386,6 @@ func TestGetCertificate_NoMatchingListenerFailsHandshake(t *testing.T) {
 		p := NewProxy()
 		addr, port := startTLSListenerOnPort(t, p)
 
-		p.UpdateCertificates(map[string]*tls.Certificate{"a.example.com": &certA}, &defaultCert)
 		p.UpdateConfig([]state.InternalListener{
 			{
 				Name:     "http-only",
@@ -721,7 +738,7 @@ func TestSNIListener_TLSTerminateUsesListenerCertificates(t *testing.T) {
 	}()
 	port := gatewayv1.PortNumber(rawLis.Addr().(*net.TCPAddr).Port)
 
-	// Populate only per-listener Certificates (no flat UpdateCertificates call).
+	// Populate per-listener Certificates on the TLS-terminating listener.
 	p.UpdateConfig([]state.InternalListener{
 		{
 			Name:         "tls-terminate",

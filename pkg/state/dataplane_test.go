@@ -127,13 +127,6 @@ func TestDataplaneConfig_Roundtrip(t *testing.T) {
 	ecdsaCert := generateTestTLSCert(t, false, "api.example.com", []string{"api.example.com"})
 	clientCert := generateTestTLSCert(t, false, "client.example.com", []string{"client.example.com"})
 
-	certsMap := map[string]*tls.Certificate{
-		"example.com":     rsaCert,
-		"www.example.com": rsaCert,
-		"api.example.com": ecdsaCert,
-	}
-	defaultCert := rsaCert
-
 	passthroughMode := gatewayv1.TLSModePassthrough
 	listeners := []InternalListener{
 		{
@@ -142,6 +135,30 @@ func TestDataplaneConfig_Roundtrip(t *testing.T) {
 			Port:        80,
 			Hostname:    "example.com",
 			GatewayName: gwKey,
+		},
+		{
+			Name:         "https-example",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         443,
+			Hostname:     "example.com",
+			GatewayName:  gwKey,
+			Certificates: []*tls.Certificate{rsaCert},
+		},
+		{
+			Name:         "https-www",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         443,
+			Hostname:     "www.example.com",
+			GatewayName:  gwKey,
+			Certificates: []*tls.Certificate{rsaCert},
+		},
+		{
+			Name:         "https-api",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         443,
+			Hostname:     "api.example.com",
+			GatewayName:  gwKey,
+			Certificates: []*tls.Certificate{ecdsaCert},
 		},
 		{
 			Name:        "tls-pt",
@@ -208,7 +225,7 @@ func TestDataplaneConfig_Roundtrip(t *testing.T) {
 		},
 	}
 
-	cfg, err := BuildDataplaneConfig(gwKey, listeners, routes, certsMap, defaultCert, clientCert)
+	cfg, err := BuildDataplaneConfig(gwKey, listeners, routes, clientCert)
 	if err != nil {
 		t.Fatalf("BuildDataplaneConfig failed: %v", err)
 	}
@@ -217,14 +234,11 @@ func TestDataplaneConfig_Roundtrip(t *testing.T) {
 	if len(cfg.Certificates) != 3 {
 		t.Fatalf("expected 3 unique certificates in cfg, got %d", len(cfg.Certificates))
 	}
-	// example.com and www.example.com should point to the same certID
-	if cfg.HostCertificates["example.com"] != cfg.HostCertificates["www.example.com"] {
-		t.Errorf("expected example.com and www.example.com to share certID, got %s and %s",
-			cfg.HostCertificates["example.com"], cfg.HostCertificates["www.example.com"])
-	}
-	// defaultCertID should match example.com's certID
-	if cfg.DefaultCertID != cfg.HostCertificates["example.com"] {
-		t.Errorf("expected DefaultCertID to match example.com certID")
+	// example.com and www.example.com listeners should point to the same certID
+	if len(cfg.Listeners[1].CertificateIDs) != 1 || len(cfg.Listeners[2].CertificateIDs) != 1 ||
+		cfg.Listeners[1].CertificateIDs[0] != cfg.Listeners[2].CertificateIDs[0] {
+		t.Errorf("expected example.com and www.example.com to share certID, got %v and %v",
+			cfg.Listeners[1].CertificateIDs, cfg.Listeners[2].CertificateIDs)
 	}
 	// backendClientCertID should be non-empty and content-addressed by sha256
 	expectedClientCertID := hex.EncodeToString(func() []byte {
@@ -305,28 +319,31 @@ func TestDataplaneConfig_Roundtrip(t *testing.T) {
 		t.Errorf("unexpected UDPBackend[1]: %+v", udpListener.UDPBackends[1])
 	}
 
-	// Extract certificates
-	restoredCerts, restoredDefaultCert, err := restored.ExtractCertificates()
-	if err != nil {
-		t.Fatalf("ExtractCertificates failed: %v", err)
+	// Extract parsed certificates and apply to updater
+	updater := &mockProxyUpdater{}
+	if err := ApplyDataplaneConfig(updater, data); err != nil {
+		t.Fatalf("ApplyDataplaneConfig failed: %v", err)
 	}
 
-	if restoredDefaultCert == nil {
-		t.Fatalf("expected non-nil defaultCert")
+	listenerCerts := make(map[string]*tls.Certificate)
+	for _, listener := range updater.listeners {
+		if len(listener.Certificates) > 0 {
+			listenerCerts[listener.Hostname] = listener.Certificates[0]
+		}
 	}
-	if restoredCerts["example.com"] != restoredDefaultCert {
-		t.Errorf("expected restored defaultCert and example.com to have pointer equality")
+	if listenerCerts["example.com"] == nil || listenerCerts["www.example.com"] == nil || listenerCerts["api.example.com"] == nil {
+		t.Fatalf("expected restored certificates on HTTPS listeners, got %v", listenerCerts)
 	}
-	if restoredCerts["example.com"] != restoredCerts["www.example.com"] {
+	if listenerCerts["example.com"] != listenerCerts["www.example.com"] {
 		t.Errorf("expected example.com and www.example.com to have pointer equality")
 	}
-	if restoredCerts["api.example.com"] == restoredCerts["example.com"] {
+	if listenerCerts["api.example.com"] == listenerCerts["example.com"] {
 		t.Errorf("expected api.example.com to have distinct cert pointer")
 	}
 
 	// Verify restored certs can perform TLS handshakes
-	testTLSHandshake(t, restoredCerts["example.com"], "example.com")
-	testTLSHandshake(t, restoredCerts["api.example.com"], "api.example.com")
+	testTLSHandshake(t, listenerCerts["example.com"], "example.com")
+	testTLSHandshake(t, listenerCerts["api.example.com"], "api.example.com")
 
 	// Verify restored backend client certificate
 	if restored.BackendClientCertID != expectedClientCertID {
@@ -519,11 +536,8 @@ func TestBuildGatewayDataplaneConfig_Scoping(t *testing.T) {
 	}
 
 	// Verify cfgA only contains certificate for gw-a, NOT gw-b
-	if _, ok := cfgA.HostCertificates["gw-a.example.com"]; !ok {
-		t.Errorf("expected gw-a.example.com in HostCertificates")
-	}
-	if _, ok := cfgA.HostCertificates["gw-b.example.com"]; ok {
-		t.Errorf("did NOT expect gw-b.example.com in HostCertificates of gw-a!")
+	if len(cfgA.Listeners) != 1 || cfgA.Listeners[0].Hostname != "gw-a.example.com" || len(cfgA.Listeners[0].CertificateIDs) != 1 {
+		t.Errorf("expected single listener for gw-a.example.com with 1 certID, got %+v", cfgA.Listeners)
 	}
 	if len(cfgA.Certificates) != 1 {
 		t.Errorf("expected exactly 1 certificate in cfgA, got %d", len(cfgA.Certificates))
@@ -579,22 +593,24 @@ func TestInProcessDataplanePublisher_MultipleGatewaysClientCertIsolation(t *test
 
 	listenersA := []InternalListener{
 		{
-			Name:        "https-a",
-			Port:        443,
-			Protocol:    gatewayv1.HTTPSProtocolType,
-			Hostname:    "a.example.com",
-			GatewayName: types.NamespacedName{Namespace: "default", Name: "gw-a"},
-			Routes:      []InternalRoute{routeA},
+			Name:         "https-a",
+			Port:         443,
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Hostname:     "a.example.com",
+			GatewayName:  types.NamespacedName{Namespace: "default", Name: "gw-a"},
+			Routes:       []InternalRoute{routeA},
+			Certificates: []*tls.Certificate{serverCertA},
 		},
 	}
 	listenersB := []InternalListener{
 		{
-			Name:        "https-b",
-			Port:        443,
-			Protocol:    gatewayv1.HTTPSProtocolType,
-			Hostname:    "b.example.com",
-			GatewayName: types.NamespacedName{Namespace: "default", Name: "gw-b"},
-			Routes:      []InternalRoute{routeB},
+			Name:         "https-b",
+			Port:         443,
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Hostname:     "b.example.com",
+			GatewayName:  types.NamespacedName{Namespace: "default", Name: "gw-b"},
+			Routes:       []InternalRoute{routeB},
+			Certificates: []*tls.Certificate{serverCertB},
 		},
 	}
 
@@ -602,8 +618,7 @@ func TestInProcessDataplanePublisher_MultipleGatewaysClientCertIsolation(t *test
 	cfgA, err := BuildDataplaneConfig(
 		types.NamespacedName{Namespace: "default", Name: "gw-a"},
 		listenersA, []InternalRoute{routeA},
-		map[string]*tls.Certificate{"a.example.com": serverCertA},
-		serverCertA, clientCert,
+		clientCert,
 	)
 	if err != nil {
 		t.Fatalf("BuildDataplaneConfig gw-a failed: %v", err)
@@ -613,8 +628,7 @@ func TestInProcessDataplanePublisher_MultipleGatewaysClientCertIsolation(t *test
 	cfgB, err := BuildDataplaneConfig(
 		types.NamespacedName{Namespace: "default", Name: "gw-b"},
 		listenersB, []InternalRoute{routeB},
-		map[string]*tls.Certificate{"b.example.com": serverCertB},
-		serverCertB, nil,
+		nil,
 	)
 	if err != nil {
 		t.Fatalf("BuildDataplaneConfig gw-b failed: %v", err)
@@ -702,7 +716,7 @@ func TestDataplaneConfig_Roundtrip_ClientValidation(t *testing.T) {
 		},
 	}
 
-	cfg, err := BuildDataplaneConfig(gwKey, listeners, nil, nil, nil, nil)
+	cfg, err := BuildDataplaneConfig(gwKey, listeners, nil, nil)
 	if err != nil {
 		t.Fatalf("BuildDataplaneConfig failed: %v", err)
 	}
@@ -849,13 +863,13 @@ func TestInProcessDataplanePublisher_ConflictingHostnameCertificates(t *testing.
 	}
 
 	// gw-a-older (winner) carries the certificate for shared.example.com
-	if _, ok := cfgA.HostCertificates["shared.example.com"]; !ok {
-		t.Errorf("gw-a-older expected HostCertificates for shared.example.com")
+	if len(cfgA.Listeners) != 1 || cfgA.Listeners[0].Hostname != "shared.example.com" || len(cfgA.Listeners[0].CertificateIDs) != 1 {
+		t.Errorf("gw-a-older expected listener for shared.example.com with 1 certificate ID, got %+v", cfgA.Listeners)
 	}
 
 	// gw-b-newer (loser, Programmed=False) must NOT carry certificate for shared.example.com
-	if _, ok := cfgB.HostCertificates["shared.example.com"]; ok {
-		t.Errorf("gw-b-newer should NOT carry HostCertificates for shared.example.com when excluded")
+	if len(cfgB.Listeners) != 0 || len(cfgB.Certificates) != 0 {
+		t.Errorf("gw-b-newer should NOT carry listeners or certificates when excluded, got listeners=%+v certs=%d", cfgB.Listeners, len(cfgB.Certificates))
 	}
 
 	// Publish both configs to InProcessDataplanePublisher
@@ -869,10 +883,10 @@ func TestInProcessDataplanePublisher_ConflictingHostnameCertificates(t *testing.
 	}
 
 	// updater must only carry the winner's cert for shared.example.com
-	appliedCert := updater.certs["shared.example.com"]
-	if appliedCert == nil {
-		t.Fatalf("expected cert for shared.example.com in updater, got nil")
+	if len(updater.listeners) != 1 || len(updater.listeners[0].Certificates) != 1 {
+		t.Fatalf("expected 1 listener with 1 cert in updater, got %+v", updater.listeners)
 	}
+	appliedCert := updater.listeners[0].Certificates[0]
 	expectedCert, err := tls.X509KeyPair(certPEM_A, keyPEM_A)
 	if err != nil {
 		t.Fatalf("failed to parse expected cert A: %v", err)
@@ -1778,7 +1792,7 @@ func TestBuildAndApplyDataplaneConfig_ListenerCertificates(t *testing.T) {
 		el2.ToInternalListener(),
 	}
 
-	cfg, err := BuildDataplaneConfig(gwKey, listeners, nil, nil, nil, nil)
+	cfg, err := BuildDataplaneConfig(gwKey, listeners, nil, nil)
 	if err != nil {
 		t.Fatalf("BuildDataplaneConfig failed: %v", err)
 	}

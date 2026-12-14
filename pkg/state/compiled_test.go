@@ -564,7 +564,7 @@ func TestCompileModel_RouteBinding(t *testing.T) {
 	}
 }
 
-func TestExtractCertificates(t *testing.T) {
+func TestBuildProxyConfig_ListenerCertificates(t *testing.T) {
 	certPEM1, keyPEM1 := generateTestCertPEM(t, "example.com")
 	certPEM2, keyPEM2 := generateTestCertPEM(t, "app.example.com")
 
@@ -678,23 +678,24 @@ func TestExtractCertificates(t *testing.T) {
 		RefValidator: st,
 	})
 
-	certsMap, defaultCert := ExtractCertificates(compiled.GatewaysList())
+	proxyListeners, _ := BuildProxyConfig(compiled.GatewaysList())
+	certsByHost := make(map[string][]*tls.Certificate)
+	for _, listener := range proxyListeners {
+		certsByHost[listener.Hostname] = listener.Certificates
+	}
 
-	if certsMap["example.com"] == nil {
-		t.Errorf("expected certificate for example.com")
+	if len(certsByHost["example.com"]) == 0 {
+		t.Errorf("expected certificate for example.com listener")
 	}
-	if certsMap["app.example.com"] == nil {
-		t.Errorf("expected certificate for app.example.com")
+	if len(certsByHost["app.example.com"]) == 0 {
+		t.Errorf("expected certificate for app.example.com listener")
 	}
-	if certsMap["cross.example.com"] == nil {
-		t.Errorf("expected certificate for cross.example.com permitted by ReferenceGrant")
-	}
-	if defaultCert == nil {
-		t.Errorf("expected defaultCert to be set")
+	if len(certsByHost["cross.example.com"]) == 0 {
+		t.Errorf("expected certificate for cross.example.com listener permitted by ReferenceGrant")
 	}
 }
 
-func TestExtractCertificates_ListenerSetSANConflict(t *testing.T) {
+func TestBuildGatewayDataplaneConfig_ListenerCertificateIsolation(t *testing.T) {
 	tests := []struct {
 		name       string
 		lsCertSANs []string
@@ -808,91 +809,17 @@ func TestExtractCertificates_ListenerSetSANConflict(t *testing.T) {
 				t.Fatalf("BuildGatewayDataplaneConfig failed: %v", err)
 			}
 
-			if got := dpCfg.HostCertificates["a.example.com"]; got != expectedGwCertID {
-				t.Errorf("HostCertificates[a.example.com] = %q, want Gateway cert ID %q", got, expectedGwCertID)
+			listenerCertIDs := make(map[string][]string)
+			for _, listener := range dpCfg.Listeners {
+				listenerCertIDs[listener.Hostname] = listener.CertificateIDs
 			}
-			if _, ok := dpCfg.HostCertificates["*.example.com"]; ok {
-				t.Errorf("did not expect *.example.com in HostCertificates from ListenerSet serving b.example.com")
+			if got := listenerCertIDs["a.example.com"]; len(got) != 1 || got[0] != expectedGwCertID {
+				t.Errorf("listener a.example.com CertificateIDs = %v, want [%q]", got, expectedGwCertID)
+			}
+			if got := listenerCertIDs["b.example.com"]; len(got) != 1 || got[0] != lsCertID {
+				t.Errorf("listener b.example.com CertificateIDs = %v, want [%q]", got, lsCertID)
 			}
 		})
-	}
-}
-
-func TestExtractCertificates_ExplicitHostnameBeatsSANFromOtherListener(t *testing.T) {
-	certPEMCatchAll, keyPEMCatchAll := generateTestCertPEM(t, "catchall.example.com", "b.example.com")
-	certPEMB, keyPEMB := generateTestCertPEM(t, "b.example.com")
-
-	tlsCertB, err := tls.X509KeyPair(certPEMB, keyPEMB)
-	if err != nil {
-		t.Fatalf("failed to parse cert B: %v", err)
-	}
-	hB := sha256.Sum256(tlsCertB.Certificate[0])
-	expectedCertBID := hex.EncodeToString(hB[:])
-
-	secrets := map[types.NamespacedName]*corev1.Secret{
-		{Namespace: "default", Name: "catchall-cert"}: {
-			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "catchall-cert"},
-			Data: map[string][]byte{
-				corev1.TLSCertKey:       certPEMCatchAll,
-				corev1.TLSPrivateKeyKey: keyPEMCatchAll,
-			},
-		},
-		{Namespace: "default", Name: "b-cert"}: {
-			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "b-cert"},
-			Data: map[string][]byte{
-				corev1.TLSCertKey:       certPEMB,
-				corev1.TLSPrivateKeyKey: keyPEMB,
-			},
-		},
-	}
-
-	gw := &gatewayv1.Gateway{
-		ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "default"},
-		Spec: gatewayv1.GatewaySpec{
-			Listeners: []gatewayv1.Listener{
-				{
-					Name:     "https-catchall",
-					Port:     443,
-					Protocol: gatewayv1.HTTPSProtocolType,
-					// Hostname is nil (hostname-less listener first)
-					TLS: &gatewayv1.ListenerTLSConfig{
-						CertificateRefs: []gatewayv1.SecretObjectReference{
-							{Name: "catchall-cert"},
-						},
-					},
-				},
-				{
-					Name:     "https-b",
-					Port:     8443,
-					Protocol: gatewayv1.HTTPSProtocolType,
-					Hostname: Ptr(gatewayv1.Hostname("b.example.com")),
-					TLS: &gatewayv1.ListenerTLSConfig{
-						CertificateRefs: []gatewayv1.SecretObjectReference{
-							{Name: "b-cert"},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	compiled := CompileModel(ModelInputs{
-		Gateways: []*gatewayv1.Gateway{gw},
-		Secrets:  secrets,
-	})
-
-	cg := compiled.Gateways[types.NamespacedName{Namespace: "default", Name: "gw"}]
-	if cg == nil {
-		t.Fatalf("expected compiled gateway")
-	}
-
-	dpCfg, err := BuildGatewayDataplaneConfig(cg)
-	if err != nil {
-		t.Fatalf("BuildGatewayDataplaneConfig failed: %v", err)
-	}
-
-	if got := dpCfg.HostCertificates["b.example.com"]; got != expectedCertBID {
-		t.Errorf("HostCertificates[b.example.com] = %q, want explicit listener cert ID %q", got, expectedCertBID)
 	}
 }
 
@@ -4928,19 +4855,12 @@ func TestGatewayBackendClientCertificate_DataplaneWiring(t *testing.T) {
 type mockProxyUpdater struct {
 	listeners  []InternalListener
 	routes     []InternalRoute
-	certs      map[string]*tls.Certificate
-	defCert    *tls.Certificate
 	challenges []HTTP01Challenge
 }
 
 func (m *mockProxyUpdater) UpdateConfig(listeners []InternalListener, routes []InternalRoute) {
 	m.listeners = listeners
 	m.routes = routes
-}
-
-func (m *mockProxyUpdater) UpdateCertificates(certs map[string]*tls.Certificate, defaultCert *tls.Certificate) {
-	m.certs = certs
-	m.defCert = defaultCert
 }
 
 func (m *mockProxyUpdater) UpdateChallenges(challenges []HTTP01Challenge) {
@@ -5103,9 +5023,10 @@ func TestFrontendClientCertValidation_PerPortOverridesDefault(t *testing.T) {
 	if len(proxyListeners) != 2 {
 		t.Errorf("expected 2 proxy listeners, got %d", len(proxyListeners))
 	}
-	certsMap, defaultCert := ExtractCertificates(compiled.GatewaysList())
-	if defaultCert == nil && len(certsMap) == 0 {
-		t.Errorf("expected certificates extracted, got certsMap=%v defaultCert=%v", certsMap, defaultCert)
+	for _, listener := range proxyListeners {
+		if len(listener.Certificates) == 0 {
+			t.Errorf("expected certificates on listener %s", listener.Name)
+		}
 	}
 }
 
@@ -5496,11 +5417,10 @@ func TestFrontendClientCertValidation_AllowInsecureFallback_ProgrammedAndServed(
 	// Present in proxy listeners
 	proxyListeners, _ := BuildProxyConfig(compiled.GatewaysList())
 	if len(proxyListeners) != 1 {
-		t.Errorf("expected 1 proxy listener, got %d", len(proxyListeners))
+		t.Fatalf("expected 1 proxy listener, got %d", len(proxyListeners))
 	}
-	certsMap, _ := ExtractCertificates(compiled.GatewaysList())
-	if len(certsMap) != 1 {
-		t.Errorf("expected 1 certificate extracted, got %d", len(certsMap))
+	if len(proxyListeners[0].Certificates) != 1 {
+		t.Errorf("expected 1 certificate on proxy listener, got %d", len(proxyListeners[0].Certificates))
 	}
 
 	// Verify Gateway condition InsecureFrontendValidationMode=True Reason=ConfigurationChanged
@@ -5898,11 +5818,10 @@ func TestFrontendClientCertValidation_AllowValidOnly_ProgrammedAndServed(t *test
 	// Present in proxy listeners
 	proxyListeners, _ := BuildProxyConfig(compiled.GatewaysList())
 	if len(proxyListeners) != 1 {
-		t.Errorf("expected 1 proxy listener, got %d", len(proxyListeners))
+		t.Fatalf("expected 1 proxy listener, got %d", len(proxyListeners))
 	}
-	certsMap, _ := ExtractCertificates(compiled.GatewaysList())
-	if len(certsMap) != 1 {
-		t.Errorf("expected 1 certificate extracted, got %d", len(certsMap))
+	if len(proxyListeners[0].Certificates) != 1 {
+		t.Errorf("expected 1 certificate on proxy listener, got %d", len(proxyListeners[0].Certificates))
 	}
 }
 
@@ -7179,12 +7098,9 @@ func TestCompileModel_CertificateSource(t *testing.T) {
 			t.Errorf("expected ResolvedRefs=True/ResolvedRefs, got %+v", refCond)
 		}
 
-		certsMap, defaultCert := ExtractCertificates([]*CompiledGateway{cg})
-		if certsMap["example.com"] == nil {
-			t.Errorf("expected certsMap[example.com] to be populated")
-		}
-		if defaultCert == nil {
-			t.Errorf("expected defaultCert to be populated")
+		proxyListeners, _ := BuildProxyConfig([]*CompiledGateway{cg})
+		if len(proxyListeners) != 1 || len(proxyListeners[0].Certificates) != 1 {
+			t.Errorf("expected 1 proxy listener with 1 certificate, got %+v", proxyListeners)
 		}
 	})
 
