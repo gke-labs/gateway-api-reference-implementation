@@ -464,7 +464,7 @@ func TestServerCustomHTTPListener(t *testing.T) {
 
 func generateTestCertForHostnames(t *testing.T, dnsNames ...string) tls.Certificate {
 	t.Helper()
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("failed to generate key: %v", err)
 	}
@@ -472,35 +472,35 @@ func generateTestCertForHostnames(t *testing.T, dnsNames ...string) tls.Certific
 	if err != nil {
 		t.Fatalf("failed to generate serial: %v", err)
 	}
-	cn := "localhost"
+	commonName := "localhost"
 	if len(dnsNames) > 0 {
-		cn = dnsNames[0]
+		commonName = dnsNames[0]
 	}
-	tmpl := &x509.Certificate{
+	template := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: cn},
+		Subject:      pkix.Name{CommonName: commonName},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		DNSNames:     dnsNames,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	certificateDER, err := x509.CreateCertificate(rand.Reader, template, template, &privateKey.PublicKey, privateKey)
 	if err != nil {
 		t.Fatalf("failed to create cert: %v", err)
 	}
-	keyDER, err := x509.MarshalECPrivateKey(priv)
+	keyDER, err := x509.MarshalECPrivateKey(privateKey)
 	if err != nil {
 		t.Fatalf("failed to marshal key: %v", err)
 	}
-	cert, err := tls.X509KeyPair(
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+	certificate, err := tls.X509KeyPair(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificateDER}),
 		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
 	)
 	if err != nil {
 		t.Fatalf("failed to load key pair: %v", err)
 	}
-	return cert
+	return certificate
 }
 
 func TestServerCustomHTTPSListener(t *testing.T) {
@@ -648,10 +648,7 @@ func TestServerPushServer_CustomListener(t *testing.T) {
 	}
 	defer listener.Close()
 
-	cert, err := GenerateSelfSignedCert()
-	if err != nil {
-		t.Fatalf("failed to generate test cert: %v", err)
-	}
+	cert := generateTestCertForHostnames(t, "localhost")
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 	}
@@ -2160,10 +2157,7 @@ func TestDataplane_RoutesAndCertificates(t *testing.T) {
 	var backendPort int
 	_, _ = fmt.Sscanf(backendPortStr, "%d", &backendPort)
 
-	cert, err := GenerateSelfSignedCert()
-	if err != nil {
-		t.Fatalf("failed to generate cert: %v", err)
-	}
+	cert := generateTestCertForHostnames(t, "https.example.com")
 
 	const (
 		gwNamespace = "default"
@@ -2958,10 +2952,7 @@ func TestDataplane_HTTPS_ListenerOptionsPreservedWhenConfigSyncsBeforeListenerSt
 		},
 	}
 
-	cert, err := GenerateSelfSignedCert()
-	if err != nil {
-		t.Fatalf("failed to generate cert: %v", err)
-	}
+	cert := generateTestCertForHostnames(t, "example.com")
 	listeners := []state.InternalListener{
 		{Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType, Routes: []state.InternalRoute{route}, Certificates: []*tls.Certificate{&cert}},
 	}
