@@ -50,7 +50,7 @@ type HTTPRouteState struct {
 func (s *HTTPRouteState) Compile(
 	services map[types.NamespacedName]*corev1.Service,
 	backendTLSPolicies *CompiledBackendTLSPolicies,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 	refValidator ReferenceGrantValidator,
 ) *InternalHTTPRoute {
 	return s.CompileWithExtProc(services, backendTLSPolicies, configMaps, refValidator, nil)
@@ -61,7 +61,7 @@ func (s *HTTPRouteState) Compile(
 func (s *HTTPRouteState) CompileWithExtProc(
 	services map[types.NamespacedName]*corev1.Service,
 	backendTLSPolicies *CompiledBackendTLSPolicies,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 	refValidator ReferenceGrantValidator,
 	extProcServices map[schema.GroupKind]string,
 ) *InternalHTTPRoute {
@@ -77,7 +77,7 @@ func CompileHTTPRoute(
 	route *gatewayv1.HTTPRoute,
 	services map[types.NamespacedName]*corev1.Service,
 	backendTLSPolicies *CompiledBackendTLSPolicies,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 	refValidator ReferenceGrantValidator,
 ) *InternalHTTPRoute {
 	return CompileHTTPRouteWithExtProc(route, services, backendTLSPolicies, configMaps, refValidator, nil)
@@ -89,7 +89,7 @@ func CompileHTTPRouteWithExtProc(
 	route *gatewayv1.HTTPRoute,
 	services map[types.NamespacedName]*corev1.Service,
 	backendTLSPolicies *CompiledBackendTLSPolicies,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 	refValidator ReferenceGrantValidator,
 	extProcServices map[schema.GroupKind]string,
 ) *InternalHTTPRoute {
@@ -539,7 +539,7 @@ func resolveBackendTarget(
 	routeNamespace string,
 	services map[types.NamespacedName]*corev1.Service,
 	backendTLSPolicies *CompiledBackendTLSPolicies,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 	refValidator ReferenceGrantValidator,
 ) (*InternalBackend, *ConditionError) {
 	group := ValueOf(backendRef.Group)
@@ -678,7 +678,7 @@ func resolveBackendTarget(
 // and contain valid PEM certificate data, or that WellKnownCACertificates is valid.
 func validateBackendTLSPolicy(
 	policy *gatewayv1.BackendTLSPolicy,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 ) ([][]byte, bool) {
 	if policy == nil {
 		return nil, false
@@ -746,7 +746,7 @@ func compileRequestMirrorFilter(
 	routeNamespace string,
 	services map[types.NamespacedName]*corev1.Service,
 	backendTLSPolicies *CompiledBackendTLSPolicies,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 	refValidator ReferenceGrantValidator,
 ) (*InternalMirror, *ConditionError) {
 	numerator := int32(100)

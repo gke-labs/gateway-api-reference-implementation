@@ -674,7 +674,7 @@ func TestExtractCertificates(t *testing.T) {
 	compiled := CompileModel(ModelInputs{
 		Gateways:     []*gatewayv1.Gateway{gw},
 		ListenerSets: []*gatewayv1.ListenerSet{ls},
-		Secrets:      secrets,
+		Secrets:      compileSecrets(secrets),
 		RefValidator: st,
 	})
 
@@ -795,7 +795,7 @@ func TestExtractCertificates_ListenerSetSANConflict(t *testing.T) {
 			compiled := CompileModel(ModelInputs{
 				Gateways:     []*gatewayv1.Gateway{gw},
 				ListenerSets: []*gatewayv1.ListenerSet{ls},
-				Secrets:      secrets,
+				Secrets:      compileSecrets(secrets),
 			})
 
 			cg := compiled.Gateways[types.NamespacedName{Namespace: "default", Name: "gw"}]
@@ -878,7 +878,7 @@ func TestExtractCertificates_ExplicitHostnameBeatsSANFromOtherListener(t *testin
 
 	compiled := CompileModel(ModelInputs{
 		Gateways: []*gatewayv1.Gateway{gw},
-		Secrets:  secrets,
+		Secrets:  compileSecrets(secrets),
 	})
 
 	cg := compiled.Gateways[types.NamespacedName{Namespace: "default", Name: "gw"}]
@@ -1126,7 +1126,7 @@ func TestCompileModel_AttachedRoutes_TableDriven(t *testing.T) {
 			compiled := CompileModel(ModelInputs{
 				Gateways:   []*gatewayv1.Gateway{tc.gateway},
 				HTTPRoutes: tc.routes,
-				Secrets:    tc.secrets,
+				Secrets:    compileSecrets(tc.secrets),
 			})
 
 			gwKey := types.NamespacedName{Namespace: tc.gateway.Namespace, Name: tc.gateway.Name}
@@ -1357,7 +1357,7 @@ func TestValidateListener_CertificateRefGroup(t *testing.T) {
 				ListenerOwner{Kind: "Gateway", Namespace: "default", Name: "gw"},
 				&gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw"}},
 				1,
-				secrets,
+				compileSecrets(secrets),
 				nil,
 				nil,
 				nil,
@@ -1737,7 +1737,7 @@ func TestCompileModel_ListenerSetReferenceGrant(t *testing.T) {
 		compiled := CompileModel(ModelInputs{
 			Gateways:     []*gatewayv1.Gateway{gw},
 			ListenerSets: []*gatewayv1.ListenerSet{ls},
-			Secrets:      secrets,
+			Secrets:      compileSecrets(secrets),
 			Namespaces:   namespaces,
 			RefValidator: NewState(), // empty validator
 		})
@@ -1785,7 +1785,7 @@ func TestCompileModel_ListenerSetReferenceGrant(t *testing.T) {
 		compiled := CompileModel(ModelInputs{
 			Gateways:     []*gatewayv1.Gateway{gw},
 			ListenerSets: []*gatewayv1.ListenerSet{ls},
-			Secrets:      secrets,
+			Secrets:      compileSecrets(secrets),
 			Namespaces:   namespaces,
 			RefValidator: stWithGrant,
 		})
@@ -1886,7 +1886,7 @@ func TestCompileModel_GatewayUnresolvedCertRouteAttachment(t *testing.T) {
 		Services: map[types.NamespacedName]*corev1.Service{
 			{Namespace: "default", Name: "svc"}: {ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "svc"}},
 		},
-		Secrets: map[types.NamespacedName]*corev1.Secret{}, // secret is missing
+		Secrets: map[types.NamespacedName]*CompiledSecret{}, // secret is missing
 	})
 
 	gwKey := types.NamespacedName{Namespace: "default", Name: "gw"}
@@ -2780,10 +2780,10 @@ func TestComputeDesiredBackendTLSPolicyStatus_ConditionsAndReasons(t *testing.T)
 				Gateways:           []*gatewayv1.Gateway{gw},
 				HTTPRoutes:         []*gatewayv1.HTTPRoute{route},
 				BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{policy},
-				ConfigMaps:         configMaps,
+				ConfigMaps:         compileConfigMaps(configMaps),
 			})
 
-			status := ComputeDesiredBackendTLSPolicyStatus(policy, compiled, configMaps, "test-controller")
+			status := ComputeDesiredBackendTLSPolicyStatus(policy, compiled, compileConfigMaps(configMaps), "test-controller")
 
 			if len(status.Ancestors) != 1 {
 				t.Fatalf("expected 1 ancestor in status, got %d", len(status.Ancestors))
@@ -2935,7 +2935,7 @@ func TestComputeOutputs_InvalidBackendTLSPolicy_CompiledBackendFails(t *testing.
 				GatewayClasses:     []*gatewayv1.GatewayClass{gc},
 				HTTPRoutes:         []*gatewayv1.HTTPRoute{route},
 				BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{policy},
-				ConfigMaps:         configMaps,
+				ConfigMaps:         compileConfigMaps(configMaps),
 				Services:           services,
 				ControllerName:     "test-controller",
 			})
@@ -3063,7 +3063,7 @@ func TestComputeOutputs_BackendTLSPolicy_ObservedGenerationBump(t *testing.T) {
 		GatewayClasses:     []*gatewayv1.GatewayClass{gc},
 		HTTPRoutes:         []*gatewayv1.HTTPRoute{route},
 		BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{policy},
-		ConfigMaps:         configMaps,
+		ConfigMaps:         compileConfigMaps(configMaps),
 		Services:           services,
 		ControllerName:     "test-controller",
 	})
@@ -3088,7 +3088,7 @@ func TestComputeOutputs_BackendTLSPolicy_ObservedGenerationBump(t *testing.T) {
 		GatewayClasses:     []*gatewayv1.GatewayClass{gc},
 		HTTPRoutes:         []*gatewayv1.HTTPRoute{route},
 		BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{policyUpdated},
-		ConfigMaps:         configMaps,
+		ConfigMaps:         compileConfigMaps(configMaps),
 		Services:           services,
 		ControllerName:     "test-controller",
 	})
@@ -3214,7 +3214,7 @@ func TestComputeOutputs_BackendTLSPolicy_SectionNameMatching(t *testing.T) {
 		GatewayClasses:     []*gatewayv1.GatewayClass{gc},
 		HTTPRoutes:         []*gatewayv1.HTTPRoute{routeMatching, routeNonMatching},
 		BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{policy},
-		ConfigMaps:         configMaps,
+		ConfigMaps:         compileConfigMaps(configMaps),
 		Services:           services,
 		ControllerName:     "test-controller",
 	})
@@ -3319,7 +3319,7 @@ func TestComputeOutputs_BackendTLSPolicy_MissingPortSectionName(t *testing.T) {
 		GatewayClasses:     []*gatewayv1.GatewayClass{gc},
 		HTTPRoutes:         []*gatewayv1.HTTPRoute{route},
 		BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{policy},
-		ConfigMaps:         configMaps,
+		ConfigMaps:         compileConfigMaps(configMaps),
 		Services:           services,
 		ControllerName:     "test-controller",
 	})
@@ -3444,7 +3444,7 @@ func TestComputeOutputs_BackendTLSPolicy_PortAddedClearsCondition(t *testing.T) 
 		GatewayClasses:     []*gatewayv1.GatewayClass{gc},
 		HTTPRoutes:         []*gatewayv1.HTTPRoute{route},
 		BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{policy},
-		ConfigMaps:         configMaps,
+		ConfigMaps:         compileConfigMaps(configMaps),
 		Services:           services,
 		ControllerName:     "test-controller",
 	})
@@ -3478,7 +3478,7 @@ func TestComputeOutputs_BackendTLSPolicy_PortAddedClearsCondition(t *testing.T) 
 		GatewayClasses:     []*gatewayv1.GatewayClass{gc},
 		HTTPRoutes:         []*gatewayv1.HTTPRoute{route},
 		BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{policy},
-		ConfigMaps:         configMaps,
+		ConfigMaps:         compileConfigMaps(configMaps),
 		Services:           servicesUpdated,
 		ControllerName:     "test-controller",
 	})
@@ -3609,7 +3609,7 @@ func TestComputeOutputs_BackendTLSPolicy_MultipleTargetRefs_PartialMatch(t *test
 		GatewayClasses:     []*gatewayv1.GatewayClass{gc},
 		HTTPRoutes:         []*gatewayv1.HTTPRoute{route},
 		BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{policy},
-		ConfigMaps:         configMaps,
+		ConfigMaps:         compileConfigMaps(configMaps),
 		Services:           services,
 		ControllerName:     "test-controller",
 	})
@@ -3979,11 +3979,11 @@ func TestComputeDesiredBackendTLSPolicyStatus_SectionConflictResolution(t *testi
 		Gateways:           []*gatewayv1.Gateway{gw},
 		HTTPRoutes:         []*gatewayv1.HTTPRoute{route},
 		BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{pOlder, pNewer},
-		ConfigMaps:         configMaps,
+		ConfigMaps:         compileConfigMaps(configMaps),
 	})
 
-	statusOlder := ComputeDesiredBackendTLSPolicyStatus(pOlder, compiled1, configMaps, "test-controller")
-	statusNewer := ComputeDesiredBackendTLSPolicyStatus(pNewer, compiled1, configMaps, "test-controller")
+	statusOlder := ComputeDesiredBackendTLSPolicyStatus(pOlder, compiled1, compileConfigMaps(configMaps), "test-controller")
+	statusNewer := ComputeDesiredBackendTLSPolicyStatus(pNewer, compiled1, compileConfigMaps(configMaps), "test-controller")
 
 	if len(statusOlder.Ancestors) != 1 || statusOlder.Ancestors[0].Conditions[0].Status != metav1.ConditionTrue {
 		t.Fatalf("expected older policy Accepted=True, got %v", statusOlder)
@@ -4049,11 +4049,11 @@ func TestComputeDesiredBackendTLSPolicyStatus_SectionConflictResolution(t *testi
 		Gateways:           []*gatewayv1.Gateway{gw},
 		HTTPRoutes:         []*gatewayv1.HTTPRoute{route},
 		BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{pA, pB},
-		ConfigMaps:         configMaps,
+		ConfigMaps:         compileConfigMaps(configMaps),
 	})
 
-	statusA := ComputeDesiredBackendTLSPolicyStatus(pA, compiled2, configMaps, "test-controller")
-	statusB := ComputeDesiredBackendTLSPolicyStatus(pB, compiled2, configMaps, "test-controller")
+	statusA := ComputeDesiredBackendTLSPolicyStatus(pA, compiled2, compileConfigMaps(configMaps), "test-controller")
+	statusB := ComputeDesiredBackendTLSPolicyStatus(pB, compiled2, compileConfigMaps(configMaps), "test-controller")
 
 	if len(statusA.Ancestors) != 1 || statusA.Ancestors[0].Conditions[0].Status != metav1.ConditionTrue {
 		t.Fatalf("expected p-a Accepted=True, got %v", statusA)
@@ -4199,7 +4199,7 @@ func TestBackendTLSPolicy_SectionAndServiceWide_NoConflict(t *testing.T) {
 		HTTPRoutes:         []*gatewayv1.HTTPRoute{route},
 		BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{pServiceWide, pSection},
 		Services:           services,
-		ConfigMaps:         configMaps,
+		ConfigMaps:         compileConfigMaps(configMaps),
 		ControllerName:     "test-controller",
 	})
 
@@ -4328,7 +4328,7 @@ func TestBackendTLSPolicy_CompiledInternalTLSConfig_CarriesSubjectAltNames(t *te
 		HTTPRoutes:         []*gatewayv1.HTTPRoute{route},
 		BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{policy},
 		Services:           services,
-		ConfigMaps:         configMaps,
+		ConfigMaps:         compileConfigMaps(configMaps),
 		ControllerName:     "test-controller",
 	})
 
@@ -4460,9 +4460,9 @@ func TestComputeOutputs_BackendTLSPolicy_AncestorStatus_RouteTypes(t *testing.T)
 				}},
 				GatewayClasses:     []*gatewayv1.GatewayClass{gc},
 				BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{policy},
-				ConfigMaps:         configMaps,
+				ConfigMaps:         compileConfigMaps(configMaps),
 				Services:           services,
-				Secrets:            secrets,
+				Secrets:            compileSecrets(secrets),
 				ControllerName:     "test-controller",
 			}
 			backendObj := gatewayv1.BackendObjectReference{Name: "test-svc", Port: &port443}
@@ -4736,7 +4736,7 @@ func TestGatewayBackendClientCertificate_ResolvedRefs(t *testing.T) {
 			inputs := ModelInputs{
 				Gateways:       []*gatewayv1.Gateway{gw},
 				GatewayClasses: []*gatewayv1.GatewayClass{gc},
-				Secrets:        secrets,
+				Secrets:        compileSecrets(secrets),
 				ControllerName: "test-controller",
 			}
 			if tc.useGrant {
@@ -4883,8 +4883,8 @@ func TestGatewayBackendClientCertificate_DataplaneWiring(t *testing.T) {
 		HTTPRoutes:         []*gatewayv1.HTTPRoute{route},
 		BackendTLSPolicies: []*gatewayv1.BackendTLSPolicy{policy},
 		Services:           map[types.NamespacedName]*corev1.Service{{Namespace: "default", Name: "backend-svc"}: svc},
-		ConfigMaps:         map[types.NamespacedName]*corev1.ConfigMap{{Namespace: "default", Name: "backend-ca"}: caConfigMap},
-		Secrets:            map[types.NamespacedName]*corev1.Secret{{Namespace: "default", Name: "client-cert-secret"}: clientSecret},
+		ConfigMaps:         compileConfigMaps(map[types.NamespacedName]*corev1.ConfigMap{{Namespace: "default", Name: "backend-ca"}: caConfigMap}),
+		Secrets:            compileSecrets(map[types.NamespacedName]*corev1.Secret{{Namespace: "default", Name: "client-cert-secret"}: clientSecret}),
 		ControllerName:     "test-controller",
 	}
 
@@ -5027,8 +5027,8 @@ func TestFrontendClientCertValidation_PerPortOverridesDefault(t *testing.T) {
 
 	compiled := CompileModel(ModelInputs{
 		Gateways:   []*gatewayv1.Gateway{gw},
-		Secrets:    secrets,
-		ConfigMaps: configMaps,
+		Secrets:    compileSecrets(secrets),
+		ConfigMaps: compileConfigMaps(configMaps),
 	})
 
 	cg := compiled.Gateways[types.NamespacedName{Namespace: "default", Name: "my-gw"}]
@@ -5158,7 +5158,7 @@ func TestFrontendClientCertValidation_PerPortHTTPIgnored(t *testing.T) {
 
 	compiled := CompileModel(ModelInputs{
 		Gateways:   []*gatewayv1.Gateway{gw},
-		ConfigMaps: configMaps,
+		ConfigMaps: compileConfigMaps(configMaps),
 	})
 
 	cg := compiled.Gateways[types.NamespacedName{Namespace: "default", Name: "gw-http"}]
@@ -5336,8 +5336,8 @@ func TestFrontendClientCertValidation_InvalidReasons(t *testing.T) {
 
 			inputs := ModelInputs{
 				Gateways:   []*gatewayv1.Gateway{gw},
-				Secrets:    secrets,
-				ConfigMaps: tc.configMaps,
+				Secrets:    compileSecrets(secrets),
+				ConfigMaps: compileConfigMaps(tc.configMaps),
 			}
 
 			if tc.useGrant {
@@ -5451,8 +5451,8 @@ func TestFrontendClientCertValidation_AllowInsecureFallback_ProgrammedAndServed(
 
 	compiled := CompileModel(ModelInputs{
 		Gateways:   []*gatewayv1.Gateway{gw},
-		Secrets:    secrets,
-		ConfigMaps: configMaps,
+		Secrets:    compileSecrets(secrets),
+		ConfigMaps: compileConfigMaps(configMaps),
 	})
 
 	cg := compiled.Gateways[types.NamespacedName{Namespace: "default", Name: "gw-valid"}]
@@ -5545,7 +5545,7 @@ func TestGatewayCondition_InsecureFrontendValidationMode(t *testing.T) {
 
 		compiled := CompileModel(ModelInputs{
 			Gateways:   []*gatewayv1.Gateway{gw},
-			ConfigMaps: configMaps,
+			ConfigMaps: compileConfigMaps(configMaps),
 		})
 		cg := compiled.Gateways[types.NamespacedName{Namespace: "default", Name: "gw-fallback"}]
 		if cg == nil {
@@ -5596,7 +5596,7 @@ func TestGatewayCondition_InsecureFrontendValidationMode(t *testing.T) {
 
 		compiled := CompileModel(ModelInputs{
 			Gateways:   []*gatewayv1.Gateway{gw},
-			ConfigMaps: configMaps,
+			ConfigMaps: compileConfigMaps(configMaps),
 		})
 		cg := compiled.Gateways[types.NamespacedName{Namespace: "default", Name: "gw-perport-fallback"}]
 		if cg == nil {
@@ -5633,7 +5633,7 @@ func TestGatewayCondition_InsecureFrontendValidationMode(t *testing.T) {
 
 		compiled := CompileModel(ModelInputs{
 			Gateways:   []*gatewayv1.Gateway{gw},
-			ConfigMaps: configMaps,
+			ConfigMaps: compileConfigMaps(configMaps),
 		})
 		cg := compiled.Gateways[types.NamespacedName{Namespace: "default", Name: "gw-valid-only"}]
 		if cg == nil {
@@ -5669,7 +5669,7 @@ func TestGatewayCondition_InsecureFrontendValidationMode(t *testing.T) {
 
 		compiled := CompileModel(ModelInputs{
 			Gateways:   []*gatewayv1.Gateway{gw},
-			ConfigMaps: configMaps,
+			ConfigMaps: compileConfigMaps(configMaps),
 		})
 		cg := compiled.Gateways[types.NamespacedName{Namespace: "default", Name: "gw-default-mode"}]
 		if cg == nil {
@@ -5730,7 +5730,7 @@ func TestGatewayCondition_InsecureFrontendValidationMode(t *testing.T) {
 
 		compiled := CompileModel(ModelInputs{
 			Gateways:   []*gatewayv1.Gateway{gw},
-			ConfigMaps: configMaps,
+			ConfigMaps: compileConfigMaps(configMaps),
 		})
 		cg := compiled.Gateways[types.NamespacedName{Namespace: "default", Name: "gw-http-only"}]
 		if cg == nil {
@@ -5859,8 +5859,8 @@ func TestFrontendClientCertValidation_AllowValidOnly_ProgrammedAndServed(t *test
 
 	compiled := CompileModel(ModelInputs{
 		Gateways:   []*gatewayv1.Gateway{gw},
-		Secrets:    secrets,
-		ConfigMaps: configMaps,
+		Secrets:    compileSecrets(secrets),
+		ConfigMaps: compileConfigMaps(configMaps),
 	})
 
 	cg := compiled.Gateways[types.NamespacedName{Namespace: "default", Name: "gw-valid-only"}]
@@ -6366,7 +6366,7 @@ func TestHTTPSAndTLSListener_AllInOneModeConflict(t *testing.T) {
 			{Namespace: "default", Name: gw1.Name}: {{Value: "192.0.2.1"}},
 			{Namespace: "default", Name: gw2.Name}: {{Value: "192.0.2.2"}},
 		},
-		Secrets:        map[types.NamespacedName]*corev1.Secret{{Namespace: "default", Name: "tls-secret"}: secret},
+		Secrets:        compileSecrets(map[types.NamespacedName]*corev1.Secret{{Namespace: "default", Name: "tls-secret"}: secret}),
 		ControllerName: "test-controller",
 		AllInOneMode:   true,
 	}
@@ -6468,9 +6468,9 @@ func TestListener_OverlappingTLSConfig(t *testing.T) {
 			GatewayAddresses: map[types.NamespacedName][]gatewayv1.GatewayStatusAddress{
 				{Namespace: "default", Name: gw.Name}: {{Value: "192.0.2.1"}},
 			},
-			Secrets: map[types.NamespacedName]*corev1.Secret{
+			Secrets: compileSecrets(map[types.NamespacedName]*corev1.Secret{
 				{Namespace: "default", Name: "cert-1"}: secret1,
-			},
+			}),
 			ControllerName: "test-controller",
 		}
 
@@ -6541,10 +6541,10 @@ func TestListener_OverlappingTLSConfig(t *testing.T) {
 			GatewayAddresses: map[types.NamespacedName][]gatewayv1.GatewayStatusAddress{
 				{Namespace: "default", Name: gw.Name}: {{Value: "192.0.2.1"}},
 			},
-			Secrets: map[types.NamespacedName]*corev1.Secret{
+			Secrets: compileSecrets(map[types.NamespacedName]*corev1.Secret{
 				{Namespace: "default", Name: "cert-1"}: secret1,
 				{Namespace: "default", Name: "cert-2"}: secret2,
-			},
+			}),
 			ControllerName: "test-controller",
 		}
 
@@ -6612,10 +6612,10 @@ func TestListener_OverlappingTLSConfig(t *testing.T) {
 		inputs := ModelInputs{
 			Gateways:       []*gatewayv1.Gateway{gw},
 			GatewayClasses: []*gatewayv1.GatewayClass{gc},
-			Secrets: map[types.NamespacedName]*corev1.Secret{
+			Secrets: compileSecrets(map[types.NamespacedName]*corev1.Secret{
 				{Namespace: "default", Name: "cert-1"}: secret1,
 				{Namespace: "default", Name: "cert-2"}: secret2,
-			},
+			}),
 			ControllerName: "test-controller",
 		}
 
@@ -6702,9 +6702,9 @@ func TestListener_OverlappingTLSConfig(t *testing.T) {
 		inputs := ModelInputs{
 			Gateways:       []*gatewayv1.Gateway{gw},
 			GatewayClasses: []*gatewayv1.GatewayClass{gc},
-			Secrets: map[types.NamespacedName]*corev1.Secret{
+			Secrets: compileSecrets(map[types.NamespacedName]*corev1.Secret{
 				{Namespace: "default", Name: "cert-1"}: secret1,
-			},
+			}),
 			ControllerName: "test-controller",
 		}
 
@@ -6760,9 +6760,9 @@ func TestListener_OverlappingTLSConfig(t *testing.T) {
 		inputs := ModelInputs{
 			Gateways:       []*gatewayv1.Gateway{gw},
 			GatewayClasses: []*gatewayv1.GatewayClass{gc},
-			Secrets: map[types.NamespacedName]*corev1.Secret{
+			Secrets: compileSecrets(map[types.NamespacedName]*corev1.Secret{
 				{Namespace: "default", Name: "cert-1"}: secret1,
-			},
+			}),
 			ControllerName: "test-controller",
 		}
 
@@ -7079,7 +7079,7 @@ func TestGateway_AllInOneMode_RejectsListenerParameters(t *testing.T) {
 	inputsAllInOne := ModelInputs{
 		Gateways:       []*gatewayv1.Gateway{gw},
 		GatewayClasses: []*gatewayv1.GatewayClass{gc},
-		ConfigMaps:     map[types.NamespacedName]*corev1.ConfigMap{{Namespace: "default", Name: "gw-params"}: cm},
+		ConfigMaps:     compileConfigMaps(map[types.NamespacedName]*corev1.ConfigMap{{Namespace: "default", Name: "gw-params"}: cm}),
 		ControllerName: "test-controller",
 		AllInOneMode:   true,
 	}
@@ -7095,7 +7095,7 @@ func TestGateway_AllInOneMode_RejectsListenerParameters(t *testing.T) {
 	inputsSinglepod := ModelInputs{
 		Gateways:       []*gatewayv1.Gateway{gw},
 		GatewayClasses: []*gatewayv1.GatewayClass{gc},
-		ConfigMaps:     map[types.NamespacedName]*corev1.ConfigMap{{Namespace: "default", Name: "gw-params"}: cm},
+		ConfigMaps:     compileConfigMaps(map[types.NamespacedName]*corev1.ConfigMap{{Namespace: "default", Name: "gw-params"}: cm}),
 		ControllerName: "test-controller",
 		AllInOneMode:   false,
 	}

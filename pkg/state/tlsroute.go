@@ -93,7 +93,7 @@ func (s *TLSRouteState) Validate() error {
 func (s *TLSRouteState) Compile(
 	services map[types.NamespacedName]*corev1.Service,
 	backendTLSPolicies *CompiledBackendTLSPolicies,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 	refValidator ReferenceGrantValidator,
 ) *InternalTLSRoute {
 	if s == nil || s.TLSRoute == nil {
@@ -108,7 +108,7 @@ func CompileTLSRoute(
 	route *gatewayv1.TLSRoute,
 	services map[types.NamespacedName]*corev1.Service,
 	backendTLSPolicies *CompiledBackendTLSPolicies,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 	refValidator ReferenceGrantValidator,
 ) *InternalTLSRoute {
 	if route == nil {

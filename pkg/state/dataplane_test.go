@@ -499,7 +499,7 @@ func TestBuildGatewayDataplaneConfig_Scoping(t *testing.T) {
 	inputs := ModelInputs{
 		Gateways:       []*gatewayv1.Gateway{gwA, gwB},
 		GatewayClasses: []*gatewayv1.GatewayClass{gc},
-		Secrets:        secrets,
+		Secrets:        compileSecrets(secrets),
 		ControllerName: "test-controller",
 	}
 
@@ -828,7 +828,7 @@ func TestInProcessDataplanePublisher_ConflictingHostnameCertificates(t *testing.
 	inputs := ModelInputs{
 		Gateways:       []*gatewayv1.Gateway{gwB, gwA}, // passed in arbitrary order
 		GatewayClasses: []*gatewayv1.GatewayClass{gc},
-		Secrets:        secrets,
+		Secrets:        compileSecrets(secrets),
 		ControllerName: "test-controller",
 		AllInOneMode:   true,
 	}
@@ -1538,7 +1538,7 @@ func TestDataplaneConfig_ExtensionRefRoundTripAndCertDeduplication(t *testing.T)
 				},
 			},
 		},
-		ConfigMaps: map[types.NamespacedName]*corev1.ConfigMap{
+		ConfigMaps: compileConfigMaps(map[types.NamespacedName]*corev1.ConfigMap{
 			{Namespace: "redirect-system", Name: "vanity-ca"}: {
 				ObjectMeta: metav1.ObjectMeta{Namespace: "redirect-system", Name: "vanity-ca"},
 				Data:       map[string]string{"ca.crt": string(vanityCAPEM)},
@@ -1551,10 +1551,10 @@ func TestDataplaneConfig_ExtensionRefRoundTripAndCertDeduplication(t *testing.T)
 				ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "backend-ca"},
 				Data:       map[string]string{"ca.crt": string(backendCAPEM)},
 			},
-		},
-		Secrets: map[types.NamespacedName]*corev1.Secret{
+		}),
+		Secrets: compileSecrets(map[types.NamespacedName]*corev1.Secret{
 			{Namespace: "default", Name: "gw-client-cert"}: clientCertSecret,
-		},
+		}),
 		ExtProcServices: map[schema.GroupKind]string{
 			vanityGK: "redirect-system/vanity-extproc:9443",
 			authGK:   "auth-system/auth-extproc:9444",

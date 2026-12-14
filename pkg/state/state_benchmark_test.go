@@ -16,6 +16,7 @@ package state
 
 import (
 	"fmt"
+	"runtime"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -110,5 +111,45 @@ func BenchmarkState_Recompute(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		st.Recompute()
+	}
+}
+
+func BenchmarkState_UnrelatedConfigMapsAndSecrets(b *testing.B) {
+	const objectsPerKind = 500
+	payloadSizes := []int{1 * 1024, 16 * 1024, 64 * 1024}
+
+	for _, payloadSize := range payloadSizes {
+		b.Run(fmt.Sprintf("payload=%dKiB", payloadSize/1024), func(b *testing.B) {
+			b.ReportAllocs()
+			var lastRetainedBytes uint64
+
+			for b.Loop() {
+				b.StopTimer()
+				runtime.GC()
+				runtime.GC()
+				var before runtime.MemStats
+				runtime.ReadMemStats(&before)
+				b.StartTimer()
+
+				stateStore := NewState()
+				populateUnrelatedConfigMapsAndSecrets(stateStore, objectsPerKind, payloadSize)
+
+				b.StopTimer()
+				runtime.GC()
+				runtime.GC()
+				var after runtime.MemStats
+				runtime.ReadMemStats(&after)
+				runtime.KeepAlive(stateStore)
+				if after.HeapAlloc > before.HeapAlloc {
+					lastRetainedBytes = after.HeapAlloc - before.HeapAlloc
+				} else {
+					lastRetainedBytes = 0
+				}
+				b.StartTimer()
+			}
+
+			totalObjects := float64(objectsPerKind * 2)
+			b.ReportMetric(float64(lastRetainedBytes)/totalObjects, "retained-B/obj")
+		})
 	}
 }

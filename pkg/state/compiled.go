@@ -126,7 +126,7 @@ type TriggerableCertificateSource interface {
 
 // SecretsCertificateSource resolves certificates from Secret references specified in listener.TLS.CertificateRefs.
 type SecretsCertificateSource struct {
-	Secrets      map[types.NamespacedName]*corev1.Secret
+	Secrets      map[types.NamespacedName]*CompiledSecret
 	RefValidator ReferenceGrantValidator
 	Owner        ListenerOwner
 }
@@ -194,7 +194,7 @@ func (s *SecretsCertificateSource) ResolveCertificates(gw *gatewayv1.Gateway, li
 			}
 		}
 
-		var secret *corev1.Secret
+		var secret *CompiledSecret
 		if s.Secrets != nil {
 			secret = s.Secrets[secretKey]
 		}
@@ -206,8 +206,8 @@ func (s *SecretsCertificateSource) ResolveCertificates(gw *gatewayv1.Gateway, li
 			}, nil
 		}
 
-		certBytes := secret.Data[corev1.TLSCertKey]
-		keyBytes := secret.Data[corev1.TLSPrivateKeyKey]
+		certBytes := secret.TLSCert
+		keyBytes := secret.TLSKey
 		if len(certBytes) == 0 || len(keyBytes) == 0 {
 			return CertificateResult{
 				FailedReason:      gatewayv1.ListenerReasonInvalidCertificateRef,
@@ -489,7 +489,7 @@ func getEffectiveListenerCertRefs(el *EffectiveListener) []gatewayv1.SecretObjec
 	return el.TLS.CertificateRefs
 }
 
-func listenerCertificatesDiffer(el1, el2 *EffectiveListener, secrets map[types.NamespacedName]*corev1.Secret) bool {
+func listenerCertificatesDiffer(el1, el2 *EffectiveListener, secrets map[types.NamespacedName]*CompiledSecret) bool {
 	refs1 := getEffectiveListenerCertRefs(el1)
 	refs2 := getEffectiveListenerCertRefs(el2)
 
@@ -509,11 +509,11 @@ func listenerCertificatesDiffer(el1, el2 *EffectiveListener, secrets map[types.N
 		}
 		secKey := types.NamespacedName{Namespace: secNs, Name: string(ref.Name)}
 		sec := secrets[secKey]
-		if sec == nil || len(sec.Data[corev1.TLSCertKey]) == 0 {
+		if sec == nil || len(sec.TLSCert) == 0 {
 			allSecretsAvailable = false
 			break
 		}
-		certs1 = append(certs1, sec.Data[corev1.TLSCertKey])
+		certs1 = append(certs1, sec.TLSCert)
 	}
 	for _, ref := range refs2 {
 		secNs := el2.Owner.Namespace
@@ -522,11 +522,11 @@ func listenerCertificatesDiffer(el1, el2 *EffectiveListener, secrets map[types.N
 		}
 		secKey := types.NamespacedName{Namespace: secNs, Name: string(ref.Name)}
 		sec := secrets[secKey]
-		if sec == nil || len(sec.Data[corev1.TLSCertKey]) == 0 {
+		if sec == nil || len(sec.TLSCert) == 0 {
 			allSecretsAvailable = false
 			break
 		}
-		certs2 = append(certs2, sec.Data[corev1.TLSCertKey])
+		certs2 = append(certs2, sec.TLSCert)
 	}
 
 	if allSecretsAvailable && len(certs1) == len(refs1) && len(certs2) == len(refs2) {
@@ -555,7 +555,7 @@ func listenerCertificatesDiffer(el1, el2 *EffectiveListener, secrets map[types.N
 	return false
 }
 
-func computeOverlappingTLSConfig(gateways []*CompiledGateway, allInOneMode bool, secrets map[types.NamespacedName]*corev1.Secret) {
+func computeOverlappingTLSConfig(gateways []*CompiledGateway, allInOneMode bool, secrets map[types.NamespacedName]*CompiledSecret) {
 	if allInOneMode {
 		var allListeners []*EffectiveListener
 		for _, cg := range gateways {
@@ -585,7 +585,7 @@ func computeOverlappingTLSConfig(gateways []*CompiledGateway, allInOneMode bool,
 	}
 }
 
-func computeOverlappingTLSConfigForListeners(listeners []*EffectiveListener, secrets map[types.NamespacedName]*corev1.Secret) {
+func computeOverlappingTLSConfigForListeners(listeners []*EffectiveListener, secrets map[types.NamespacedName]*CompiledSecret) {
 	byPort := make(map[gatewayv1.PortNumber][]*EffectiveListener)
 	for _, el := range listeners {
 		byPort[el.Port] = append(byPort[el.Port], el)
@@ -776,10 +776,10 @@ type ModelInputs struct {
 	Services map[types.NamespacedName]*corev1.Service
 	// BackendTLSPolicies configures TLS settings for connections to backend services.
 	BackendTLSPolicies []*gatewayv1.BackendTLSPolicy
-	// ConfigMaps provides ConfigMap resources, such as CA bundles or parameters, by namespaced name.
-	ConfigMaps map[types.NamespacedName]*corev1.ConfigMap
-	// Secrets provides Secret resources, such as TLS certificates or client CAs, by namespaced name.
-	Secrets map[types.NamespacedName]*corev1.Secret
+	// ConfigMaps provides compiled ConfigMaps (CA bundles and parameters) by namespaced name.
+	ConfigMaps map[types.NamespacedName]*CompiledConfigMap
+	// Secrets provides compiled Secrets (TLS certificate and key data) by namespaced name.
+	Secrets map[types.NamespacedName]*CompiledSecret
 	// Namespaces provides Namespace resources keyed by name for cross-namespace checks.
 	Namespaces map[string]*corev1.Namespace
 	// ReferenceGrants provides ReferenceGrant resources authorizing cross-namespace references.
@@ -950,8 +950,8 @@ func ValidateListener(
 	owner ListenerOwner,
 	gw *gatewayv1.Gateway,
 	generation int64,
-	secrets map[types.NamespacedName]*corev1.Secret,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	secrets map[types.NamespacedName]*CompiledSecret,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 	frontendValidation *gatewayv1.FrontendTLSValidation,
 	refValidator ReferenceGrantValidator,
 	certSources map[string]CertificateSource,
@@ -1205,7 +1205,7 @@ func ValidateListener(
 					Namespace: targetNs,
 					Name:      string(caRef.Name),
 				}
-				var cm *corev1.ConfigMap
+				var cm *CompiledConfigMap
 				if configMaps != nil {
 					cm = configMaps[cmKey]
 				}
@@ -1327,8 +1327,8 @@ func BuildEffectiveListener(
 	owner ListenerOwner,
 	gw *gatewayv1.Gateway,
 	generation int64,
-	secrets map[types.NamespacedName]*corev1.Secret,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	secrets map[types.NamespacedName]*CompiledSecret,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 	frontendValidation *gatewayv1.FrontendTLSValidation,
 	refValidator ReferenceGrantValidator,
 	certSources map[string]CertificateSource,
@@ -1494,7 +1494,7 @@ func computeDesiredAddresses(specAddresses []gatewayv1.GatewaySpecAddress, provi
 // (if valid) and the ResolvedRefs condition for the Gateway.
 func resolveGatewayBackendClientCert(
 	gw *gatewayv1.Gateway,
-	secrets map[types.NamespacedName]*corev1.Secret,
+	secrets map[types.NamespacedName]*CompiledSecret,
 	refValidator ReferenceGrantValidator,
 ) (*tls.Certificate, metav1.Condition) {
 	if gw == nil || gw.Spec.TLS == nil || gw.Spec.TLS.Backend == nil || gw.Spec.TLS.Backend.ClientCertificateRef == nil {
@@ -1558,7 +1558,7 @@ func resolveGatewayBackendClientCert(
 		}
 	}
 
-	var secret *corev1.Secret
+	var secret *CompiledSecret
 	if secrets != nil {
 		secret = secrets[secretKey]
 	}
@@ -1572,8 +1572,8 @@ func resolveGatewayBackendClientCert(
 		)
 	}
 
-	certBytes := secret.Data[corev1.TLSCertKey]
-	keyBytes := secret.Data[corev1.TLSPrivateKeyKey]
+	certBytes := secret.TLSCert
+	keyBytes := secret.TLSKey
 	if len(certBytes) == 0 || len(keyBytes) == 0 {
 		return nil, NewCondition(
 			string(gatewayv1.GatewayConditionResolvedRefs),
@@ -3646,7 +3646,7 @@ func hasBoundTLSTerminateListener(boundListeners []*EffectiveListener, cg *Compi
 func ComputeDesiredBackendTLSPolicyStatus(
 	policy *gatewayv1.BackendTLSPolicy,
 	compiled *CompiledModel,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 	controllerName string,
 ) gatewayv1.PolicyStatus {
 	policyKey := types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}
@@ -3880,13 +3880,13 @@ func ComputeSupportedVersionCondition(bundleVersion string, generation int64) me
 }
 
 // ComputeDesiredGatewayClassStatus computes the desired GatewayClass status.
-func ComputeDesiredGatewayClassStatus(gc *gatewayv1.GatewayClass, controllerName string, crdBundleVersion *string, configMaps ...map[types.NamespacedName]*corev1.ConfigMap) gatewayv1.GatewayClassStatus {
+func ComputeDesiredGatewayClassStatus(gc *gatewayv1.GatewayClass, controllerName string, crdBundleVersion *string, configMaps ...map[types.NamespacedName]*CompiledConfigMap) gatewayv1.GatewayClassStatus {
 	acceptedStatus := metav1.ConditionTrue
 	acceptedReason := string(gatewayv1.GatewayClassReasonAccepted)
 	acceptedMessage := "GatewayClass accepted by reference implementation"
 
 	if gc.Spec.ParametersRef != nil {
-		var cms map[types.NamespacedName]*corev1.ConfigMap
+		var cms map[types.NamespacedName]*CompiledConfigMap
 		if len(configMaps) > 0 {
 			cms = configMaps[0]
 		}

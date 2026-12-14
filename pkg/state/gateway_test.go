@@ -2238,7 +2238,7 @@ func TestBuildInternalRoutes(t *testing.T) {
 				HTTPRoutes:         routes,
 				Services:           tt.services,
 				BackendTLSPolicies: tt.backendTLSPolicies,
-				ConfigMaps:         tt.configMaps,
+				ConfigMaps:         compileConfigMaps(tt.configMaps),
 				ReferenceGrants:    rgMap,
 				ControllerName:     controllerName,
 			})

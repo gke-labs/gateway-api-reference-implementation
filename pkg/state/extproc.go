@@ -98,7 +98,7 @@ func ParseExtProcServiceAnnotation(raw string) (string, string, int32, error) {
 // and returns the specific BackendTLSPolicy ResolvedRefs error reason on failure.
 func validateBackendTLSPolicyWithReason(
 	policy *gatewayv1.BackendTLSPolicy,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 ) ([][]byte, *ConditionError) {
 	if policy == nil {
 		return nil, nil
@@ -159,7 +159,7 @@ func resolveExtensionRef(
 	extProcServices map[schema.GroupKind]string,
 	services map[types.NamespacedName]*corev1.Service,
 	backendTLSPolicies *CompiledBackendTLSPolicies,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 ) (*InternalExtensionRef, *gatewayv1.BackendObjectReference, *ConditionError) {
 	groupKind := schema.GroupKind{
 		Group: string(extensionRef.Group),
