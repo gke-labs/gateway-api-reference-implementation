@@ -122,6 +122,8 @@ func newDataplaneQueue() workqueue.TypedRateLimitingInterface[types.NamespacedNa
 type gatewayDataplaneState struct {
 	// acceptedConfig is the last config that the Gateway's data plane accepted.
 	acceptedConfig []byte
+	// acceptedRevision is the revision of acceptedConfig.
+	acceptedRevision string
 }
 
 // gatewayProvisioningErrors holds per-Gateway provisioning errors from different sources.
@@ -701,6 +703,7 @@ func (s *State) reconcileDataplaneKey(ctx context.Context, gwKey types.Namespace
 		}
 	}
 	cachedData := s.dataplaneState[gwKey].acceptedConfig
+	hasPublishErr := s.gateways[gwKey] != nil && s.gateways[gwKey].provisioningErrors.publish != nil
 	publisher := s.dataplanePublisher
 	s.mu.RUnlock()
 
@@ -742,7 +745,7 @@ func (s *State) reconcileDataplaneKey(ctx context.Context, gwKey types.Namespace
 		return err
 	}
 
-	if bytes.Equal(data, cachedData) {
+	if bytes.Equal(data, cachedData) && !hasPublishErr {
 		return nil
 	}
 
@@ -780,12 +783,27 @@ func (s *State) reconcileDataplaneKey(ctx context.Context, gwKey types.Namespace
 
 	s.mu.Lock()
 	s.dataplaneState[gwKey] = gatewayDataplaneState{
-		acceptedConfig: data,
+		acceptedConfig:   data,
+		acceptedRevision: dpConfig.Revision,
 	}
 	s.clearPublishErrorLocked(gwKey)
 	s.mu.Unlock()
 
 	return nil
+}
+
+// AppliedRevisions returns a map of Gateway keys to their last accepted
+// data-plane configuration revision.
+func (s *State) AppliedRevisions() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	revisions := make(map[string]string, len(s.dataplaneState))
+	for key, gatewayState := range s.dataplaneState {
+		if gatewayState.acceptedRevision != "" {
+			revisions[key.String()] = gatewayState.acceptedRevision
+		}
+	}
+	return revisions
 }
 
 // clearPublishErrorLocked clears the data-plane publish error for a Gateway.

@@ -1794,3 +1794,115 @@ func TestStreamConfig_TwoStreamsRejectionsHaveDistinctDataPlanes(t *testing.T) {
 		t.Fatalf("stream2.CloseSend error: %v", err)
 	}
 }
+
+func TestStreamConfig_RepushOnNack(t *testing.T) {
+	gatewayKey := types.NamespacedName{Namespace: "default", Name: "repush-gateway"}
+	expectedServiceAccount := state.ResourceNameForGateway(gatewayKey.Name)
+	reviewer := &staticTokenReviewer{
+		reviewFunc: func(ctx context.Context, token string) (string, string, error) {
+			return gatewayKey.Namespace, expectedServiceAccount, nil
+		},
+	}
+	server, err := push.NewServer(push.ServerOptions{TokenReviewer: reviewer})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	client := startInProcessServer(t, server)
+
+	openStream := func() push.PushService_StreamConfigClient {
+		t.Helper()
+		outgoingContext := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer valid-token"))
+		stream, err := client.StreamConfig(outgoingContext)
+		if err != nil {
+			t.Fatalf("StreamConfig failed: %v", err)
+		}
+		if err := stream.Send(&push.DataplaneMessage{
+			Body: &push.DataplaneMessage_Hello{
+				Hello: &push.Hello{GatewayNamespace: gatewayKey.Namespace, GatewayName: gatewayKey.Name},
+			},
+		}); err != nil {
+			t.Fatalf("Send Hello failed: %v", err)
+		}
+		return stream
+	}
+
+	acceptedStream := openStream()
+	rejectedStream := openStream()
+	t.Cleanup(func() {
+		if err := acceptedStream.CloseSend(); err != nil {
+			t.Errorf("acceptedStream.CloseSend: %v", err)
+		}
+		if err := rejectedStream.CloseSend(); err != nil {
+			t.Errorf("rejectedStream.CloseSend: %v", err)
+		}
+	})
+
+	gateway := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: gatewayKey.Namespace, Name: gatewayKey.Name}}
+	config1 := &state.DataplaneConfig{GatewayName: gatewayKey, Revision: "rev-1"}
+	if err := server.PublishDataplaneConfig(t.Context(), gateway, config1); err != nil {
+		t.Fatalf("PublishDataplaneConfig rev-1: %v", err)
+	}
+
+	for _, stream := range []push.PushService_StreamConfigClient{acceptedStream, rejectedStream} {
+		message, err := stream.Recv()
+		if err != nil || message.GetConfig().GetRevision() != "rev-1" {
+			t.Fatalf("expected rev-1 config, got (%v, %v)", message, err)
+		}
+	}
+	if err := acceptedStream.Send(&push.DataplaneMessage{
+		Body: &push.DataplaneMessage_Ack{Ack: &push.Ack{AppliedRevision: "rev-1"}},
+	}); err != nil {
+		t.Fatalf("acceptedStream Ack: %v", err)
+	}
+	if err := rejectedStream.Send(&push.DataplaneMessage{
+		Body: &push.DataplaneMessage_Nack{Nack: &push.Nack{Revision: "rev-1", Reason: "port blocked"}},
+	}); err != nil {
+		t.Fatalf("rejectedStream Nack: %v", err)
+	}
+
+	firstResult, err := server.WaitApplied(t.Context(), gateway, "rev-1")
+	if err != nil {
+		t.Fatalf("WaitApplied rev-1: %v", err)
+	}
+	if firstResult.Applied != 1 || len(firstResult.Rejections) != 1 {
+		t.Fatalf("expected Applied=1 and 1 Rejection, got %+v", firstResult)
+	}
+
+	// Re-publishing rev-1 clears the rejection and re-sends only to rejectedStream.
+	if err := server.PublishDataplaneConfig(t.Context(), gateway, config1); err != nil {
+		t.Fatalf("re-publish rev-1: %v", err)
+	}
+	retryMessage, err := rejectedStream.Recv()
+	if err != nil || retryMessage.GetConfig().GetRevision() != "rev-1" {
+		t.Fatalf("expected re-pushed rev-1 on rejectedStream, got (%v, %v)", retryMessage, err)
+	}
+
+	waitDone := make(chan state.PublishResult, 1)
+	go func() {
+		result, waitErr := server.WaitApplied(t.Context(), gateway, "rev-1")
+		if waitErr != nil {
+			t.Errorf("WaitApplied after re-publish: %v", waitErr)
+		}
+		waitDone <- result
+	}()
+
+	if err := rejectedStream.Send(&push.DataplaneMessage{
+		Body: &push.DataplaneMessage_Ack{Ack: &push.Ack{AppliedRevision: "rev-1"}},
+	}); err != nil {
+		t.Fatalf("rejectedStream retry Ack: %v", err)
+	}
+	retryResult := <-waitDone
+	if retryResult.Applied != 2 || len(retryResult.Rejections) != 0 {
+		t.Fatalf("expected Applied=2 and 0 Rejections after retry Ack, got %+v", retryResult)
+	}
+
+	// Publishing rev-2 proves acceptedStream never received a duplicate rev-1 push.
+	config2 := &state.DataplaneConfig{GatewayName: gatewayKey, Revision: "rev-2"}
+	if err := server.PublishDataplaneConfig(t.Context(), gateway, config2); err != nil {
+		t.Fatalf("PublishDataplaneConfig rev-2: %v", err)
+	}
+	nextMessage, err := acceptedStream.Recv()
+	if err != nil || nextMessage.GetConfig().GetRevision() != "rev-2" {
+		t.Fatalf("expected rev-2 next on acceptedStream (no duplicate rev-1), got (%v, %v)", nextMessage, err)
+	}
+}

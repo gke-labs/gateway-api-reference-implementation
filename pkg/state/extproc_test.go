@@ -949,9 +949,10 @@ type captureExtProcUpdater struct {
 	routes    []InternalRoute
 }
 
-func (u *captureExtProcUpdater) UpdateConfig(listeners []InternalListener, routes []InternalRoute) {
+func (u *captureExtProcUpdater) UpdateConfig(listeners []InternalListener, routes []InternalRoute) error {
 	u.listeners = listeners
 	u.routes = routes
+	return nil
 }
 func (u *captureExtProcUpdater) UpdateCertificates(_ map[string]*tls.Certificate, _ *tls.Certificate) {
 }

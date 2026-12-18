@@ -642,3 +642,68 @@ func TestProxy_TCPIdleTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestProxy_UpdateConfig_BindFailureError(t *testing.T) {
+	tcpBlocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp blocker: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := tcpBlocker.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("close tcp blocker: %v", closeErr)
+		}
+	})
+	blockedTCPPort := tcpBlocker.Addr().(*net.TCPAddr).Port
+
+	udpBlocker, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp blocker: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := udpBlocker.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("close udp blocker: %v", closeErr)
+		}
+	})
+	blockedUDPPort := udpBlocker.LocalAddr().(*net.UDPAddr).Port
+
+	freeTCPPort := getFreePort(t)
+	proxyInstance := NewProxy()
+	proxyInstance.SetTCPBindHost("127.0.0.1")
+	proxyInstance.SetUDPBindHost("127.0.0.1")
+	t.Cleanup(func() {
+		if closeErr := proxyInstance.Close(); closeErr != nil {
+			t.Errorf("close proxy: %v", closeErr)
+		}
+	})
+
+	listeners := []state.InternalListener{
+		{Name: "tcp-free", Protocol: gatewayv1.TCPProtocolType, Port: gatewayv1.PortNumber(freeTCPPort)},
+		{Name: "tcp-blocked", Protocol: gatewayv1.TCPProtocolType, Port: gatewayv1.PortNumber(blockedTCPPort)},
+		{Name: "udp-blocked", Protocol: gatewayv1.UDPProtocolType, Port: gatewayv1.PortNumber(blockedUDPPort)},
+	}
+	routes := []state.InternalRoute{{Hostnames: []state.RouteHostname{state.NewRouteHostname("example.com", "example.com")}}}
+
+	err = proxyInstance.UpdateConfig(listeners, routes)
+	if !errors.Is(err, ErrListenerBind) {
+		t.Fatalf("expected ErrListenerBind, got %v", err)
+	}
+	if proxyInstance.GetTCPListener(gatewayv1.PortNumber(freeTCPPort)) == nil {
+		t.Fatalf("expected unblocked TCP listener %d to bind despite sibling bind errors", freeTCPPort)
+	}
+	if proxyInstance.GetTCPListener(gatewayv1.PortNumber(blockedTCPPort)) != nil || proxyInstance.GetUDPListener(gatewayv1.PortNumber(blockedUDPPort)) != nil {
+		t.Fatalf("expected blocked listeners not to be registered")
+	}
+
+	if err := tcpBlocker.Close(); err != nil {
+		t.Fatalf("close tcp blocker: %v", err)
+	}
+	if err := udpBlocker.Close(); err != nil {
+		t.Fatalf("close udp blocker: %v", err)
+	}
+	if err := proxyInstance.UpdateConfig(listeners, routes); err != nil {
+		t.Fatalf("expected UpdateConfig to succeed after blockers closed, got %v", err)
+	}
+	if proxyInstance.GetTCPListener(gatewayv1.PortNumber(blockedTCPPort)) == nil || proxyInstance.GetUDPListener(gatewayv1.PortNumber(blockedUDPPort)) == nil {
+		t.Fatalf("expected TCP and UDP listeners to be bound after retry")
+	}
+}

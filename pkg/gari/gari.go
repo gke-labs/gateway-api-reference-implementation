@@ -437,12 +437,19 @@ func (s *Server) listenerOptionsLocked() proxyproto.ListenerOptions {
 	}
 }
 
-func (s *Server) updateListenerFilters(opts proxyproto.ListenerOptions) error {
-	if _, err := proxyproto.ParseCIDRs(opts.AllowedSourceCIDRs); err != nil {
+func validateListenerOptions(options proxyproto.ListenerOptions) error {
+	if _, err := proxyproto.ParseCIDRs(options.AllowedSourceCIDRs); err != nil {
 		return fmt.Errorf("parsing allowedSourceCIDRs: %w", err)
 	}
-	if _, err := proxyproto.ParseCIDRs(opts.ProxyProtocolTrustedCIDRs); err != nil {
+	if _, err := proxyproto.ParseCIDRs(options.ProxyProtocolTrustedCIDRs); err != nil {
 		return fmt.Errorf("parsing proxyProtocolTrustedCIDRs: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) updateListenerFilters(opts proxyproto.ListenerOptions) error {
+	if err := validateListenerOptions(opts); err != nil {
+		return err
 	}
 
 	s.filterMu.Lock()
@@ -723,11 +730,17 @@ func (s *Server) healthzHandlers() (readyz http.Handler, healthzHandler http.Han
 }
 
 func (s *Server) appliedRevisionsList() []string {
-	s.appliedMu.RLock()
-	defer s.appliedMu.RUnlock()
-	revisions := make([]string, 0, len(s.appliedRevisions))
-	for _, rev := range s.appliedRevisions {
-		revisions = append(revisions, rev)
+	revisions := make([]string, 0)
+	if !s.opts.DataplaneMode && s.state != nil {
+		for _, revision := range s.state.AppliedRevisions() {
+			revisions = append(revisions, revision)
+		}
+	} else {
+		s.appliedMu.RLock()
+		for _, revision := range s.appliedRevisions {
+			revisions = append(revisions, revision)
+		}
+		s.appliedMu.RUnlock()
 	}
 	slices.Sort(revisions)
 	return revisions
@@ -744,6 +757,9 @@ func (s *Server) recordAppliedRevision(gatewayKey, revision string) {
 
 // AppliedRevision returns the applied revision for the given gatewayKey, or empty string if none.
 func (s *Server) AppliedRevision(gatewayKey string) string {
+	if !s.opts.DataplaneMode && s.state != nil {
+		return s.state.AppliedRevisions()[gatewayKey]
+	}
 	s.appliedMu.RLock()
 	defer s.appliedMu.RUnlock()
 	return s.appliedRevisions[gatewayKey]
@@ -789,21 +805,6 @@ func (s *Server) SetupWithManager(mgr ctrl.Manager) error {
 	userHook := s.opts.OnGatewaysUpdate
 	wrappedHook := func(gateways []*gatewayv1.Gateway) {
 		s.proxySynced.Store(true)
-		newRevisions := make(map[string]string, len(gateways))
-		for _, gw := range gateways {
-			if gw == nil {
-				continue
-			}
-			gwKey := types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}
-			if s.state != nil {
-				if dpCfg := s.state.GetDataplaneConfig(gwKey); dpCfg != nil && dpCfg.Revision != "" {
-					newRevisions[gwKey.String()] = dpCfg.Revision
-				}
-			}
-		}
-		s.appliedMu.Lock()
-		s.appliedRevisions = newRevisions
-		s.appliedMu.Unlock()
 		if userHook != nil {
 			userHook(gateways)
 		}
@@ -831,11 +832,6 @@ func (s *Server) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 func (s *Server) applyDataplaneConfig(data []byte) error {
-	if err := state.ApplyDataplaneConfig(s.proxy, data); err != nil {
-		return fmt.Errorf("failed to apply dataplane config: %w", err)
-	}
-	s.proxySynced.Store(true)
-
 	dpCfg, err := state.UnmarshalDataplaneConfig(data)
 	if err != nil {
 		return fmt.Errorf("failed to unmarshal dataplane config: %w", err)
@@ -846,14 +842,25 @@ func (s *Server) applyDataplaneConfig(data []byte) error {
 		ProxyProtocol:             dpCfg.ProxyProtocol,
 		ProxyProtocolTrustedCIDRs: dpCfg.ProxyProtocolTrustedCIDRs,
 	}
-	if err := s.updateListenerFilters(opts); err != nil {
+	if err := validateListenerOptions(opts); err != nil {
 		return fmt.Errorf("failed to update listener filters: %w", err)
 	}
 
+	bindErr := state.ApplyDataplaneConfig(s.proxy, data)
+	if bindErr != nil && !errors.Is(bindErr, proxy.ErrListenerBind) {
+		return fmt.Errorf("failed to apply dataplane config: %w", bindErr)
+	}
+	if err := s.updateListenerFilters(opts); err != nil {
+		return fmt.Errorf("failed to update listener filters: %w", err)
+	}
+	if bindErr != nil {
+		return fmt.Errorf("failed to apply dataplane config: %w", bindErr)
+	}
+
+	s.proxySynced.Store(true)
 	if dpCfg.Revision != "" {
 		s.recordAppliedRevision(dpCfg.GatewayName.String(), dpCfg.Revision)
 	}
-
 	return nil
 }
 

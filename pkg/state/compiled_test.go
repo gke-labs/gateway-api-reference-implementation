@@ -4933,9 +4933,10 @@ type mockProxyUpdater struct {
 	challenges []HTTP01Challenge
 }
 
-func (m *mockProxyUpdater) UpdateConfig(listeners []InternalListener, routes []InternalRoute) {
+func (m *mockProxyUpdater) UpdateConfig(listeners []InternalListener, routes []InternalRoute) error {
 	m.listeners = listeners
 	m.routes = routes
+	return nil
 }
 
 func (m *mockProxyUpdater) UpdateCertificates(certs map[string]*tls.Certificate, defaultCert *tls.Certificate) {
