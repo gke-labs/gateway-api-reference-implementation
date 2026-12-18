@@ -316,7 +316,7 @@ func (h *internalAPITestHarness) publishConfigOnServer(ctx context.Context, t *t
 	}
 	config, err := state.BuildDataplaneConfig(h.gwKey, []state.InternalListener{
 		{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Routes: []state.InternalRoute{route}},
-	}, []state.InternalRoute{route}, nil, nil, nil)
+	}, []state.InternalRoute{route}, nil)
 	if err != nil {
 		t.Fatalf("BuildDataplaneConfig failed: %v", err)
 	}

@@ -16,7 +16,6 @@ package state
 
 import (
 	"context"
-	"crypto/tls"
 	"net/http"
 	"testing"
 	"time"
@@ -952,8 +951,6 @@ type captureExtProcUpdater struct {
 func (u *captureExtProcUpdater) UpdateConfig(listeners []InternalListener, routes []InternalRoute) {
 	u.listeners = listeners
 	u.routes = routes
-}
-func (u *captureExtProcUpdater) UpdateCertificates(_ map[string]*tls.Certificate, _ *tls.Certificate) {
 }
 func (u *captureExtProcUpdater) UpdateChallenges(_ []HTTP01Challenge) {}
 

@@ -18,11 +18,18 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -455,6 +462,47 @@ func TestServerCustomHTTPListener(t *testing.T) {
 	}
 }
 
+func generateTestCertForHostnames(t *testing.T, dnsNames ...string) tls.Certificate {
+	t.Helper()
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		t.Fatalf("failed to generate serial: %v", err)
+	}
+	commonName := "localhost"
+	if len(dnsNames) > 0 {
+		commonName = dnsNames[0]
+	}
+	template := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: commonName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     dnsNames,
+	}
+	certificateDER, err := x509.CreateCertificate(rand.Reader, template, template, &privateKey.PublicKey, privateKey)
+	if err != nil {
+		t.Fatalf("failed to create cert: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(privateKey)
+	if err != nil {
+		t.Fatalf("failed to marshal key: %v", err)
+	}
+	certificate, err := tls.X509KeyPair(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificateDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+	)
+	if err != nil {
+		t.Fatalf("failed to load key pair: %v", err)
+	}
+	return certificate
+}
+
 func TestServerCustomHTTPSListener(t *testing.T) {
 	httpsLis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -470,6 +518,15 @@ func TestServerCustomHTTPSListener(t *testing.T) {
 
 	st := state.NewState()
 	p := proxy.NewProxy()
+	cert := generateTestCertForHostnames(t, "localhost")
+	p.UpdateListeners([]state.InternalListener{
+		{
+			Name:         "https",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         443,
+			Certificates: []*tls.Certificate{&cert},
+		},
+	})
 
 	server := &Server{
 		opts:  opts,
@@ -591,10 +648,7 @@ func TestServerPushServer_CustomListener(t *testing.T) {
 	}
 	defer listener.Close()
 
-	cert, err := GenerateSelfSignedCert()
-	if err != nil {
-		t.Fatalf("failed to generate test cert: %v", err)
-	}
+	cert := generateTestCertForHostnames(t, "localhost")
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 	}
@@ -837,6 +891,15 @@ func TestHTTP3_DisabledByDefault(t *testing.T) {
 
 	st := state.NewState()
 	p := proxy.NewProxy()
+	cert := generateTestCertForHostnames(t, "localhost")
+	p.UpdateListeners([]state.InternalListener{
+		{
+			Name:         "https",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         443,
+			Certificates: []*tls.Certificate{&cert},
+		},
+	})
 
 	server := &Server{
 		opts:  opts,
@@ -922,14 +985,17 @@ func TestHTTP3_Enabled_AltSvcAndQUICRouting(t *testing.T) {
 
 	st := state.NewState()
 	p := proxy.NewProxy()
+	exampleCert := generateTestCertForHostnames(t, "example.com")
+	otherCert := generateTestCertForHostnames(t, "*.other.com")
 
 	// Configure listeners and routes on proxy
 	p.UpdateListeners([]state.InternalListener{
 		{
-			Name:     "https",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Hostname: "example.com",
-			Port:     443,
+			Name:         "https",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Hostname:     "example.com",
+			Port:         443,
+			Certificates: []*tls.Certificate{&exampleCert},
 			Routes: []state.InternalRoute{
 				{
 					Hostnames: []state.RouteHostname{state.NewRouteHostname("example.com", "example.com")},
@@ -956,10 +1022,11 @@ func TestHTTP3_Enabled_AltSvcAndQUICRouting(t *testing.T) {
 			},
 		},
 		{
-			Name:     "https-wildcard",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Hostname: "*.other.com",
-			Port:     443,
+			Name:         "https-wildcard",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Hostname:     "*.other.com",
+			Port:         443,
+			Certificates: []*tls.Certificate{&otherCert},
 			Routes: []state.InternalRoute{
 				{
 					Hostnames: []state.RouteHostname{state.NewRouteHostname("*.other.com", "*.other.com")},
@@ -1003,7 +1070,7 @@ func TestHTTP3_Enabled_AltSvcAndQUICRouting(t *testing.T) {
 
 	// 1. Verify Alt-Svc on HTTPS TCP responses
 	tcpTr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "example.com"},
 	}
 	tcpClient := &http.Client{Transport: tcpTr, Timeout: 2 * time.Second}
 	reqURL := "https://" + httpsLis.Addr().String() + "/foo"
@@ -1132,13 +1199,15 @@ func TestHTTP3_TCPCrossProtocolResumption(t *testing.T) {
 
 	st := state.NewState()
 	p := proxy.NewProxy()
+	resumptionCert := generateTestCertForHostnames(t, "example.com")
 
 	p.UpdateListeners([]state.InternalListener{
 		{
-			Name:     "https-resumption",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Hostname: "example.com",
-			Port:     443,
+			Name:         "https-resumption",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Hostname:     "example.com",
+			Port:         443,
+			Certificates: []*tls.Certificate{&resumptionCert},
 			Routes: []state.InternalRoute{
 				{
 					Hostnames: []state.RouteHostname{state.NewRouteHostname("example.com", "example.com")},
@@ -1344,6 +1413,15 @@ func TestHTTP3_AutomaticAdvertisedPort(t *testing.T) {
 
 	st := state.NewState()
 	p := proxy.NewProxy()
+	cert := generateTestCertForHostnames(t, "localhost")
+	p.UpdateListeners([]state.InternalListener{
+		{
+			Name:         "https",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         443,
+			Certificates: []*tls.Certificate{&cert},
+		},
+	})
 
 	server := &Server{
 		opts:  opts,
@@ -1432,13 +1510,15 @@ func TestHTTP3_StripBackendAltSvc(t *testing.T) {
 
 	st := state.NewState()
 	p := proxy.NewProxy()
+	cert := generateTestCertForHostnames(t, "example.com")
 
 	p.UpdateListeners([]state.InternalListener{
 		{
-			Name:     "https",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Hostname: "example.com",
-			Port:     443,
+			Name:         "https",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Hostname:     "example.com",
+			Port:         443,
+			Certificates: []*tls.Certificate{&cert},
 			Routes: []state.InternalRoute{
 				{
 					Hostnames: []state.RouteHostname{state.NewRouteHostname("example.com", "example.com")},
@@ -1481,7 +1561,7 @@ func TestHTTP3_StripBackendAltSvc(t *testing.T) {
 	}()
 
 	tcpTr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "example.com"},
 	}
 	tcpClient := &http.Client{Transport: tcpTr, Timeout: 2 * time.Second}
 	reqURL := "https://" + httpsLis.Addr().String() + "/foo"
@@ -1580,13 +1660,15 @@ func TestHTTP3_Disabled_StripBackendAltSvc(t *testing.T) {
 
 	st := state.NewState()
 	p := proxy.NewProxy()
+	cert := generateTestCertForHostnames(t, "example.com")
 
 	p.UpdateListeners([]state.InternalListener{
 		{
-			Name:     "https",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Hostname: "example.com",
-			Port:     443,
+			Name:         "https",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Hostname:     "example.com",
+			Port:         443,
+			Certificates: []*tls.Certificate{&cert},
 			Routes: []state.InternalRoute{
 				{
 					Hostnames: []state.RouteHostname{state.NewRouteHostname("example.com", "example.com")},
@@ -1629,7 +1711,7 @@ func TestHTTP3_Disabled_StripBackendAltSvc(t *testing.T) {
 	}()
 
 	tcpTr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "example.com"},
 	}
 	tcpClient := &http.Client{Transport: tcpTr, Timeout: 2 * time.Second}
 	reqURL := "https://" + httpsLis.Addr().String() + "/foo"
@@ -1683,6 +1765,15 @@ func TestHTTP3_CustomQUICConfig(t *testing.T) {
 
 	st := state.NewState()
 	p := proxy.NewProxy()
+	cert := generateTestCertForHostnames(t, "example.com")
+	p.UpdateListeners([]state.InternalListener{
+		{
+			Name:         "https",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         443,
+			Certificates: []*tls.Certificate{&cert},
+		},
+	})
 
 	server := &Server{
 		opts:  opts,
@@ -1891,7 +1982,7 @@ func TestDataplane_AppliedRevisionEndpoint(t *testing.T) {
 	}
 	dpConfig1, err := state.BuildDataplaneConfig(gwKey, []state.InternalListener{
 		{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Routes: []state.InternalRoute{route1}},
-	}, []state.InternalRoute{route1}, nil, nil, nil)
+	}, []state.InternalRoute{route1}, nil)
 	if err != nil {
 		t.Fatalf("BuildDataplaneConfig 1 failed: %v", err)
 	}
@@ -1926,7 +2017,7 @@ func TestDataplane_AppliedRevisionEndpoint(t *testing.T) {
 	}
 	dpConfig2, err := state.BuildDataplaneConfig(gwKey, []state.InternalListener{
 		{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Routes: []state.InternalRoute{route2}},
-	}, []state.InternalRoute{route2}, nil, nil, nil)
+	}, []state.InternalRoute{route2}, nil)
 	if err != nil {
 		t.Fatalf("BuildDataplaneConfig 2 failed: %v", err)
 	}
@@ -2066,10 +2157,7 @@ func TestDataplane_RoutesAndCertificates(t *testing.T) {
 	var backendPort int
 	_, _ = fmt.Sscanf(backendPortStr, "%d", &backendPort)
 
-	cert, err := GenerateSelfSignedCert()
-	if err != nil {
-		t.Fatalf("failed to generate cert: %v", err)
-	}
+	cert := generateTestCertForHostnames(t, "https.example.com")
 
 	const (
 		gwNamespace = "default"
@@ -2091,13 +2179,10 @@ func TestDataplane_RoutesAndCertificates(t *testing.T) {
 	}
 	listeners := []state.InternalListener{
 		{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Routes: []state.InternalRoute{route}},
-		{Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType},
-	}
-	certsMap := map[string]*tls.Certificate{
-		"https.example.com": &cert,
+		{Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType, Certificates: []*tls.Certificate{&cert}},
 	}
 
-	dpConfig, err := state.BuildDataplaneConfig(gwKey, listeners, []state.InternalRoute{route}, certsMap, &cert, nil)
+	dpConfig, err := state.BuildDataplaneConfig(gwKey, listeners, []state.InternalRoute{route}, nil)
 	if err != nil {
 		t.Fatalf("BuildDataplaneConfig failed: %v", err)
 	}
@@ -2163,7 +2248,7 @@ func TestDataplane_RoutesAndCertificates(t *testing.T) {
 		t.Errorf("certificate presented on https listener does not match expected cert")
 	}
 
-	// 3. Assert default certificate fallback on unrecognized server name
+	// 3. Assert catch-all listener certificate fallback on unrecognized server name
 	fallbackClient := &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
@@ -2186,7 +2271,7 @@ func TestDataplane_RoutesAndCertificates(t *testing.T) {
 		t.Errorf("closing fallback response body: %v", closeErr)
 	}
 	if respFallback.TLS == nil || len(respFallback.TLS.PeerCertificates) == 0 {
-		t.Errorf("expected default fallback certificate on unrecognized server name")
+		t.Errorf("expected catch-all fallback certificate on unrecognized server name")
 	}
 
 	// 4. Publish second config with updated route and verify applied without restart
@@ -2217,9 +2302,9 @@ func TestDataplane_RoutesAndCertificates(t *testing.T) {
 	}
 	listeners2 := []state.InternalListener{
 		{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Routes: []state.InternalRoute{route2}},
-		{Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType},
+		{Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType, Certificates: []*tls.Certificate{&cert}},
 	}
-	dpConfig2, err := state.BuildDataplaneConfig(gwKey, listeners2, []state.InternalRoute{route2}, certsMap, &cert, nil)
+	dpConfig2, err := state.BuildDataplaneConfig(gwKey, listeners2, []state.InternalRoute{route2}, nil)
 	if err != nil {
 		t.Fatalf("BuildDataplaneConfig 2 failed: %v", err)
 	}
@@ -2278,15 +2363,9 @@ func TestDataplane_RoutesAndCertificates(t *testing.T) {
 }
 
 func TestInProcessDataplanePublisher_MultipleGatewaysDistinctCertificates(t *testing.T) {
-	// Generate distinct self-signed certificates
-	certA, err := GenerateSelfSignedCert()
-	if err != nil {
-		t.Fatalf("failed to generate certA: %v", err)
-	}
-	certB, err := GenerateSelfSignedCert()
-	if err != nil {
-		t.Fatalf("failed to generate certB: %v", err)
-	}
+	// Generate distinct self-signed certificates matching each listener hostname
+	certA := generateTestCertForHostnames(t, "a.example.com")
+	certB := generateTestCertForHostnames(t, "b.example.com")
 
 	if bytes.Equal(certA.Certificate[0], certB.Certificate[0]) {
 		t.Fatalf("expected distinct certificates for certA and certB")
@@ -2309,28 +2388,22 @@ func TestInProcessDataplanePublisher_MultipleGatewaysDistinctCertificates(t *tes
 	}
 
 	listenersA := []state.InternalListener{
-		{Name: "https-a", Port: 443, Protocol: gatewayv1.HTTPSProtocolType, Hostname: "a.example.com"},
-	}
-	certsMapA := map[string]*tls.Certificate{
-		"a.example.com": &certA,
+		{Name: "https-a", Port: 443, Protocol: gatewayv1.HTTPSProtocolType, Hostname: "a.example.com", Certificates: []*tls.Certificate{&certA}},
 	}
 	dpConfigA, err := state.BuildDataplaneConfig(
 		types.NamespacedName{Namespace: gwA.Namespace, Name: gwA.Name},
-		listenersA, nil, certsMapA, &certA, nil,
+		listenersA, nil, nil,
 	)
 	if err != nil {
 		t.Fatalf("BuildDataplaneConfig gwA failed: %v", err)
 	}
 
 	listenersB := []state.InternalListener{
-		{Name: "https-b", Port: 443, Protocol: gatewayv1.HTTPSProtocolType, Hostname: "b.example.com"},
-	}
-	certsMapB := map[string]*tls.Certificate{
-		"b.example.com": &certB,
+		{Name: "https-b", Port: 443, Protocol: gatewayv1.HTTPSProtocolType, Hostname: "b.example.com", Certificates: []*tls.Certificate{&certB}},
 	}
 	dpConfigB, err := state.BuildDataplaneConfig(
 		types.NamespacedName{Namespace: gwB.Namespace, Name: gwB.Name},
-		listenersB, nil, certsMapB, &certB, nil,
+		listenersB, nil, nil,
 	)
 	if err != nil {
 		t.Fatalf("BuildDataplaneConfig gwB failed: %v", err)
@@ -2345,7 +2418,11 @@ func TestInProcessDataplanePublisher_MultipleGatewaysDistinctCertificates(t *tes
 	}
 
 	// Assert each hostname resolves to its own distinct certificate
-	gotA, err := p.GetCertificate(&tls.ClientHelloInfo{ServerName: "a.example.com"})
+	gotA, err := p.GetCertificate(&tls.ClientHelloInfo{
+		ServerName:        "a.example.com",
+		SupportedVersions: []uint16{tls.VersionTLS13},
+		SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+	})
 	if err != nil {
 		t.Fatalf("GetCertificate for a.example.com failed: %v", err)
 	}
@@ -2353,7 +2430,11 @@ func TestInProcessDataplanePublisher_MultipleGatewaysDistinctCertificates(t *tes
 		t.Errorf("a.example.com did not resolve to certA")
 	}
 
-	gotB, err := p.GetCertificate(&tls.ClientHelloInfo{ServerName: "b.example.com"})
+	gotB, err := p.GetCertificate(&tls.ClientHelloInfo{
+		ServerName:        "b.example.com",
+		SupportedVersions: []uint16{tls.VersionTLS13},
+		SignatureSchemes:  []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256},
+	})
 	if err != nil {
 		t.Fatalf("GetCertificate for b.example.com failed: %v", err)
 	}
@@ -2439,6 +2520,15 @@ func TestHTTPS_TLSStallAfterClientHello_ClosedOnReadHeaderTimeout(t *testing.T) 
 
 	st := state.NewState()
 	p := proxy.NewProxy()
+	cert := generateTestCertForHostnames(t, "example.com")
+	p.UpdateListeners([]state.InternalListener{
+		{
+			Name:         "https",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         443,
+			Certificates: []*tls.Certificate{&cert},
+		},
+	})
 	server := &Server{
 		opts:  opts,
 		state: st,
@@ -2862,17 +2952,11 @@ func TestDataplane_HTTPS_ListenerOptionsPreservedWhenConfigSyncsBeforeListenerSt
 		},
 	}
 
-	cert, err := GenerateSelfSignedCert()
-	if err != nil {
-		t.Fatalf("failed to generate cert: %v", err)
-	}
+	cert := generateTestCertForHostnames(t, "example.com")
 	listeners := []state.InternalListener{
-		{Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType, Routes: []state.InternalRoute{route}},
+		{Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType, Routes: []state.InternalRoute{route}, Certificates: []*tls.Certificate{&cert}},
 	}
-	certsMap := map[string]*tls.Certificate{
-		"example.com": &cert,
-	}
-	dpConfig, err := state.BuildDataplaneConfig(gwKey, listeners, []state.InternalRoute{route}, certsMap, &cert, nil)
+	dpConfig, err := state.BuildDataplaneConfig(gwKey, listeners, []state.InternalRoute{route}, nil)
 	if err != nil {
 		t.Fatalf("BuildDataplaneConfig failed: %v", err)
 	}
@@ -2902,7 +2986,6 @@ func TestDataplane_HTTPS_ListenerOptionsPreservedWhenConfigSyncsBeforeListenerSt
 			ProxyAddr:                 "",
 			ProxyHTTPSAddr:            "",
 			Scheme:                    scheme,
-			DefaultCertificate:        &cert,
 		},
 		proxy: p,
 	}

@@ -72,9 +72,6 @@ func TestSNIListener_PassthroughAndHTTPSAndFailClosed(t *testing.T) {
 	proxyCAPEM, proxyTLSCert := generateTestCAAndCert(t, []string{"https.example.com"}, nil)
 
 	p := NewProxy()
-	p.UpdateCertificates(map[string]*tls.Certificate{
-		"https.example.com": &proxyTLSCert,
-	}, &proxyTLSCert)
 
 	// 4. Configure listeners on proxy:
 	// - One TLS Passthrough listener for passthrough.example.com
@@ -116,11 +113,12 @@ func TestSNIListener_PassthroughAndHTTPSAndFailClosed(t *testing.T) {
 				TLSBackends: map[string][]state.InternalTLSBackend{"passthrough.example.com": {{Target: net.JoinHostPort(backendHost, backendPortStr), Weight: 1}}},
 			},
 			{
-				Name:     "https-terminating",
-				Protocol: gatewayv1.HTTPSProtocolType,
-				Port:     443,
-				Hostname: "https.example.com",
-				Routes:   httpsRoutes,
+				Name:         "https-terminating",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         443,
+				Hostname:     "https.example.com",
+				Routes:       httpsRoutes,
+				Certificates: []*tls.Certificate{&proxyTLSCert},
 			},
 		},
 		httpsRoutes,
@@ -249,10 +247,6 @@ func TestSNIListener_ShutdownMidHandshakeRace(t *testing.T) {
 	_, termTLSCert := generateTestCAAndCert(t, []string{"terminate.example.com"}, nil)
 
 	p := NewProxy()
-	p.UpdateCertificates(map[string]*tls.Certificate{
-		"https.example.com":     &proxyTLSCert,
-		"terminate.example.com": &termTLSCert,
-	}, &proxyTLSCert)
 
 	echoLis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -273,18 +267,20 @@ func TestSNIListener_ShutdownMidHandshakeRace(t *testing.T) {
 	p.UpdateConfig(
 		[]state.InternalListener{
 			{
-				Name:     "https",
-				Protocol: gatewayv1.HTTPSProtocolType,
-				Port:     443,
-				Hostname: "https.example.com",
+				Name:         "https",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         443,
+				Hostname:     "https.example.com",
+				Certificates: []*tls.Certificate{&proxyTLSCert},
 			},
 			{
-				Name:        "tls-terminate",
-				Protocol:    gatewayv1.TLSProtocolType,
-				Port:        443,
-				Hostname:    "terminate.example.com",
-				TLSMode:     &terminateMode,
-				TLSBackends: map[string][]state.InternalTLSBackend{"terminate.example.com": {{Target: echoLis.Addr().String(), Weight: 1}}},
+				Name:         "tls-terminate",
+				Protocol:     gatewayv1.TLSProtocolType,
+				Port:         443,
+				Hostname:     "terminate.example.com",
+				TLSMode:      &terminateMode,
+				Certificates: []*tls.Certificate{&termTLSCert},
+				TLSBackends:  map[string][]state.InternalTLSBackend{"terminate.example.com": {{Target: echoLis.Addr().String(), Weight: 1}}},
 			},
 		},
 		nil,
@@ -386,15 +382,13 @@ func TestSNIListener_BypassToggle(t *testing.T) {
 	_, proxyTLSCert := generateTestCAAndCert(t, []string{"https.example.com"}, nil)
 
 	p := NewProxy()
-	p.UpdateCertificates(map[string]*tls.Certificate{
-		"https.example.com": &proxyTLSCert,
-	}, &proxyTLSCert)
 
 	httpsListener := state.InternalListener{
-		Name:     "https-listener",
-		Protocol: gatewayv1.HTTPSProtocolType,
-		Port:     443,
-		Hostname: "https.example.com",
+		Name:         "https-listener",
+		Protocol:     gatewayv1.HTTPSProtocolType,
+		Port:         443,
+		Hostname:     "https.example.com",
+		Certificates: []*tls.Certificate{&proxyTLSCert},
 	}
 
 	backendCAPEM, backendTLSCert := generateTestCAAndCert(t, []string{"passthrough.example.com"}, nil)
@@ -646,9 +640,6 @@ func BenchmarkSNIListener_HTTPSOnly(b *testing.B) {
 	_, proxyTLSCert := generateTestCAAndCert(b, []string{"https.example.com"}, nil)
 
 	p := NewProxy()
-	p.UpdateCertificates(map[string]*tls.Certificate{
-		"https.example.com": &proxyTLSCert,
-	}, &proxyTLSCert)
 
 	httpsRoutes := []state.InternalRoute{
 		{
@@ -665,11 +656,12 @@ func BenchmarkSNIListener_HTTPSOnly(b *testing.B) {
 	p.UpdateConfig(
 		[]state.InternalListener{
 			{
-				Name:     "https",
-				Protocol: gatewayv1.HTTPSProtocolType,
-				Port:     443,
-				Hostname: "https.example.com",
-				Routes:   httpsRoutes,
+				Name:         "https",
+				Protocol:     gatewayv1.HTTPSProtocolType,
+				Port:         443,
+				Hostname:     "https.example.com",
+				Routes:       httpsRoutes,
+				Certificates: []*tls.Certificate{&proxyTLSCert},
 			},
 		},
 		httpsRoutes,
@@ -781,9 +773,6 @@ func TestSNIListener_TerminateAndMixedAndMissingCert(t *testing.T) {
 	termCAPEM, termTLSCert := generateTestCAAndCert(t, []string{"terminate.example.com"}, nil)
 
 	p := NewProxy()
-	p.UpdateCertificates(map[string]*tls.Certificate{
-		"terminate.example.com": &termTLSCert,
-	}, nil)
 
 	// 4. Configure listeners on proxy on the same port (8443):
 	// - Terminate listener for terminate.example.com
@@ -795,12 +784,13 @@ func TestSNIListener_TerminateAndMixedAndMissingCert(t *testing.T) {
 	p.UpdateConfig(
 		[]state.InternalListener{
 			{
-				Name:        "tls-terminate",
-				Protocol:    gatewayv1.TLSProtocolType,
-				Port:        8443,
-				Hostname:    "terminate.example.com",
-				TLSMode:     &terminateMode,
-				TLSBackends: map[string][]state.InternalTLSBackend{"terminate.example.com": {{Target: echoLis.Addr().String(), Weight: 1}}},
+				Name:         "tls-terminate",
+				Protocol:     gatewayv1.TLSProtocolType,
+				Port:         8443,
+				Hostname:     "terminate.example.com",
+				TLSMode:      &terminateMode,
+				Certificates: []*tls.Certificate{&termTLSCert},
+				TLSBackends:  map[string][]state.InternalTLSBackend{"terminate.example.com": {{Target: echoLis.Addr().String(), Weight: 1}}},
 			},
 			{
 				Name:        "tls-passthrough",
@@ -1253,9 +1243,6 @@ func TestSNIListener_ConsistentConfigSnapshotDuringSwap(t *testing.T) {
 func TestTLSSessionResumption_HTTPSListener(t *testing.T) {
 	caPEM, cert := generateTestCAAndCert(t, []string{"https.example.com"}, nil)
 	p := NewProxy()
-	p.UpdateCertificates(map[string]*tls.Certificate{
-		"https.example.com": &cert,
-	}, &cert)
 
 	routes := []state.InternalRoute{
 		{
@@ -1271,11 +1258,12 @@ func TestTLSSessionResumption_HTTPSListener(t *testing.T) {
 	}
 	p.UpdateConfig([]state.InternalListener{
 		{
-			Name:     "https-listener",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Port:     8443,
-			Hostname: "https.example.com",
-			Routes:   routes,
+			Name:         "https-listener",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         8443,
+			Hostname:     "https.example.com",
+			Routes:       routes,
+			Certificates: []*tls.Certificate{&cert},
 		},
 	}, routes)
 
@@ -1346,9 +1334,6 @@ func TestTLSSessionResumption_HTTPSListener(t *testing.T) {
 func TestTLSSessionResumption_HTTPSListener_ConcurrentWithReadLock(t *testing.T) {
 	caPEM, cert := generateTestCAAndCert(t, []string{"https.example.com"}, nil)
 	p := NewProxy()
-	p.UpdateCertificates(map[string]*tls.Certificate{
-		"https.example.com": &cert,
-	}, &cert)
 
 	routes := []state.InternalRoute{
 		{
@@ -1364,11 +1349,12 @@ func TestTLSSessionResumption_HTTPSListener_ConcurrentWithReadLock(t *testing.T)
 	}
 	p.UpdateConfig([]state.InternalListener{
 		{
-			Name:     "https-listener",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Port:     8443,
-			Hostname: "https.example.com",
-			Routes:   routes,
+			Name:         "https-listener",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         8443,
+			Hostname:     "https.example.com",
+			Routes:       routes,
+			Certificates: []*tls.Certificate{&cert},
 		},
 	}, routes)
 
@@ -1444,9 +1430,6 @@ func TestTLSSessionResumption_HTTPSListener_ConcurrentWithReadLock(t *testing.T)
 func TestTLSSessionResumption_TLSRouteTerminate(t *testing.T) {
 	caPEM, cert := generateTestCAAndCert(t, []string{"tls.example.com"}, nil)
 	p := NewProxy()
-	p.UpdateCertificates(map[string]*tls.Certificate{
-		"tls.example.com": &cert,
-	}, &cert)
 
 	// Plain TCP backend that echoes back
 	backendLis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1475,11 +1458,12 @@ func TestTLSSessionResumption_TLSRouteTerminate(t *testing.T) {
 	terminateMode := gatewayv1.TLSModeTerminate
 	p.UpdateConfig([]state.InternalListener{
 		{
-			Name:     "tls-terminate-listener",
-			Protocol: gatewayv1.TLSProtocolType,
-			Port:     8443,
-			Hostname: "tls.example.com",
-			TLSMode:  &terminateMode,
+			Name:         "tls-terminate-listener",
+			Protocol:     gatewayv1.TLSProtocolType,
+			Port:         8443,
+			Hostname:     "tls.example.com",
+			TLSMode:      &terminateMode,
+			Certificates: []*tls.Certificate{&cert},
 			TLSBackends: map[string][]state.InternalTLSBackend{
 				"tls.example.com": {
 					{
@@ -1637,14 +1621,14 @@ func TestTLSRouteTerminate_BackendTLSPolicy(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := NewProxy()
-			p.UpdateCertificates(map[string]*tls.Certificate{"tls.example.com": &frontendCert}, &frontendCert)
 			p.UpdateConfig([]state.InternalListener{{
-				Name:        "listener",
-				Protocol:    gatewayv1.TLSProtocolType,
-				Port:        8443,
-				Hostname:    "tls.example.com",
-				TLSMode:     &terminateMode,
-				TLSBackends: map[string][]state.InternalTLSBackend{"tls.example.com": {tt.backend}},
+				Name:         "listener",
+				Protocol:     gatewayv1.TLSProtocolType,
+				Port:         8443,
+				Hostname:     "tls.example.com",
+				TLSMode:      &terminateMode,
+				Certificates: []*tls.Certificate{&frontendCert},
+				TLSBackends:  map[string][]state.InternalTLSBackend{"tls.example.com": {tt.backend}},
 			}}, nil)
 
 			rawLis, err := net.Listen("tcp", "127.0.0.1:0")

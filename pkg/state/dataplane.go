@@ -79,9 +79,7 @@ type DataplaneConfig struct {
 	GatewayName               types.NamespacedName       `json:"gatewayName"`
 	Listeners                 []InternalListener         `json:"listeners"`
 	Routes                    []InternalRoute            `json:"routes"`
-	Certificates              map[string]CertificateData `json:"certificates,omitempty"`     // certID -> CertificateData
-	HostCertificates          map[string]string          `json:"hostCertificates,omitempty"` // hostname -> certID
-	DefaultCertID             string                     `json:"defaultCertID,omitempty"`
+	Certificates              map[string]CertificateData `json:"certificates,omitempty"` // certID -> CertificateData
 	BackendClientCertID       string                     `json:"backendClientCertID,omitempty"`
 	AllowedSourceCIDRs        []string                   `json:"allowedSourceCIDRs,omitempty"`
 	ProxyProtocol             string                     `json:"proxyProtocol,omitempty"`
@@ -222,21 +220,18 @@ func dataToTLSCert(data CertificateData) (*tls.Certificate, error) {
 	return cert, nil
 }
 
-// BuildDataplaneConfig constructs a DataplaneConfig from listeners, routes, certificates, default certificate, and backend client certificate.
+// BuildDataplaneConfig constructs a DataplaneConfig from listeners, routes, and backend client certificate.
 func BuildDataplaneConfig(
 	gwKey types.NamespacedName,
 	listeners []InternalListener,
 	routes []InternalRoute,
-	certsMap map[string]*tls.Certificate,
-	defaultCert *tls.Certificate,
 	backendClientCert *tls.Certificate,
 ) (*DataplaneConfig, error) {
 	cfg := &DataplaneConfig{
-		GatewayName:      gwKey,
-		Listeners:        listeners,
-		Routes:           routes,
-		Certificates:     make(map[string]CertificateData),
-		HostCertificates: make(map[string]string),
+		GatewayName:  gwKey,
+		Listeners:    listeners,
+		Routes:       routes,
+		Certificates: make(map[string]CertificateData),
 	}
 
 	certIDMap := make(map[*tls.Certificate]string)
@@ -264,14 +259,6 @@ func BuildDataplaneConfig(
 		return id, nil
 	}
 
-	if defaultCert != nil {
-		id, err := getCertID(defaultCert)
-		if err != nil {
-			return nil, err
-		}
-		cfg.DefaultCertID = id
-	}
-
 	if backendClientCert != nil {
 		id, err := getCertID(backendClientCert)
 		if err != nil {
@@ -282,35 +269,36 @@ func BuildDataplaneConfig(
 
 	if cfg.BackendClientCertID != "" {
 		cfg.Routes = wireRoutesBackendClientCertID(routes, cfg.BackendClientCertID)
+	}
+
+	if len(listeners) > 0 {
 		clonedListeners := make([]InternalListener, len(listeners))
 		copy(clonedListeners, listeners)
 		for i := range clonedListeners {
-			clonedListeners[i].Routes = wireRoutesBackendClientCertID(clonedListeners[i].Routes, cfg.BackendClientCertID)
+			if cfg.BackendClientCertID != "" {
+				clonedListeners[i].Routes = wireRoutesBackendClientCertID(clonedListeners[i].Routes, cfg.BackendClientCertID)
+			}
+			if len(clonedListeners[i].Certificates) > 0 {
+				certIDs := make([]string, 0, len(clonedListeners[i].Certificates))
+				for _, cert := range clonedListeners[i].Certificates {
+					if cert == nil {
+						continue
+					}
+					id, err := getCertID(cert)
+					if err != nil {
+						return nil, err
+					}
+					certIDs = append(certIDs, id)
+				}
+				clonedListeners[i].CertificateIDs = certIDs
+			}
 		}
 		cfg.Listeners = clonedListeners
-	}
-
-	var hosts []string
-	for host := range certsMap {
-		hosts = append(hosts, host)
-	}
-	sort.Strings(hosts)
-
-	for _, host := range hosts {
-		cert := certsMap[host]
-		if cert != nil {
-			id, err := getCertID(cert)
-			if err != nil {
-				return nil, err
-			}
-			cfg.HostCertificates[host] = id
-		}
 	}
 
 	return cfg, nil
 }
 
-// ExtractCertificates reconstructs the certificates map and default certificate from DataplaneConfig.
 // ExtractParsedCertificates parses all certificates in DataplaneConfig once, keyed by certID.
 func (cfg *DataplaneConfig) ExtractParsedCertificates() (map[string]*tls.Certificate, error) {
 	if cfg == nil {
@@ -326,28 +314,6 @@ func (cfg *DataplaneConfig) ExtractParsedCertificates() (map[string]*tls.Certifi
 		parsedCerts[id] = tlsCert
 	}
 	return parsedCerts, nil
-}
-
-// ExtractCertificates reconstructs TLS certificates from DataplaneConfig.
-func (cfg *DataplaneConfig) ExtractCertificates() (map[string]*tls.Certificate, *tls.Certificate, error) {
-	parsedCerts, err := cfg.ExtractParsedCertificates()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	certsMap := make(map[string]*tls.Certificate)
-	for host, id := range cfg.HostCertificates {
-		if cert, ok := parsedCerts[id]; ok {
-			certsMap[host] = cert
-		}
-	}
-
-	var defaultCert *tls.Certificate
-	if cfg.DefaultCertID != "" {
-		defaultCert = parsedCerts[cfg.DefaultCertID]
-	}
-
-	return certsMap, defaultCert, nil
 }
 
 // ExtractBackendClientCertificate reconstructs the backend client certificate from DataplaneConfig.
@@ -369,10 +335,9 @@ func BuildGatewayDataplaneConfig(cg *CompiledGateway) (*DataplaneConfig, error) 
 	}
 	gwKey := types.NamespacedName{Namespace: cg.Gateway.Namespace, Name: cg.Gateway.Name}
 	listeners, routes := BuildProxyConfig([]*CompiledGateway{cg})
-	certsMap, defaultCert := ExtractCertificates([]*CompiledGateway{cg})
 	backendClientCert := cg.BackendClientCert
 
-	cfg, err := BuildDataplaneConfig(gwKey, listeners, routes, certsMap, defaultCert, backendClientCert)
+	cfg, err := BuildDataplaneConfig(gwKey, listeners, routes, backendClientCert)
 	if err != nil {
 		return nil, err
 	}
@@ -423,16 +388,15 @@ func UnmarshalDataplaneConfig(data []byte) (*DataplaneConfig, error) {
 	return &cfg, nil
 }
 
-// ProxyConfigUpdater defines the interface needed to apply configuration, certificates,
+// ProxyConfigUpdater defines the interface needed to apply configuration
 // and ACME HTTP-01 challenges to a proxy.
 type ProxyConfigUpdater interface {
 	UpdateConfig(listeners []InternalListener, routes []InternalRoute)
-	UpdateCertificates(certs map[string]*tls.Certificate, defaultCert *tls.Certificate)
 	UpdateChallenges(challenges []HTTP01Challenge)
 }
 
-// ApplyDataplaneConfig deserializes JSON-encoded DataplaneConfig, extracts certificates,
-// and applies the configuration and certificates to the proxy updater.
+// ApplyDataplaneConfig deserializes JSON-encoded DataplaneConfig, resolves certificates,
+// and applies the configuration to the proxy updater.
 func ApplyDataplaneConfig(updater ProxyConfigUpdater, data []byte) error {
 	if updater == nil {
 		return nil
@@ -445,17 +409,6 @@ func ApplyDataplaneConfig(updater ProxyConfigUpdater, data []byte) error {
 	parsedCerts, err := cfg.ExtractParsedCertificates()
 	if err != nil {
 		return fmt.Errorf("failed to extract certificates: %w", err)
-	}
-
-	certsMap := make(map[string]*tls.Certificate)
-	for host, id := range cfg.HostCertificates {
-		if cert, ok := parsedCerts[id]; ok {
-			certsMap[host] = cert
-		}
-	}
-	var defaultCert *tls.Certificate
-	if cfg.DefaultCertID != "" {
-		defaultCert = parsedCerts[cfg.DefaultCertID]
 	}
 
 	resolveTLSClientCert := func(kind, host string, port int32, tlsConfig *InternalTLSConfig) error {
@@ -503,6 +456,20 @@ func ApplyDataplaneConfig(updater ProxyConfigUpdater, data []byte) error {
 	}
 
 	for i := range cfg.Listeners {
+		if len(cfg.Listeners[i].CertificateIDs) > 0 {
+			certs := make([]*tls.Certificate, 0, len(cfg.Listeners[i].CertificateIDs))
+			for _, certID := range cfg.Listeners[i].CertificateIDs {
+				cert, ok := parsedCerts[certID]
+				if !ok {
+					klog.Errorf("gateway %s: listener %s specifies CertificateID %q which is missing from certificates",
+						cfg.GatewayName, cfg.Listeners[i].Name, certID)
+					return fmt.Errorf("gateway %s: listener %s specifies CertificateID %q which is missing from certificates",
+						cfg.GatewayName, cfg.Listeners[i].Name, certID)
+				}
+				certs = append(certs, cert)
+			}
+			cfg.Listeners[i].Certificates = certs
+		}
 		for j := range cfg.Listeners[i].Routes {
 			if err := resolveRulesClientCerts(cfg.Listeners[i].Routes[j].Rules); err != nil {
 				return err
@@ -511,7 +478,6 @@ func ApplyDataplaneConfig(updater ProxyConfigUpdater, data []byte) error {
 	}
 
 	updater.UpdateConfig(cfg.Listeners, cfg.Routes)
-	updater.UpdateCertificates(certsMap, defaultCert)
 	updater.UpdateChallenges(cfg.Challenges)
 	return nil
 }
@@ -697,8 +663,7 @@ func (p *InProcessDataplanePublisher) applyLocked() error {
 	})
 
 	combined := &DataplaneConfig{
-		Certificates:     make(map[string]CertificateData),
-		HostCertificates: make(map[string]string),
+		Certificates: make(map[string]CertificateData),
 	}
 	for _, k := range keys {
 		cfg := p.configs[k]
@@ -706,12 +671,6 @@ func (p *InProcessDataplanePublisher) applyLocked() error {
 		combined.Routes = append(combined.Routes, cfg.Routes...)
 		for certID, certData := range cfg.Certificates {
 			combined.Certificates[certID] = certData
-		}
-		for host, certID := range cfg.HostCertificates {
-			combined.HostCertificates[host] = certID
-		}
-		if combined.DefaultCertID == "" {
-			combined.DefaultCertID = cfg.DefaultCertID
 		}
 		combined.Challenges = append(combined.Challenges, cfg.Challenges...)
 	}

@@ -177,10 +177,6 @@ type Options struct {
 	// If set, ProxyHTTPSAddr is ignored.
 	HTTPSListener net.Listener
 
-	// DefaultCertificate is an optional default fallback TLS certificate for the HTTPS proxy.
-	// If nil, a self-signed certificate will be automatically generated.
-	DefaultCertificate *tls.Certificate
-
 	// OnGatewaysUpdate is an optional hook invoked whenever configuration is pushed
 	// to the proxy with the currently resolved Gateways.
 	OnGatewaysUpdate func(gateways []*gatewayv1.Gateway)
@@ -861,19 +857,6 @@ func (s *Server) applyDataplaneConfig(data []byte) error {
 	return nil
 }
 
-func (s *Server) initDefaultCertificate() error {
-	if s.opts.DefaultCertificate != nil {
-		s.proxy.SetDefaultCertificate(s.opts.DefaultCertificate)
-		return nil
-	}
-	cert, err := GenerateSelfSignedCert()
-	if err != nil {
-		return fmt.Errorf("failed to generate self-signed cert: %w", err)
-	}
-	s.proxy.SetDefaultCertificate(&cert)
-	return nil
-}
-
 func (s *Server) newTLSConfig() *tls.Config {
 	return s.proxy.TLSConfig()
 }
@@ -969,11 +952,6 @@ func (s *Server) StartProxyServers(ctx context.Context) error {
 	}()
 
 	hasHTTP3 := s.opts.HTTP3PacketConn != nil || s.opts.ProxyHTTP3Addr != ""
-	if s.httpsListener != nil || hasHTTP3 {
-		if err := s.initDefaultCertificate(); err != nil {
-			return err
-		}
-	}
 
 	// HTTP Proxy Server
 	if s.httpListener != nil {
