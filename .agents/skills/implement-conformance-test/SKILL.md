@@ -1,3 +1,8 @@
+---
+name: implement-conformance-test
+description: Provides guidelines, conformance suite rules, and a journal template for implementing, enabling, or fixing Gateway API conformance tests. Use when working on conformance tests in tests/e2e/conformance_test.go.
+---
+
 # Skill: Implementing Gateway API Conformance Tests
 
 This skill outlines the process, best practices, and requirements for implementing or enabling Gateway API conformance tests in the reference implementation.
