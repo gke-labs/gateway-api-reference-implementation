@@ -1003,7 +1003,7 @@ func TestHTTP3_Enabled_AltSvcAndQUICRouting(t *testing.T) {
 
 	// 1. Verify Alt-Svc on HTTPS TCP responses
 	tcpTr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "example.com"},
 	}
 	tcpClient := &http.Client{Transport: tcpTr, Timeout: 2 * time.Second}
 	reqURL := "https://" + httpsLis.Addr().String() + "/foo"
@@ -1481,7 +1481,7 @@ func TestHTTP3_StripBackendAltSvc(t *testing.T) {
 	}()
 
 	tcpTr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "example.com"},
 	}
 	tcpClient := &http.Client{Transport: tcpTr, Timeout: 2 * time.Second}
 	reqURL := "https://" + httpsLis.Addr().String() + "/foo"
@@ -1629,7 +1629,7 @@ func TestHTTP3_Disabled_StripBackendAltSvc(t *testing.T) {
 	}()
 
 	tcpTr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, ServerName: "example.com"},
 	}
 	tcpClient := &http.Client{Transport: tcpTr, Timeout: 2 * time.Second}
 	reqURL := "https://" + httpsLis.Addr().String() + "/foo"

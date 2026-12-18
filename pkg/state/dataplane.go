@@ -282,10 +282,29 @@ func BuildDataplaneConfig(
 
 	if cfg.BackendClientCertID != "" {
 		cfg.Routes = wireRoutesBackendClientCertID(routes, cfg.BackendClientCertID)
+	}
+
+	if len(listeners) > 0 {
 		clonedListeners := make([]InternalListener, len(listeners))
 		copy(clonedListeners, listeners)
 		for i := range clonedListeners {
-			clonedListeners[i].Routes = wireRoutesBackendClientCertID(clonedListeners[i].Routes, cfg.BackendClientCertID)
+			if cfg.BackendClientCertID != "" {
+				clonedListeners[i].Routes = wireRoutesBackendClientCertID(clonedListeners[i].Routes, cfg.BackendClientCertID)
+			}
+			if len(clonedListeners[i].Certificates) > 0 {
+				certIDs := make([]string, 0, len(clonedListeners[i].Certificates))
+				for _, cert := range clonedListeners[i].Certificates {
+					if cert == nil {
+						continue
+					}
+					id, err := getCertID(cert)
+					if err != nil {
+						return nil, err
+					}
+					certIDs = append(certIDs, id)
+				}
+				clonedListeners[i].CertificateIDs = certIDs
+			}
 		}
 		cfg.Listeners = clonedListeners
 	}
@@ -503,6 +522,20 @@ func ApplyDataplaneConfig(updater ProxyConfigUpdater, data []byte) error {
 	}
 
 	for i := range cfg.Listeners {
+		if len(cfg.Listeners[i].CertificateIDs) > 0 {
+			certs := make([]*tls.Certificate, 0, len(cfg.Listeners[i].CertificateIDs))
+			for _, certID := range cfg.Listeners[i].CertificateIDs {
+				cert, ok := parsedCerts[certID]
+				if !ok {
+					klog.Errorf("gateway %s: listener %s specifies CertificateID %q which is missing from certificates",
+						cfg.GatewayName, cfg.Listeners[i].Name, certID)
+					return fmt.Errorf("gateway %s: listener %s specifies CertificateID %q which is missing from certificates",
+						cfg.GatewayName, cfg.Listeners[i].Name, certID)
+				}
+				certs = append(certs, cert)
+			}
+			cfg.Listeners[i].Certificates = certs
+		}
 		for j := range cfg.Listeners[i].Routes {
 			if err := resolveRulesClientCerts(cfg.Listeners[i].Routes[j].Rules); err != nil {
 				return err

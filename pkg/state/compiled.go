@@ -253,6 +253,7 @@ func ValidateCertificate(cert *tls.Certificate) error {
 		if err != nil {
 			return fmt.Errorf("failed to parse leaf certificate: %w", err)
 		}
+		cert.Leaf = leaf
 	}
 	signer, ok := cert.PrivateKey.(crypto.Signer)
 	if !ok {
@@ -453,6 +454,11 @@ func (el *EffectiveListener) ToInternalListener() InternalListener {
 	if el.ListenerInfo.ClientValidation != nil {
 		clientValidation = el.ListenerInfo.ClientValidation.DeepCopy()
 	}
+	var certificates []*tls.Certificate
+	if len(el.ListenerInfo.Certificates) > 0 {
+		certificates = make([]*tls.Certificate, len(el.ListenerInfo.Certificates))
+		copy(certificates, el.ListenerInfo.Certificates)
+	}
 	return InternalListener{
 		Name:             el.QualifiedName(),
 		Protocol:         el.Protocol,
@@ -465,6 +471,7 @@ func (el *EffectiveListener) ToInternalListener() InternalListener {
 		TCPBackends:      tcpBackends,
 		UDPBackends:      udpBackends,
 		ClientValidation: clientValidation,
+		Certificates:     certificates,
 	}
 }
 
