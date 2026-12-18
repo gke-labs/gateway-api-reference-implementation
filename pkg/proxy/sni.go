@@ -281,7 +281,7 @@ func (l *sniListener) handleConn(conn net.Conn, cfg *sniConfig) {
 				return
 			}
 			handedOff = true
-			l.terminateTLSToBackend(peekedConn, sniHostname, backend)
+			l.terminateTLSToBackend(peekedConn, selected, sniHostname, backend)
 			return
 		}
 
@@ -303,7 +303,7 @@ func (l *sniListener) handleConn(conn net.Conn, cfg *sniConfig) {
 	handOffToHTTPS()
 }
 
-func (l *sniListener) terminateTLSToBackend(clientConn net.Conn, sniHostname string, backend state.InternalTLSBackend) {
+func (l *sniListener) terminateTLSToBackend(clientConn net.Conn, selected state.InternalListener, sniHostname string, backend state.InternalTLSBackend) {
 	select {
 	case <-l.done:
 		closeConn(clientConn)
@@ -311,7 +311,7 @@ func (l *sniListener) terminateTLSToBackend(clientConn net.Conn, sniHostname str
 	default:
 	}
 
-	if !l.p.HasCertificate(sniHostname) {
+	if len(selected.Certificates) == 0 && !l.p.HasCertificate(sniHostname) {
 		klog.Errorf("no certificate found for SNI %q", sniHostname)
 		closeConn(clientConn)
 		return

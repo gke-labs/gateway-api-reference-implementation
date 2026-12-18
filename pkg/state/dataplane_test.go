@@ -1743,3 +1743,113 @@ func TestApplyDataplaneConfig_MissingExtensionRefClientCertID(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildAndApplyDataplaneConfig_ListenerCertificates(t *testing.T) {
+	cert1 := generateTestTLSCert(t, true, "shared.example.com", []string{"shared.example.com"})
+	cert2 := generateTestTLSCert(t, false, "shared.example.com", []string{"shared.example.com"})
+	cert3 := generateTestTLSCert(t, false, "extra.example.com", []string{"extra.example.com"})
+
+	gwKey := types.NamespacedName{Namespace: "default", Name: "gw-certs"}
+	el1 := EffectiveListener{
+		Name:          "https-443",
+		Protocol:      gatewayv1.HTTPSProtocolType,
+		Port:          443,
+		Hostname:      Ptr(gatewayv1.Hostname("shared.example.com")),
+		ParentGateway: gwKey,
+		Owner:         ListenerOwner{Kind: "Gateway", Namespace: gwKey.Namespace, Name: gwKey.Name},
+		ListenerInfo: ListenerInfo{
+			Certificates: []*tls.Certificate{cert1, cert3},
+		},
+	}
+	el2 := EffectiveListener{
+		Name:          "https-8443",
+		Protocol:      gatewayv1.HTTPSProtocolType,
+		Port:          8443,
+		Hostname:      Ptr(gatewayv1.Hostname("shared.example.com")),
+		ParentGateway: gwKey,
+		Owner:         ListenerOwner{Kind: "Gateway", Namespace: gwKey.Namespace, Name: gwKey.Name},
+		ListenerInfo: ListenerInfo{
+			Certificates: []*tls.Certificate{cert2, cert3},
+		},
+	}
+
+	listeners := []InternalListener{
+		el1.ToInternalListener(),
+		el2.ToInternalListener(),
+	}
+
+	cfg, err := BuildDataplaneConfig(gwKey, listeners, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildDataplaneConfig failed: %v", err)
+	}
+
+	// cert3 is shared by both listeners, so only 3 unique certificates should be stored.
+	if len(cfg.Certificates) != 3 {
+		t.Fatalf("expected 3 deduplicated certificates, got %d", len(cfg.Certificates))
+	}
+	if len(cfg.Listeners) != 2 {
+		t.Fatalf("expected 2 listeners, got %d", len(cfg.Listeners))
+	}
+	if len(cfg.Listeners[0].CertificateIDs) != 2 || len(cfg.Listeners[1].CertificateIDs) != 2 {
+		t.Fatalf("expected 2 CertificateIDs per listener, got %v and %v",
+			cfg.Listeners[0].CertificateIDs, cfg.Listeners[1].CertificateIDs)
+	}
+	if cfg.Listeners[0].CertificateIDs[0] == cfg.Listeners[1].CertificateIDs[0] {
+		t.Errorf("expected distinct primary CertificateIDs for port 443 and port 8443 listeners")
+	}
+	if cfg.Listeners[0].CertificateIDs[1] != cfg.Listeners[1].CertificateIDs[1] {
+		t.Errorf("expected shared cert3 to deduplicate to the same CertificateID")
+	}
+
+	data, err := cfg.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal failed: %v", err)
+	}
+
+	updater := &mockProxyUpdater{}
+	if err := ApplyDataplaneConfig(updater, data); err != nil {
+		t.Fatalf("ApplyDataplaneConfig failed: %v", err)
+	}
+
+	if len(updater.listeners) != 2 {
+		t.Fatalf("expected 2 applied listeners, got %d", len(updater.listeners))
+	}
+	if len(updater.listeners[0].Certificates) != 2 || len(updater.listeners[1].Certificates) != 2 {
+		t.Fatalf("expected 2 resolved certificates per listener, got %d and %d",
+			len(updater.listeners[0].Certificates), len(updater.listeners[1].Certificates))
+	}
+	if !bytes.Equal(updater.listeners[0].Certificates[0].Certificate[0], cert1.Certificate[0]) {
+		t.Errorf("listener 0 first certificate mismatch")
+	}
+	if !bytes.Equal(updater.listeners[0].Certificates[1].Certificate[0], cert3.Certificate[0]) {
+		t.Errorf("listener 0 second certificate mismatch")
+	}
+	if !bytes.Equal(updater.listeners[1].Certificates[0].Certificate[0], cert2.Certificate[0]) {
+		t.Errorf("listener 1 first certificate mismatch")
+	}
+	if !bytes.Equal(updater.listeners[1].Certificates[1].Certificate[0], cert3.Certificate[0]) {
+		t.Errorf("listener 1 second certificate mismatch")
+	}
+
+	t.Run("missing listener CertificateID is rejected", func(t *testing.T) {
+		badCfg := &DataplaneConfig{
+			GatewayName: gwKey,
+			Listeners: []InternalListener{
+				{
+					Name:           "https-443",
+					Protocol:       gatewayv1.HTTPSProtocolType,
+					Port:           443,
+					CertificateIDs: []string{"non-existent-cert-id"},
+				},
+			},
+			Certificates: map[string]CertificateData{},
+		}
+		badData, err := badCfg.Marshal()
+		if err != nil {
+			t.Fatalf("Marshal failed: %v", err)
+		}
+		if err := ApplyDataplaneConfig(&mockProxyUpdater{}, badData); err == nil {
+			t.Fatalf("expected ApplyDataplaneConfig to reject listener with missing CertificateID")
+		}
+	})
+}
