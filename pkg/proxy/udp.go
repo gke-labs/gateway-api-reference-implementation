@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"sync"
@@ -170,14 +171,7 @@ func (pl *udpPortListener) backendReaderLoop(sess *udpSession) {
 	}
 }
 
-func (p *Proxy) updateUDPListenersLocked(listeners []state.InternalListener) {
-	if p.closed {
-		return
-	}
-	if p.udpListeners == nil {
-		p.udpListeners = make(map[gatewayv1.PortNumber]*udpPortListener)
-	}
-
+func (p *Proxy) updateUDPListenersLocked(listeners []state.InternalListener) error {
 	desired := make(map[gatewayv1.PortNumber][]state.InternalUDPBackend)
 	for _, lis := range listeners {
 		if lis.Protocol != gatewayv1.UDPProtocolType {
@@ -186,6 +180,15 @@ func (p *Proxy) updateUDPListenersLocked(listeners []state.InternalListener) {
 		if _, exists := desired[lis.Port]; !exists {
 			desired[lis.Port] = lis.UDPBackends
 		}
+	}
+	if p.closed {
+		if len(desired) > 0 {
+			return net.ErrClosed
+		}
+		return nil
+	}
+	if p.udpListeners == nil {
+		p.udpListeners = make(map[gatewayv1.PortNumber]*udpPortListener)
 	}
 
 	// Remove ports that are no longer present
@@ -199,6 +202,7 @@ func (p *Proxy) updateUDPListenersLocked(listeners []state.InternalListener) {
 	}
 
 	// Update existing ports or open new ones
+	var errs []error
 	for port, backends := range desired {
 		backendsCopy := make([]state.InternalUDPBackend, len(backends))
 		copy(backendsCopy, backends)
@@ -225,6 +229,7 @@ func (p *Proxy) updateUDPListenersLocked(listeners []state.InternalListener) {
 			conn, err := listenPacketFn("udp", addr)
 			if err != nil {
 				klog.Errorf("failed to listen on UDP port %d (%s): %v", port, addr, err)
+				errs = append(errs, fmt.Errorf("%w: UDP port %d (%s): %w", ErrListenerBind, port, addr, err))
 				continue
 			}
 			pl := &udpPortListener{
@@ -241,6 +246,7 @@ func (p *Proxy) updateUDPListenersLocked(listeners []state.InternalListener) {
 			go p.udpReadLoop(pl)
 		}
 	}
+	return errors.Join(errs...)
 }
 
 func (p *Proxy) udpReadLoop(pl *udpPortListener) {

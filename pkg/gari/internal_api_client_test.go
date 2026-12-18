@@ -149,6 +149,7 @@ type internalAPITestHarness struct {
 	reviewer       *fakeTokenReviewer
 	backend        *httptest.Server
 	proxyAddr      string
+	server         *Server
 }
 
 func setupInternalAPITest(t *testing.T, initialRevision string) (*internalAPITestHarness, context.Context) {
@@ -235,6 +236,7 @@ func setupInternalAPITest(t *testing.T, initialRevision string) (*internalAPITes
 		t.Fatalf("New failed: %v", err)
 	}
 	server.SetInternalAPIClientBackoffForTest(20*time.Millisecond, 100*time.Millisecond)
+	harness.server = server
 
 	serverErr := make(chan error, 1)
 	go func() {
@@ -625,5 +627,138 @@ func TestInternalAPIClient_RejectedToken(t *testing.T) {
 	cancel()
 	if startErr := <-serverErr; startErr != nil && !errors.Is(startErr, context.Canceled) {
 		t.Errorf("server.Start error: %v", startErr)
+	}
+}
+
+func TestInternalAPIClient_ControllerDrivenBindRetry(t *testing.T) {
+	harness, ctx := setupInternalAPITest(t, "")
+	harness.server.Proxy().SetTCPBindHost("127.0.0.1")
+	harness.server.Proxy().SetUDPBindHost("127.0.0.1")
+
+	controllerState := state.NewState()
+	controllerState.SetControllerName("example.io/remote-dataplane")
+	controllerState.SetDataplanePublisher(harness.pushServer)
+	stateCtx, cancelState := context.WithCancel(ctx)
+	stateErr := make(chan error, 1)
+	go func() { stateErr <- controllerState.Start(stateCtx) }()
+	t.Cleanup(func() {
+		cancelState()
+		if err := <-stateErr; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("controllerState.Start error: %v", err)
+		}
+	})
+
+	controllerState.UpsertGatewayClass(&gatewayv1.GatewayClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-gc"},
+		Spec:       gatewayv1.GatewayClassSpec{ControllerName: "example.io/remote-dataplane"},
+	})
+	updateGatewayListeners := func(listeners ...gatewayv1.Listener) string {
+		controllerState.UpsertGateway(&gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Namespace: harness.gwKey.Namespace, Name: harness.gwKey.Name},
+			Spec:       gatewayv1.GatewaySpec{GatewayClassName: "test-gc", Listeners: listeners},
+		})
+		controllerState.SetGatewayAddresses(harness.gwKey, []gatewayv1.GatewayStatusAddress{{Value: "127.0.0.1"}})
+		controllerState.Recompute()
+		return controllerState.GetDataplaneConfig(harness.gwKey).Revision
+	}
+	waitGatewayProgrammed := func(want metav1.ConditionStatus) {
+		t.Helper()
+		if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+			status, ok := controllerState.GetDesiredGatewayStatus(harness.gwKey)
+			if !ok {
+				return false, nil
+			}
+			for _, condition := range status.Conditions {
+				if condition.Type == string(gatewayv1.GatewayConditionProgrammed) && condition.Status == want {
+					return true, nil
+				}
+			}
+			return false, nil
+		}); err != nil {
+			t.Fatalf("timed out waiting for Gateway Programmed=%s: %v", want, err)
+		}
+	}
+
+	// 1. Apply initial HTTP-only config (revision1).
+	revision1 := updateGatewayListeners(gatewayv1.Listener{Name: "http", Protocol: gatewayv1.HTTPProtocolType, Port: 80})
+	if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		return harness.server.AppliedRevision(harness.gwKey.String()) == revision1, nil
+	}); err != nil {
+		t.Fatalf("timed out waiting for revision1 %q: %v", revision1, err)
+	}
+	waitGatewayProgrammed(metav1.ConditionTrue)
+
+	// 2. Block TCP and UDP ports and publish revision2 requiring both -> Nack'd, AppliedRevision stays revision1.
+	tcpBlocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp blocker: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := tcpBlocker.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("close tcp blocker: %v", closeErr)
+		}
+	})
+	blockedTCPPort := gatewayv1.PortNumber(tcpBlocker.Addr().(*net.TCPAddr).Port)
+
+	udpBlocker, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen udp blocker: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := udpBlocker.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("close udp blocker: %v", closeErr)
+		}
+	})
+	blockedUDPPort := gatewayv1.PortNumber(udpBlocker.LocalAddr().(*net.UDPAddr).Port)
+
+	updateGatewayListeners(
+		gatewayv1.Listener{Name: "http", Protocol: gatewayv1.HTTPProtocolType, Port: 80},
+		gatewayv1.Listener{Name: "tcp-blocked", Protocol: gatewayv1.TCPProtocolType, Port: blockedTCPPort},
+		gatewayv1.Listener{Name: "udp-blocked", Protocol: gatewayv1.UDPProtocolType, Port: blockedUDPPort},
+	)
+	waitGatewayProgrammed(metav1.ConditionFalse)
+	if got := harness.server.AppliedRevision(harness.gwKey.String()); got != revision1 {
+		t.Fatalf("AppliedRevision while blocked = %q, want %q", got, revision1)
+	}
+
+	// 3. While blocked, update config to add an unblocked TCP port (revision3) -> free port binds immediately while blocked ports keep retrying.
+	freeProbe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate free tcp port: %v", err)
+	}
+	freeTCPPort := gatewayv1.PortNumber(freeProbe.Addr().(*net.TCPAddr).Port)
+	if err := freeProbe.Close(); err != nil {
+		t.Fatalf("close free port probe: %v", err)
+	}
+	revision3 := updateGatewayListeners(
+		gatewayv1.Listener{Name: "http", Protocol: gatewayv1.HTTPProtocolType, Port: 80},
+		gatewayv1.Listener{Name: "tcp-free", Protocol: gatewayv1.TCPProtocolType, Port: freeTCPPort},
+		gatewayv1.Listener{Name: "tcp-blocked", Protocol: gatewayv1.TCPProtocolType, Port: blockedTCPPort},
+		gatewayv1.Listener{Name: "udp-blocked", Protocol: gatewayv1.UDPProtocolType, Port: blockedUDPPort},
+	)
+	if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		return harness.server.Proxy().GetTCPListener(freeTCPPort) != nil, nil
+	}); err != nil {
+		t.Fatalf("expected unblocked TCP listener %d to bind while sibling ports blocked: %v", freeTCPPort, err)
+	}
+	if got := harness.server.AppliedRevision(harness.gwKey.String()); got != revision1 {
+		t.Fatalf("AppliedRevision before release = %q, want %q", got, revision1)
+	}
+
+	// 4. Release both blockers -> controller dataplaneWorker re-pushes revision3, data plane binds both ports and Acks.
+	if err := tcpBlocker.Close(); err != nil {
+		t.Fatalf("close tcp blocker: %v", err)
+	}
+	if err := udpBlocker.Close(); err != nil {
+		t.Fatalf("close udp blocker: %v", err)
+	}
+	if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		return harness.server.AppliedRevision(harness.gwKey.String()) == revision3, nil
+	}); err != nil {
+		t.Fatalf("timed out waiting for AppliedRevision %q, got %q", revision3, harness.server.AppliedRevision(harness.gwKey.String()))
+	}
+	waitGatewayProgrammed(metav1.ConditionTrue)
+	if harness.server.Proxy().GetTCPListener(blockedTCPPort) == nil || harness.server.Proxy().GetUDPListener(blockedUDPPort) == nil {
+		t.Fatalf("expected recovered TCP (%d) and UDP (%d) listeners to be bound", blockedTCPPort, blockedUDPPort)
 	}
 }

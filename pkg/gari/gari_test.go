@@ -3258,3 +3258,109 @@ func TestCertificateSources_OptionsWiring(t *testing.T) {
 		t.Errorf("expected CertificateSources[my-source] to be preserved")
 	}
 }
+
+func TestSingleProcess_AppliedRevisionWaitsForListenerBind(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	server := &Server{
+		state: state.NewState(),
+		proxy: proxy.NewProxy(),
+	}
+	server.proxy.SetTCPBindHost("127.0.0.1")
+	t.Cleanup(func() {
+		if closeErr := server.proxy.Close(); closeErr != nil {
+			t.Errorf("close proxy: %v", closeErr)
+		}
+	})
+
+	server.state.SetControllerName("example.io/single-process")
+	server.state.SetProxy(server.proxy)
+	stateErr := make(chan error, 1)
+	go func() { stateErr <- server.state.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-stateErr; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("state.Start error: %v", err)
+		}
+	})
+
+	server.state.UpsertGatewayClass(&gatewayv1.GatewayClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-gc"},
+		Spec:       gatewayv1.GatewayClassSpec{ControllerName: "example.io/single-process"},
+	})
+	gatewayKey := types.NamespacedName{Namespace: "default", Name: "gw"}
+	server.state.UpsertGateway(&gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Namespace: gatewayKey.Namespace, Name: gatewayKey.Name},
+		Spec: gatewayv1.GatewaySpec{
+			GatewayClassName: "test-gc",
+			Listeners:        []gatewayv1.Listener{{Name: "http", Protocol: gatewayv1.HTTPProtocolType, Port: 80}},
+		},
+	})
+	server.state.Recompute()
+
+	var revision1 string
+	if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		revision1 = server.AppliedRevision(gatewayKey.String())
+		return revision1 != "", nil
+	}); err != nil {
+		t.Fatalf("timed out waiting for revision1: %v", err)
+	}
+
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp blocker: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := blocker.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			t.Errorf("close tcp blocker: %v", closeErr)
+		}
+	})
+	blockedPort := gatewayv1.PortNumber(blocker.Addr().(*net.TCPAddr).Port)
+
+	server.state.UpsertGateway(&gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Namespace: gatewayKey.Namespace, Name: gatewayKey.Name},
+		Spec: gatewayv1.GatewaySpec{
+			GatewayClassName: "test-gc",
+			Listeners: []gatewayv1.Listener{
+				{Name: "http", Protocol: gatewayv1.HTTPProtocolType, Port: 80},
+				{Name: "tcp", Protocol: gatewayv1.TCPProtocolType, Port: blockedPort},
+			},
+		},
+	})
+	server.state.Recompute()
+	revision2 := server.state.GetDataplaneConfig(gatewayKey).Revision
+	if revision2 == revision1 {
+		t.Fatalf("expected revision2 != revision1, both %q", revision1)
+	}
+
+	if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		status, ok := server.state.GetDesiredGatewayStatus(gatewayKey)
+		if !ok {
+			return false, nil
+		}
+		for _, condition := range status.Conditions {
+			if condition.Type == string(gatewayv1.GatewayConditionProgrammed) && condition.Status == metav1.ConditionFalse {
+				return true, nil
+			}
+		}
+		return false, nil
+	}); err != nil {
+		t.Fatalf("timed out waiting for Gateway Programmed=False while TCP port blocked: %v", err)
+	}
+	if got := server.AppliedRevision(gatewayKey.String()); got != revision1 {
+		t.Fatalf("AppliedRevision while blocked = %q, want %q", got, revision1)
+	}
+	if got := server.appliedRevisionsList(); !slices.Equal(got, []string{revision1}) {
+		t.Fatalf("/_gari/applied while blocked = %v, want [%s]", got, revision1)
+	}
+
+	if err := blocker.Close(); err != nil {
+		t.Fatalf("close tcp blocker: %v", err)
+	}
+	if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		return server.AppliedRevision(gatewayKey.String()) == revision2 && slices.Equal(server.appliedRevisionsList(), []string{revision2}), nil
+	}); err != nil {
+		t.Fatalf("timed out waiting for AppliedRevision %q, got %q", revision2, server.AppliedRevision(gatewayKey.String()))
+	}
+}

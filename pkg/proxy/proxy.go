@@ -85,6 +85,9 @@ const (
 	MaxBufferedBodySize = 8 * 1024 * 1024
 )
 
+// ErrListenerBind indicates that one or more TCP or UDP listeners failed to bind.
+var ErrListenerBind = errors.New("listener bind failed")
+
 type Proxy struct {
 	mu           sync.RWMutex
 	routes       []state.InternalRoute
@@ -417,45 +420,44 @@ func (p *Proxy) UpdateRoutes(routes []state.InternalRoute) {
 	}
 }
 
-func (p *Proxy) UpdateListeners(listeners []state.InternalListener) {
+func (p *Proxy) UpdateListeners(listeners []state.InternalListener) error {
 	p.mu.Lock()
 	p.listeners = listeners
 	routes := p.routes
 	extProcPool := p.extProcPool
 	p.updateSNIConfigLocked(listeners)
 	p.updateClientValidationLocked(listeners)
-	p.updateTCPListenersLocked(listeners)
-	p.updateUDPListenersLocked(listeners)
+	err := errors.Join(
+		p.updateTCPListenersLocked(listeners),
+		p.updateUDPListenersLocked(listeners),
+	)
 	p.mu.Unlock()
 	if extProcPool != nil {
 		extProcPool.EvictUnused(collectActiveExtProcTargets(listeners, routes))
 	}
+	return err
 }
 
-func (p *Proxy) UpdateConfig(listeners []state.InternalListener, routes []state.InternalRoute) {
+func (p *Proxy) UpdateConfig(listeners []state.InternalListener, routes []state.InternalRoute) error {
 	p.mu.Lock()
 	p.listeners = listeners
 	p.routes = routes
 	extProcPool := p.extProcPool
 	p.updateSNIConfigLocked(listeners)
 	p.updateClientValidationLocked(listeners)
-	p.updateTCPListenersLocked(listeners)
-	p.updateUDPListenersLocked(listeners)
+	err := errors.Join(
+		p.updateTCPListenersLocked(listeners),
+		p.updateUDPListenersLocked(listeners),
+	)
 	p.mu.Unlock()
 	p.evictUnusedTransports(routes)
 	if extProcPool != nil {
 		extProcPool.EvictUnused(collectActiveExtProcTargets(listeners, routes))
 	}
+	return err
 }
 
-func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) {
-	if p.closed {
-		return
-	}
-	if p.tcpListeners == nil {
-		p.tcpListeners = make(map[gatewayv1.PortNumber]*tcpPortListener)
-	}
-
+func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) error {
 	desired := make(map[gatewayv1.PortNumber][]state.InternalTCPBackend)
 	for _, lis := range listeners {
 		if lis.Protocol != gatewayv1.TCPProtocolType {
@@ -464,6 +466,15 @@ func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) {
 		if _, exists := desired[lis.Port]; !exists {
 			desired[lis.Port] = lis.TCPBackends
 		}
+	}
+	if p.closed {
+		if len(desired) > 0 {
+			return net.ErrClosed
+		}
+		return nil
+	}
+	if p.tcpListeners == nil {
+		p.tcpListeners = make(map[gatewayv1.PortNumber]*tcpPortListener)
 	}
 
 	// Remove ports that are no longer present
@@ -479,6 +490,7 @@ func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) {
 	}
 
 	// Update existing ports or open new ones
+	var errs []error
 	for port, backends := range desired {
 		backendsCopy := make([]state.InternalTCPBackend, len(backends))
 		copy(backendsCopy, backends)
@@ -500,6 +512,7 @@ func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) {
 			ln, err := listenFn("tcp", addr)
 			if err != nil {
 				klog.Errorf("failed to listen on TCP port %d (%s): %v", port, addr, err)
+				errs = append(errs, fmt.Errorf("%w: TCP port %d (%s): %w", ErrListenerBind, port, addr, err))
 				continue
 			}
 			pl := &tcpPortListener{
@@ -513,6 +526,7 @@ func (p *Proxy) updateTCPListenersLocked(listeners []state.InternalListener) {
 			go p.tcpAcceptLoop(pl)
 		}
 	}
+	return errors.Join(errs...)
 }
 
 func (p *Proxy) tcpAcceptLoop(pl *tcpPortListener) {

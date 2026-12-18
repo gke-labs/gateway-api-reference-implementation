@@ -426,7 +426,7 @@ func UnmarshalDataplaneConfig(data []byte) (*DataplaneConfig, error) {
 // ProxyConfigUpdater defines the interface needed to apply configuration, certificates,
 // and ACME HTTP-01 challenges to a proxy.
 type ProxyConfigUpdater interface {
-	UpdateConfig(listeners []InternalListener, routes []InternalRoute)
+	UpdateConfig(listeners []InternalListener, routes []InternalRoute) error
 	UpdateCertificates(certs map[string]*tls.Certificate, defaultCert *tls.Certificate)
 	UpdateChallenges(challenges []HTTP01Challenge)
 }
@@ -510,10 +510,9 @@ func ApplyDataplaneConfig(updater ProxyConfigUpdater, data []byte) error {
 		}
 	}
 
-	updater.UpdateConfig(cfg.Listeners, cfg.Routes)
 	updater.UpdateCertificates(certsMap, defaultCert)
 	updater.UpdateChallenges(cfg.Challenges)
-	return nil
+	return updater.UpdateConfig(cfg.Listeners, cfg.Routes)
 }
 
 func wireRoutesBackendClientCertID(routes []InternalRoute, clientCertID string) []InternalRoute {

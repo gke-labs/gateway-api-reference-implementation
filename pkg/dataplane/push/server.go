@@ -188,6 +188,11 @@ type streamSubscriber struct {
 
 	// reply is the latest reply recorded for this stream.
 	reply streamReply
+
+	// forceResend instructs runSender to re-send the current revision even if it matches
+	// lastSentRevision, used when PublishDataplaneConfig retries a Nack'd revision.
+	// Guarded by Server.mu.
+	forceResend bool
 }
 
 // Server implements PushServiceServer for configuration push.
@@ -313,9 +318,19 @@ func (server *Server) PublishDataplaneConfig(ctx context.Context, gateway *gatew
 	// revisions that arrive while a send is in flight are coalesced into the latest revision,
 	// and no updates are lost.
 	for _, subscriber := range server.subscribers[gatewayKey] {
+		if subscriber.reply.revision == config.Revision {
+			if subscriber.reply.accepted {
+				continue
+			}
+			// Clear the prior rejection and request a re-send so the controller's
+			// backoff loop can retry transient data-plane failures (such as listener binds).
+			subscriber.reply = streamReply{}
+			subscriber.forceResend = true
+		}
 		select {
 		case subscriber.notifyChannel <- struct{}{}:
 		default:
+			// A notification is already pending; runSender reads the latest config and forceResend under server.mu.
 		}
 	}
 	server.mu.Unlock()
@@ -592,9 +607,13 @@ func (server *Server) runSender(
 	sendLatest := func() error {
 		server.mu.Lock()
 		latest := server.configs[gatewayKey]
+		resend := subscriber.forceResend
+		if latest != nil && (latest.revision != lastSentRevision || resend) {
+			subscriber.forceResend = false
+		}
 		server.mu.Unlock()
 
-		if latest == nil || latest.revision == lastSentRevision {
+		if latest == nil || (latest.revision == lastSentRevision && !resend) {
 			return nil
 		}
 

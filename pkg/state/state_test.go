@@ -2572,10 +2572,11 @@ type countingProxyUpdater struct {
 	updateCount int
 }
 
-func (c *countingProxyUpdater) UpdateConfig(listeners []InternalListener, routes []InternalRoute) {
+func (c *countingProxyUpdater) UpdateConfig(listeners []InternalListener, routes []InternalRoute) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.updateCount++
+	return nil
 }
 
 func (c *countingProxyUpdater) UpdateCertificates(certs map[string]*tls.Certificate, defaultCert *tls.Certificate) {
