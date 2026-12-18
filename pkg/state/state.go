@@ -156,21 +156,22 @@ type State struct {
 	revision   uint64
 	recomputes uint64
 
-	gatewayClasses        map[types.NamespacedName]*gatewayv1.GatewayClass
-	gateways              map[types.NamespacedName]*GatewayState
-	supportedAddressTypes []gatewayv1.AddressType
-	listenerSets          map[types.NamespacedName]*ListenerSetState
-	httpRoutes            map[types.NamespacedName]*HTTPRouteState
-	tlsRoutes             map[types.NamespacedName]*TLSRouteState
-	grpcRoutes            map[types.NamespacedName]*GRPCRouteState
-	tcpRoutes             map[types.NamespacedName]*TCPRouteState
-	udpRoutes             map[types.NamespacedName]*UDPRouteState
-	backendTLSPolicies    map[types.NamespacedName]*gatewayv1.BackendTLSPolicy
-	services              map[types.NamespacedName]*corev1.Service
-	configMaps            map[types.NamespacedName]*corev1.ConfigMap
-	secrets               map[types.NamespacedName]*corev1.Secret
-	referenceGrants       map[types.NamespacedName]*gatewayv1beta1.ReferenceGrant
-	namespaces            map[string]*corev1.Namespace
+	gatewayClasses                map[types.NamespacedName]*gatewayv1.GatewayClass
+	gateways                      map[types.NamespacedName]*GatewayState
+	supportedAddressTypes         []gatewayv1.AddressType
+	supportedAddressRoutabilities []gatewayv1.GatewayAddressRoutabilityType
+	listenerSets                  map[types.NamespacedName]*ListenerSetState
+	httpRoutes                    map[types.NamespacedName]*HTTPRouteState
+	tlsRoutes                     map[types.NamespacedName]*TLSRouteState
+	grpcRoutes                    map[types.NamespacedName]*GRPCRouteState
+	tcpRoutes                     map[types.NamespacedName]*TCPRouteState
+	udpRoutes                     map[types.NamespacedName]*UDPRouteState
+	backendTLSPolicies            map[types.NamespacedName]*gatewayv1.BackendTLSPolicy
+	services                      map[types.NamespacedName]*corev1.Service
+	configMaps                    map[types.NamespacedName]*corev1.ConfigMap
+	secrets                       map[types.NamespacedName]*corev1.Secret
+	referenceGrants               map[types.NamespacedName]*gatewayv1beta1.ReferenceGrant
+	namespaces                    map[string]*corev1.Namespace
 
 	certificateSources map[string]CertificateSource
 
@@ -1080,6 +1081,12 @@ func (s *State) snapshotInputsLocked() ModelInputs {
 		copy(suppAddrs, s.supportedAddressTypes)
 	}
 
+	var supportedRoutabilities []gatewayv1.GatewayAddressRoutabilityType
+	if s.supportedAddressRoutabilities != nil {
+		supportedRoutabilities = make([]gatewayv1.GatewayAddressRoutabilityType, len(s.supportedAddressRoutabilities))
+		copy(supportedRoutabilities, s.supportedAddressRoutabilities)
+	}
+
 	allInOne := false
 	if s.dataplanePublisher == nil {
 		allInOne = true
@@ -1112,32 +1119,33 @@ func (s *State) snapshotInputsLocked() ModelInputs {
 	}
 
 	return ModelInputs{
-		Revision:                s.revision,
-		Gateways:                gws,
-		GatewayClasses:          gcs,
-		GatewayAddresses:        gwAddrs,
-		ProvisioningErrors:      gwProvErrs,
-		SupportedAddressTypes:   suppAddrs,
-		ListenerSets:            listenerSets,
-		HTTPRoutes:              routes,
-		TLSRoutes:               tlsRoutes,
-		GRPCRoutes:              grpcRoutes,
-		TCPRoutes:               tcpRoutes,
-		UDPRoutes:               udpRoutes,
-		Services:                services,
-		BackendTLSPolicies:      backendTLSPolicies,
-		ConfigMaps:              configMaps,
-		Secrets:                 secrets,
-		Namespaces:              namespaces,
-		ReferenceGrants:         referenceGrants,
-		RefValidator:            mapReferenceValidator{referenceGrants: referenceGrants},
-		ControllerName:          s.controllerName,
-		AllInOneMode:            allInOne,
-		GatewayCRDBundleVersion: s.gatewayCRDBundleVersion,
-		ExtProcServices:         extProcServices,
-		DisabledRouteKinds:      disabledRouteKinds,
-		CertificateSources:      certSources,
-		ListenerValidator:       s.listenerValidator,
+		Revision:                      s.revision,
+		Gateways:                      gws,
+		GatewayClasses:                gcs,
+		GatewayAddresses:              gwAddrs,
+		ProvisioningErrors:            gwProvErrs,
+		SupportedAddressTypes:         suppAddrs,
+		SupportedAddressRoutabilities: supportedRoutabilities,
+		ListenerSets:                  listenerSets,
+		HTTPRoutes:                    routes,
+		TLSRoutes:                     tlsRoutes,
+		GRPCRoutes:                    grpcRoutes,
+		TCPRoutes:                     tcpRoutes,
+		UDPRoutes:                     udpRoutes,
+		Services:                      services,
+		BackendTLSPolicies:            backendTLSPolicies,
+		ConfigMaps:                    configMaps,
+		Secrets:                       secrets,
+		Namespaces:                    namespaces,
+		ReferenceGrants:               referenceGrants,
+		RefValidator:                  mapReferenceValidator{referenceGrants: referenceGrants},
+		ControllerName:                s.controllerName,
+		AllInOneMode:                  allInOne,
+		GatewayCRDBundleVersion:       s.gatewayCRDBundleVersion,
+		ExtProcServices:               extProcServices,
+		DisabledRouteKinds:            disabledRouteKinds,
+		CertificateSources:            certSources,
+		ListenerValidator:             s.listenerValidator,
 	}
 }
 
@@ -1731,6 +1739,27 @@ func (s *State) GetSupportedAddressTypes() []gatewayv1.AddressType {
 	res := make([]gatewayv1.AddressType, len(s.supportedAddressTypes))
 	copy(res, s.supportedAddressTypes)
 	return res
+}
+
+// SetSupportedAddressRoutabilities sets the non-empty address routability values supported by the active provider.
+func (s *State) SetSupportedAddressRoutabilities(routabilities []gatewayv1.GatewayAddressRoutabilityType) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.supportedAddressRoutabilities = make([]gatewayv1.GatewayAddressRoutabilityType, len(routabilities))
+	copy(s.supportedAddressRoutabilities, routabilities)
+	s.revision++
+	s.markDirtyLocked()
+}
+
+// GetSupportedAddressRoutabilities returns the non-empty address routability values supported by the active provider.
+func (s *State) GetSupportedAddressRoutabilities() []gatewayv1.GatewayAddressRoutabilityType {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	result := make([]gatewayv1.GatewayAddressRoutabilityType, len(s.supportedAddressRoutabilities))
+	copy(result, s.supportedAddressRoutabilities)
+	return result
 }
 
 func (s *State) GetEffectiveListeners(key types.NamespacedName) []*EffectiveListener {

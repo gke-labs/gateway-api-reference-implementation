@@ -289,6 +289,7 @@ func SetupController(ctx context.Context, args []string, computeClient gcp.Compu
 		nil,
 		controllerNamespace,
 		singlepod.WithDataplaneImage(cfg.DataplaneImage),
+		singlepod.WithSupportedAddressRoutabilities(),
 		singlepod.WithExtraReadinessGates(LoadBalancerReadyGate),
 		singlepod.WithPreStopCommand(preStopCmd...),
 		singlepod.WithExtraVolumes([]*corev1ac.VolumeApplyConfiguration{drainVol}, []*corev1ac.VolumeMountApplyConfiguration{drainMount}),

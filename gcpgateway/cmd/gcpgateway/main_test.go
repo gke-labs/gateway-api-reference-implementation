@@ -350,6 +350,13 @@ func TestSetupController_FakeComputeFlag(t *testing.T) {
 	if opts.SetupWithManager == nil {
 		t.Errorf("expected SetupWithManager to be set")
 	}
+	routabilityProvider, ok := opts.AddressProvider.(gari.AddressRoutabilityProvider)
+	if !ok {
+		t.Fatalf("expected AddressProvider to implement gari.AddressRoutabilityProvider")
+	}
+	if got := routabilityProvider.SupportedAddressRoutabilities(); len(got) != 0 {
+		t.Errorf("expected gcpgateway SupportedAddressRoutabilities() to be empty, got %+v", got)
+	}
 }
 
 func TestRun_NoCredentials(t *testing.T) {

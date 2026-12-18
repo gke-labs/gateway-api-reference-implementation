@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -214,9 +215,18 @@ type AddressProvider struct {
 	extraVolumes                  []*corev1ac.VolumeApplyConfiguration
 	extraVolumeMounts             []*corev1ac.VolumeMountApplyConfiguration
 	terminationGracePeriodSeconds *int64
+	supportedRoutabilities        []gatewayv1.GatewayAddressRoutabilityType
 
 	// controllerNamespace is the namespace where the controller runs, used to locate the trust bundle and address the internal API.
 	controllerNamespace string
+}
+
+// WithSupportedAddressRoutabilities configures the non-empty Gateway address routability
+// values supported by singlepod. By default, singlepod supports GatewayAddressRoutabilityCluster.
+func WithSupportedAddressRoutabilities(routabilities ...gatewayv1.GatewayAddressRoutabilityType) Option {
+	return func(p *AddressProvider) {
+		p.supportedRoutabilities = slices.Clone(routabilities)
+	}
 }
 
 // WithExtraReadinessGates configures additional readiness gate condition types for the data-plane pods.
@@ -263,9 +273,10 @@ func (p *AddressProvider) SetState(s *state.State) {
 // NewAddressProvider creates a new singlepod AddressProvider.
 func NewAddressProvider(c client.Client, controllerNamespace string, opts ...Option) *AddressProvider {
 	p := &AddressProvider{
-		client:              c,
-		controllerNamespace: controllerNamespace,
-		dataplaneImage:      DefaultDataplaneImage,
+		client:                 c,
+		controllerNamespace:    controllerNamespace,
+		dataplaneImage:         DefaultDataplaneImage,
+		supportedRoutabilities: []gatewayv1.GatewayAddressRoutabilityType{gatewayv1.GatewayAddressRoutabilityCluster},
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -345,11 +356,36 @@ func requestedHostnameAddresses(gw *gatewayv1.Gateway) []string {
 	return hosts
 }
 
+func requestedRoutabilities(gw *gatewayv1.Gateway) (bool, bool) {
+	if gw == nil {
+		return false, false
+	}
+	var hasCluster, hasDefault bool
+	for _, address := range gw.Spec.Addresses {
+		switch address.Routability {
+		case gatewayv1.GatewayAddressRoutabilityCluster:
+			hasCluster = true
+		case gatewayv1.GatewayAddressRoutabilityDefault:
+			hasDefault = true
+		}
+	}
+	return hasCluster, hasDefault
+}
+
 // GatewayAddresses reconciles the per-Gateway ServiceAccount, Deployment, and Service,
 // and returns the Service's ingress addresses and a *state.ConditionError if not ready to serve.
 func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Gateway, effectiveListeners []*state.EffectiveListener) ([]gatewayv1.GatewayStatusAddress, error) {
 	if p.client == nil {
 		return nil, nil
+	}
+
+	hasClusterRoutability, hasDefaultRoutability := requestedRoutabilities(gw)
+	if hasClusterRoutability && hasDefaultRoutability {
+		return nil, &state.ConditionError{
+			Type:    string(gatewayv1.GatewayConditionProgrammed),
+			Reason:  string(gatewayv1.GatewayReasonAddressNotUsable),
+			Message: "singlepod cannot mix Cluster and default address routability on a single Gateway",
+		}
 	}
 
 	var params *state.Parameters
@@ -786,20 +822,26 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 		}
 
 		if len(svcPorts) > 0 {
+			serviceType := params.ServiceType
+			if hasClusterRoutability {
+				serviceType = corev1.ServiceTypeClusterIP
+			}
 			svcSpec := corev1ac.ServiceSpec().
-				WithType(params.ServiceType).
+				WithType(serviceType).
 				WithSelector(map[string]string{
 					LabelGatewayName: labelGwName,
 					LabelAppName:     AppNameValue,
 				}).
 				WithPorts(svcPorts...)
-			if params.ServiceType == corev1.ServiceTypeLoadBalancer {
+			if serviceType == corev1.ServiceTypeLoadBalancer {
 				if params.ExternalTrafficPolicy != "" {
 					svcSpec.WithExternalTrafficPolicy(params.ExternalTrafficPolicy)
 				}
 				if len(requestedIPs) > 0 {
 					svcSpec.WithLoadBalancerIP(requestedIPs[0])
 				}
+			} else if hasClusterRoutability && len(requestedIPs) > 0 && (existingSvc.Spec.ClusterIP == "" || existingSvc.Spec.ClusterIP == requestedIPs[0]) {
+				svcSpec.WithClusterIP(requestedIPs[0])
 			}
 			svcApply := corev1ac.Service(name, gwNamespace).
 				WithOwnerReferences(ownerRef).
@@ -817,6 +859,13 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 				svcApply.WithAnnotations(svcAnnos)
 			}
 			if err := p.client.Apply(ctx, svcApply, client.FieldOwner(FieldManager), client.ForceOwnership); err != nil {
+				if hasClusterRoutability && len(requestedIPs) > 0 && apierrors.IsInvalid(err) {
+					return nil, &state.ConditionError{
+						Type:    string(gatewayv1.GatewayConditionProgrammed),
+						Reason:  string(gatewayv1.GatewayReasonAddressNotUsable),
+						Message: fmt.Sprintf("Requested ClusterIP %s could not be bound to Service: %v", requestedIPs[0], err),
+					}
+				}
 				return nil, fmt.Errorf("failed to apply Service for Gateway %s/%s: %w", gw.Namespace, gw.Name, err)
 			}
 		}
@@ -844,6 +893,10 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 			Reason:  string(gatewayv1.GatewayReasonAddressNotAssigned),
 			Message: message,
 		}
+	}
+
+	if hasClusterRoutability {
+		return p.clusterRoutabilityAddresses(ctx, gwNamespace, name, requestedIPs, deployReady)
 	}
 
 	if params.ServiceType == corev1.ServiceTypeClusterIP {
@@ -967,9 +1020,64 @@ func (p *AddressProvider) GatewayAddresses(ctx context.Context, gw *gatewayv1.Ga
 	return addresses, nil
 }
 
+func (p *AddressProvider) clusterRoutabilityAddresses(ctx context.Context, gwNamespace, name string, requestedIPs []string, deployReady bool) ([]gatewayv1.GatewayStatusAddress, error) {
+	var existingSvc corev1.Service
+	var addresses []gatewayv1.GatewayStatusAddress
+	var clusterIP string
+	if err := p.client.Get(ctx, types.NamespacedName{Namespace: gwNamespace, Name: name}, &existingSvc); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("getting Service %s/%s for address check: %w", gwNamespace, name, err)
+		}
+	} else if existingSvc.Spec.ClusterIP != "" && existingSvc.Spec.ClusterIP != corev1.ClusterIPNone {
+		clusterIP = existingSvc.Spec.ClusterIP
+		addresses = append(addresses, gatewayv1.GatewayStatusAddress{
+			Type:        state.Ptr(gatewayv1.IPAddressType),
+			Value:       clusterIP,
+			Routability: state.Ptr(gatewayv1.GatewayAddressRoutabilityCluster),
+		})
+	}
+
+	for i, requestedIP := range requestedIPs {
+		if clusterIP != requestedIP {
+			message := fmt.Sprintf("Requested address %s could not be bound to Service", requestedIP)
+			if i > 0 {
+				message = fmt.Sprintf("Requested address %s could not be bound to Service: singlepod binds at most one requested IP", requestedIP)
+			}
+			return addresses, &state.ConditionError{
+				Type:    string(gatewayv1.GatewayConditionProgrammed),
+				Reason:  string(gatewayv1.GatewayReasonAddressNotUsable),
+				Message: message,
+			}
+		}
+	}
+
+	if !deployReady {
+		return nil, &state.ConditionError{
+			Type:    string(gatewayv1.GatewayConditionProgrammed),
+			Reason:  string(gatewayv1.GatewayReasonAddressNotAssigned),
+			Message: "Waiting for data-plane deployment to become available",
+		}
+	}
+
+	if len(addresses) == 0 {
+		return nil, &state.ConditionError{
+			Type:    string(gatewayv1.GatewayConditionProgrammed),
+			Reason:  string(gatewayv1.GatewayReasonAddressNotAssigned),
+			Message: "Waiting for address to be assigned to the Gateway",
+		}
+	}
+
+	return addresses, nil
+}
+
 // SupportedAddressTypes returns the address types supported by singlepod.
 func (p *AddressProvider) SupportedAddressTypes() []gatewayv1.AddressType {
 	return []gatewayv1.AddressType{gatewayv1.IPAddressType, gatewayv1.HostnameAddressType}
+}
+
+// SupportedAddressRoutabilities returns the non-empty address routability values supported by singlepod.
+func (p *AddressProvider) SupportedAddressRoutabilities() []gatewayv1.GatewayAddressRoutabilityType {
+	return slices.Clone(p.supportedRoutabilities)
 }
 
 func managedByPredicate() predicate.Predicate {
@@ -1036,7 +1144,8 @@ func (p *AddressProvider) SetupWatches(mgr ctrl.Manager, bldr *builder.Builder) 
 }
 
 var (
-	_ controller.AddressProvider     = (*AddressProvider)(nil)
-	_ controller.AddressWatcher      = (*AddressProvider)(nil)
-	_ controller.AddressTypeProvider = (*AddressProvider)(nil)
+	_ controller.AddressProvider            = (*AddressProvider)(nil)
+	_ controller.AddressWatcher             = (*AddressProvider)(nil)
+	_ controller.AddressTypeProvider        = (*AddressProvider)(nil)
+	_ controller.AddressRoutabilityProvider = (*AddressProvider)(nil)
 )

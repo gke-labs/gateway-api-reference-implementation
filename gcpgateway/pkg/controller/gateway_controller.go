@@ -363,6 +363,16 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req reconcile.Request
 		}
 	}
 
+	if unsupported, message := state.HasUnsupportedAddressRoutability(gw.Spec.Addresses, nil); unsupported {
+		r.updateCachedStatus(req.NamespacedName, &GatewayStatusResult{
+			AcceptedStatus:   metav1.ConditionFalse,
+			ProgrammedStatus: metav1.ConditionFalse,
+			Reason:           string(gatewayv1.GatewayReasonUnsupportedAddress),
+			Message:          message,
+		})
+		return reconcile.Result{RequeueAfter: resyncInterval}, nil
+	}
+
 	parametersData, err := r.parametersConfigMapData(ctx, &gw)
 	if err != nil {
 		return reconcile.Result{}, err

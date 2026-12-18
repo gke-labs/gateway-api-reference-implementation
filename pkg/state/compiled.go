@@ -756,6 +756,8 @@ type ModelInputs struct {
 	ProvisioningErrors map[types.NamespacedName]gatewayProvisioningErrors
 	// SupportedAddressTypes lists address types supported by the controller implementation.
 	SupportedAddressTypes []gatewayv1.AddressType
+	// SupportedAddressRoutabilities lists non-empty address routability values supported by the controller implementation.
+	SupportedAddressRoutabilities []gatewayv1.GatewayAddressRoutabilityType
 
 	// ListenerSets is the list of ListenerSet resources that attach listeners to Gateways.
 	ListenerSets []*gatewayv1.ListenerSet
@@ -1387,6 +1389,38 @@ func HasUnsupportedAddress(addresses []gatewayv1.GatewaySpecAddress, supported [
 	return false, ""
 }
 
+// IsAddressRoutabilitySupported returns true if the specified routability is empty
+// (implementation default) or in the supported list.
+func IsAddressRoutabilitySupported(routability gatewayv1.GatewayAddressRoutabilityType, supported []gatewayv1.GatewayAddressRoutabilityType) bool {
+	if routability == gatewayv1.GatewayAddressRoutabilityDefault {
+		return true
+	}
+	return slices.Contains(supported, routability)
+}
+
+// HasUnsupportedAddressRoutability returns true and a reason message if any address
+// requests an unsupported routability value or pairs Cluster routability with a non-IP address type.
+func HasUnsupportedAddressRoutability(addresses []gatewayv1.GatewaySpecAddress, supported []gatewayv1.GatewayAddressRoutabilityType) (bool, string) {
+	for _, address := range addresses {
+		if address.Routability == gatewayv1.GatewayAddressRoutabilityDefault {
+			continue
+		}
+		if !IsAddressRoutabilitySupported(address.Routability, supported) {
+			return true, fmt.Sprintf("Address routability %q is not supported", address.Routability)
+		}
+		if address.Routability == gatewayv1.GatewayAddressRoutabilityCluster {
+			addressType := gatewayv1.IPAddressType
+			if address.Type != nil && *address.Type != "" {
+				addressType = *address.Type
+			}
+			if addressType != gatewayv1.IPAddressType {
+				return true, fmt.Sprintf("Address routability %q is only supported for %q address type, got %q", address.Routability, gatewayv1.IPAddressType, addressType)
+			}
+		}
+	}
+	return false, ""
+}
+
 // computeDesiredAddresses computes the addresses to report in status.addresses.
 // If specific addresses (with values) are requested in spec.addresses, only bound requested
 // addresses matching the requested type are reported.
@@ -1428,8 +1462,9 @@ func computeDesiredAddresses(specAddresses []gatewayv1.GatewaySpecAddress, provi
 					t = Ptr(gatewayv1.IPAddressType)
 				}
 				result = append(result, gatewayv1.GatewayStatusAddress{
-					Type:  t,
-					Value: req.Value,
+					Type:        t,
+					Value:       req.Value,
+					Routability: prov.Routability,
 				})
 				break
 			}
@@ -1576,6 +1611,7 @@ func ComputeGatewayConditions(
 	hasAddress bool,
 	provisioningErrors gatewayProvisioningErrors,
 	supportedAddressTypes []gatewayv1.AddressType,
+	supportedAddressRoutabilities []gatewayv1.GatewayAddressRoutabilityType,
 	resolvedRefsCondition metav1.Condition,
 	parametersError error,
 ) []metav1.Condition {
@@ -1603,6 +1639,8 @@ func ComputeGatewayConditions(
 	}
 	if unsupported, unsupportedType := HasUnsupportedAddress(gw.Spec.Addresses, supportedAddressTypes); unsupported {
 		addAcceptedError(string(gatewayv1.GatewayReasonUnsupportedAddress), fmt.Sprintf("Address type %q is not supported", unsupportedType))
+	} else if unsupported, message := HasUnsupportedAddressRoutability(gw.Spec.Addresses, supportedAddressRoutabilities); unsupported {
+		addAcceptedError(string(gatewayv1.GatewayReasonUnsupportedAddress), message)
 	}
 	if totalListeners == 0 {
 		addAcceptedError(string(gatewayv1.GatewayReasonListenersNotValid), "No listeners configured on Gateway")
@@ -2187,7 +2225,7 @@ func CompileModel(inputs ModelInputs) *CompiledModel {
 		clientCert, resolvedRefsCond := resolveGatewayBackendClientCert(gw, inputs.Secrets, refValidator)
 		cg.BackendClientCert = clientCert
 		cg.ResolvedRefsCondition = resolvedRefsCond
-		cg.Conditions = ComputeGatewayConditions(gw, cg.EffectiveListeners, hasAddress, provisioningErrors, inputs.SupportedAddressTypes, resolvedRefsCond, cg.ParametersRefError)
+		cg.Conditions = ComputeGatewayConditions(gw, cg.EffectiveListeners, hasAddress, provisioningErrors, inputs.SupportedAddressTypes, inputs.SupportedAddressRoutabilities, resolvedRefsCond, cg.ParametersRefError)
 		cm.Gateways[gwKey] = cg
 	}
 
@@ -3051,7 +3089,7 @@ func ComputeOutputs(inputs ModelInputs) *Outputs {
 			if inputs.ProvisioningErrors != nil {
 				provisioningErrors = inputs.ProvisioningErrors[gwKey]
 			}
-			outputs.GatewayStatuses[gwKey] = ComputeDesiredGatewayStatus(gw, cg, addrs, provisioningErrors, inputs.SupportedAddressTypes)
+			outputs.GatewayStatuses[gwKey] = ComputeDesiredGatewayStatus(gw, cg, addrs, provisioningErrors, inputs.SupportedAddressTypes, inputs.SupportedAddressRoutabilities)
 		}
 	}
 
@@ -3186,6 +3224,7 @@ func ComputeDesiredGatewayStatus(
 	providedAddresses []gatewayv1.GatewayStatusAddress,
 	provisioningErrors gatewayProvisioningErrors,
 	supportedAddressTypes []gatewayv1.AddressType,
+	supportedAddressRoutabilities []gatewayv1.GatewayAddressRoutabilityType,
 ) gatewayv1.GatewayStatus {
 	desiredAddresses := computeDesiredAddresses(gw.Spec.Addresses, providedAddresses)
 	hasAddress := len(desiredAddresses) > 0
@@ -3202,7 +3241,7 @@ func ComputeDesiredGatewayStatus(
 		_, parametersError = ValidateGatewayParametersRef(gw.Spec.Infrastructure.ParametersRef, gw.Namespace, nil)
 	}
 
-	desiredConditions := ComputeGatewayConditions(gw, effectiveListeners, hasAddress, provisioningErrors, supportedAddressTypes, resolvedRefsCond, parametersError)
+	desiredConditions := ComputeGatewayConditions(gw, effectiveListeners, hasAddress, provisioningErrors, supportedAddressTypes, supportedAddressRoutabilities, resolvedRefsCond, parametersError)
 
 	acceptedCondition := FindCondition(desiredConditions, string(gatewayv1.GatewayConditionAccepted))
 	gatewayAccepted := acceptedCondition != nil && acceptedCondition.Status == metav1.ConditionTrue
@@ -4126,7 +4165,10 @@ func reflectAddressesEqual(a, b []gatewayv1.GatewayStatusAddress) bool {
 		return false
 	}
 	for i := range a {
-		if a[i].Value != b[i].Value || ValueOf(a[i].Type) != ValueOf(b[i].Type) {
+		if a[i].Value != b[i].Value ||
+			ValueOf(a[i].Type) != ValueOf(b[i].Type) ||
+			(a[i].Routability == nil) != (b[i].Routability == nil) ||
+			ValueOf(a[i].Routability) != ValueOf(b[i].Routability) {
 			return false
 		}
 	}

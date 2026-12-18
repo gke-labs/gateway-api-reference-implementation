@@ -33,6 +33,8 @@ var SupportedFeatures = []features.FeatureName{
 	features.SupportGRPCRouteRequestHeaderModifier,
 	features.SupportGateway,
 	features.SupportGatewayAddressEmpty,
+	features.SupportGatewayAddressRoutability,
+	features.SupportGatewayAddressRoutabilityCluster,
 	features.SupportGatewayBackendClientCertificate,
 	features.SupportGatewayFrontendClientCertificateValidation,
 	features.SupportGatewayFrontendClientCertificateValidationInsecureFallback,
@@ -84,10 +86,6 @@ var SupportedFeatures = []features.FeatureName{
 var unsupportedFeatures = []features.FeatureName{
 	// ClusterTrustBundle references in BackendTLSPolicy and Gateway frontend TLS validation are not implemented.
 	features.SupportClusterTrustBundle,
-	// Gateway address routability is experimental and not implemented.
-	features.SupportGatewayAddressRoutability,
-	// Cluster Gateway address routability is experimental and not implemented.
-	features.SupportGatewayAddressRoutabilityCluster,
 	// Gateway listener filters are experimental and not implemented.
 	features.SupportGatewayListenerFilters,
 
