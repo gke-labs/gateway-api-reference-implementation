@@ -45,6 +45,31 @@ const (
 	ParameterKeyBackendService            = "backendService"
 )
 
+func isParsedParameterKey(key string) bool {
+	switch key {
+	case ParameterKeyServiceType,
+		ParameterKeyExternalTrafficPolicy,
+		ParameterKeyServiceAnnotations,
+		ParameterKeyAllowedSourceCIDRs,
+		ParameterKeyProxyProtocol,
+		ParameterKeyProxyProtocolTrustedCIDRs,
+		ParameterKeyExternalIP,
+		ParameterKeyClusterID,
+		ParameterKeyGatewayNamespace,
+		ParameterKeyGatewayName,
+		ParameterKeyNEGHTTPS,
+		ParameterKeyNEGHTTP,
+		ParameterKeyNEGPrefix:
+		return true
+	default:
+		return false
+	}
+}
+
+func isKnownParameterKey(key string) bool {
+	return isParsedParameterKey(key) || key == ParameterKeyBackendService
+}
+
 // Parameters represents configuration parsed from a ConfigMap for Gateway/GatewayClass.
 type Parameters struct {
 	ServiceType               corev1.ServiceType
@@ -90,71 +115,58 @@ func parseCIDRList(val, paramKey string) ([]string, error) {
 	return result, nil
 }
 
-// ParseConfigMapParameters parses and validates parameters from a ConfigMap.
+// ParseConfigMapParameters parses and validates parameters from a CompiledConfigMap.
 // Unknown keys or invalid values return an error.
-func ParseConfigMapParameters(cm *corev1.ConfigMap) (*Parameters, error) {
-	if cm == nil {
+func ParseConfigMapParameters(configMap *CompiledConfigMap) (*Parameters, error) {
+	if configMap == nil {
 		return &Parameters{
 			ServiceAnnotations: make(map[string]string),
 		}, nil
 	}
 
-	if len(cm.BinaryData) > 0 {
-		for k := range cm.BinaryData {
-			return nil, fmt.Errorf("unknown key %q in ConfigMap binaryData", k)
+	if configMap.UnknownBinaryDataKey != "" {
+		return nil, fmt.Errorf("unknown key %q in ConfigMap binaryData", configMap.UnknownBinaryDataKey)
+	}
+
+	if configMap.UnknownDataKey != "" {
+		return nil, fmt.Errorf("unknown key %q in ConfigMap", configMap.UnknownDataKey)
+	}
+
+	for key := range configMap.Parameters {
+		if !isKnownParameterKey(key) {
+			return nil, fmt.Errorf("unknown key %q in ConfigMap", key)
 		}
 	}
 
-	for k := range cm.Data {
-		switch k {
-		case ParameterKeyServiceType,
-			ParameterKeyExternalTrafficPolicy,
-			ParameterKeyServiceAnnotations,
-			ParameterKeyAllowedSourceCIDRs,
-			ParameterKeyProxyProtocol,
-			ParameterKeyProxyProtocolTrustedCIDRs,
-			ParameterKeyExternalIP,
-			ParameterKeyClusterID,
-			ParameterKeyGatewayNamespace,
-			ParameterKeyGatewayName,
-			ParameterKeyNEGHTTPS,
-			ParameterKeyNEGHTTP,
-			ParameterKeyNEGPrefix,
-			ParameterKeyBackendService:
-		default:
-			return nil, fmt.Errorf("unknown key %q in ConfigMap", k)
-		}
-	}
-
-	p := &Parameters{
+	parameters := &Parameters{
 		ServiceAnnotations: make(map[string]string),
 	}
 
-	if val, ok := cm.Data[ParameterKeyServiceType]; ok && val != "" {
-		switch val {
+	if value, ok := configMap.Parameters[ParameterKeyServiceType]; ok && value != "" {
+		switch value {
 		case string(corev1.ServiceTypeLoadBalancer):
-			p.ServiceType = corev1.ServiceTypeLoadBalancer
+			parameters.ServiceType = corev1.ServiceTypeLoadBalancer
 		case string(corev1.ServiceTypeClusterIP):
-			p.ServiceType = corev1.ServiceTypeClusterIP
+			parameters.ServiceType = corev1.ServiceTypeClusterIP
 		default:
-			return nil, fmt.Errorf("invalid serviceType %q: must be LoadBalancer or ClusterIP", val)
+			return nil, fmt.Errorf("invalid serviceType %q: must be LoadBalancer or ClusterIP", value)
 		}
 	}
 
-	if val, ok := cm.Data[ParameterKeyExternalTrafficPolicy]; ok && val != "" {
-		switch val {
+	if value, ok := configMap.Parameters[ParameterKeyExternalTrafficPolicy]; ok && value != "" {
+		switch value {
 		case string(corev1.ServiceExternalTrafficPolicyCluster):
-			p.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyCluster
+			parameters.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyCluster
 		case string(corev1.ServiceExternalTrafficPolicyLocal):
-			p.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyLocal
+			parameters.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyLocal
 		default:
-			return nil, fmt.Errorf("invalid externalTrafficPolicy %q: must be Cluster or Local", val)
+			return nil, fmt.Errorf("invalid externalTrafficPolicy %q: must be Cluster or Local", value)
 		}
 	}
 
-	if val, ok := cm.Data[ParameterKeyServiceAnnotations]; ok && val != "" {
+	if value, ok := configMap.Parameters[ParameterKeyServiceAnnotations]; ok && value != "" {
 		var raw any
-		if err := yaml.Unmarshal([]byte(val), &raw); err != nil {
+		if err := yaml.Unmarshal([]byte(value), &raw); err != nil {
 			return nil, fmt.Errorf("invalid serviceAnnotations: %w", err)
 		}
 		if raw != nil {
@@ -162,76 +174,76 @@ func ParseConfigMapParameters(cm *corev1.ConfigMap) (*Parameters, error) {
 			if !ok {
 				return nil, fmt.Errorf("invalid serviceAnnotations: expected YAML/JSON map")
 			}
-			for k, v := range rawMap {
-				strVal, ok := v.(string)
+			for annotationKey, annotationValue := range rawMap {
+				stringValue, ok := annotationValue.(string)
 				if !ok {
-					return nil, fmt.Errorf("invalid serviceAnnotations: value for key %q must be a string", k)
+					return nil, fmt.Errorf("invalid serviceAnnotations: value for key %q must be a string", annotationKey)
 				}
-				p.ServiceAnnotations[k] = strVal
+				parameters.ServiceAnnotations[annotationKey] = stringValue
 			}
 		}
 	}
 
-	if val, ok := cm.Data[ParameterKeyAllowedSourceCIDRs]; ok && val != "" {
-		cidrs, err := parseCIDRList(val, ParameterKeyAllowedSourceCIDRs)
+	if value, ok := configMap.Parameters[ParameterKeyAllowedSourceCIDRs]; ok && value != "" {
+		cidrs, err := parseCIDRList(value, ParameterKeyAllowedSourceCIDRs)
 		if err != nil {
 			return nil, err
 		}
-		p.AllowedSourceCIDRs = cidrs
+		parameters.AllowedSourceCIDRs = cidrs
 	}
 
-	if val, ok := cm.Data[ParameterKeyProxyProtocol]; ok && val != "" {
-		if !strings.EqualFold(val, "enabled") && !strings.EqualFold(val, "disabled") {
-			return nil, fmt.Errorf("invalid proxyProtocol %q: must be enabled or disabled", val)
+	if value, ok := configMap.Parameters[ParameterKeyProxyProtocol]; ok && value != "" {
+		if !strings.EqualFold(value, "enabled") && !strings.EqualFold(value, "disabled") {
+			return nil, fmt.Errorf("invalid proxyProtocol %q: must be enabled or disabled", value)
 		}
-		p.ProxyProtocol = val
+		parameters.ProxyProtocol = value
 	}
 
-	if val, ok := cm.Data[ParameterKeyProxyProtocolTrustedCIDRs]; ok && val != "" {
-		cidrs, err := parseCIDRList(val, ParameterKeyProxyProtocolTrustedCIDRs)
+	if value, ok := configMap.Parameters[ParameterKeyProxyProtocolTrustedCIDRs]; ok && value != "" {
+		cidrs, err := parseCIDRList(value, ParameterKeyProxyProtocolTrustedCIDRs)
 		if err != nil {
 			return nil, err
 		}
-		p.ProxyProtocolTrustedCIDRs = cidrs
+		parameters.ProxyProtocolTrustedCIDRs = cidrs
 	}
 
-	if val, ok := cm.Data[ParameterKeyExternalIP]; ok && val != "" {
-		trimmed := strings.TrimSpace(val)
+	if value, ok := configMap.Parameters[ParameterKeyExternalIP]; ok && value != "" {
+		trimmed := strings.TrimSpace(value)
 		if net.ParseIP(trimmed) == nil {
-			return nil, fmt.Errorf("invalid externalIP %q: must be a valid IP address", val)
+			return nil, fmt.Errorf("invalid externalIP %q: must be a valid IP address", value)
 		}
-		p.ExternalIP = trimmed
+		parameters.ExternalIP = trimmed
 	}
 
-	if val, ok := cm.Data[ParameterKeyClusterID]; ok {
-		p.ClusterID = strings.TrimSpace(val)
+	if value, ok := configMap.Parameters[ParameterKeyClusterID]; ok {
+		parameters.ClusterID = strings.TrimSpace(value)
 	}
 
-	if val, ok := cm.Data[ParameterKeyGatewayNamespace]; ok {
-		p.GatewayNamespace = strings.TrimSpace(val)
+	if value, ok := configMap.Parameters[ParameterKeyGatewayNamespace]; ok {
+		parameters.GatewayNamespace = strings.TrimSpace(value)
 	}
 
-	if val, ok := cm.Data[ParameterKeyGatewayName]; ok {
-		p.GatewayName = strings.TrimSpace(val)
+	if value, ok := configMap.Parameters[ParameterKeyGatewayName]; ok {
+		parameters.GatewayName = strings.TrimSpace(value)
 	}
 
-	if val, ok := cm.Data[ParameterKeyNEGHTTPS]; ok {
-		p.NEGHTTPS = strings.TrimSpace(val)
+	if value, ok := configMap.Parameters[ParameterKeyNEGHTTPS]; ok {
+		parameters.NEGHTTPS = strings.TrimSpace(value)
 	}
 
-	if val, ok := cm.Data[ParameterKeyNEGHTTP]; ok {
-		p.NEGHTTP = strings.TrimSpace(val)
+	if value, ok := configMap.Parameters[ParameterKeyNEGHTTP]; ok {
+		parameters.NEGHTTP = strings.TrimSpace(value)
 	}
 
-	if val, ok := cm.Data[ParameterKeyNEGPrefix]; ok {
-		p.NEGPrefix = strings.TrimSpace(val)
+	if value, ok := configMap.Parameters[ParameterKeyNEGPrefix]; ok {
+		parameters.NEGPrefix = strings.TrimSpace(value)
 	}
 
-	return p, nil
+	return parameters, nil
 }
 
 // ValidateGatewayClassParametersRef validates a GatewayClass's ParametersReference.
-func ValidateGatewayClassParametersRef(ref *gatewayv1.ParametersReference, configMaps map[types.NamespacedName]*corev1.ConfigMap) (*Parameters, error) {
+func ValidateGatewayClassParametersRef(ref *gatewayv1.ParametersReference, configMaps map[types.NamespacedName]*CompiledConfigMap) (*Parameters, error) {
 	if ref == nil {
 		return nil, nil
 	}
@@ -248,7 +260,7 @@ func ValidateGatewayClassParametersRef(ref *gatewayv1.ParametersReference, confi
 		return nil, fmt.Errorf("name is required for ConfigMap parametersRef")
 	}
 	cmKey := types.NamespacedName{Namespace: string(*ref.Namespace), Name: string(ref.Name)}
-	var cm *corev1.ConfigMap
+	var cm *CompiledConfigMap
 	if configMaps != nil {
 		cm = configMaps[cmKey]
 	}
@@ -259,7 +271,7 @@ func ValidateGatewayClassParametersRef(ref *gatewayv1.ParametersReference, confi
 }
 
 // ValidateGatewayParametersRef validates a Gateway's infrastructure LocalParametersReference.
-func ValidateGatewayParametersRef(ref *gatewayv1.LocalParametersReference, gwNamespace string, configMaps map[types.NamespacedName]*corev1.ConfigMap) (*Parameters, error) {
+func ValidateGatewayParametersRef(ref *gatewayv1.LocalParametersReference, gwNamespace string, configMaps map[types.NamespacedName]*CompiledConfigMap) (*Parameters, error) {
 	if ref == nil {
 		return nil, nil
 	}
@@ -273,7 +285,7 @@ func ValidateGatewayParametersRef(ref *gatewayv1.LocalParametersReference, gwNam
 		return nil, fmt.Errorf("name is required for ConfigMap parametersRef")
 	}
 	cmKey := types.NamespacedName{Namespace: gwNamespace, Name: string(ref.Name)}
-	var cm *corev1.ConfigMap
+	var cm *CompiledConfigMap
 	if configMaps != nil {
 		cm = configMaps[cmKey]
 	}

@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"strings"
 
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
@@ -156,26 +155,20 @@ func Ptr[T any](t T) *T {
 // ConfigMapCACertKey is the data key holding the PEM-encoded CA certificate in ConfigMaps referenced by BackendTLSPolicy.
 const ConfigMapCACertKey = "ca.crt"
 
-// ExtractCACertFromConfigMap extracts and validates PEM-encoded CA certificate data from a ConfigMap's "ca.crt" key.
+// ExtractCACertFromConfigMap extracts and validates PEM-encoded CA certificate data from a CompiledConfigMap's "ca.crt" entry.
 // Returns the raw PEM bytes if valid, or an error if missing, empty, or not a valid PEM certificate.
-func ExtractCACertFromConfigMap(cm *corev1.ConfigMap) ([]byte, error) {
-	if cm == nil {
+func ExtractCACertFromConfigMap(configMap *CompiledConfigMap) ([]byte, error) {
+	if configMap == nil {
 		return nil, fmt.Errorf("ConfigMap is nil")
 	}
-	var data []byte
-	if d, ok := cm.Data[ConfigMapCACertKey]; ok {
-		data = []byte(d)
-	} else if d, ok := cm.BinaryData[ConfigMapCACertKey]; ok {
-		data = d
+	if len(configMap.CACert) == 0 {
+		return nil, fmt.Errorf("ConfigMap %s/%s does not contain %q key or it is empty", configMap.Key.Namespace, configMap.Key.Name, ConfigMapCACertKey)
 	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("ConfigMap %s/%s does not contain %q key or it is empty", cm.Namespace, cm.Name, ConfigMapCACertKey)
-	}
-	block, _ := pem.Decode(data)
+	block, _ := pem.Decode(configMap.CACert)
 	if block == nil || block.Type != "CERTIFICATE" {
-		return nil, fmt.Errorf("ConfigMap %s/%s %q does not contain valid PEM-encoded certificate", cm.Namespace, cm.Name, ConfigMapCACertKey)
+		return nil, fmt.Errorf("ConfigMap %s/%s %q does not contain valid PEM-encoded certificate", configMap.Key.Namespace, configMap.Key.Name, ConfigMapCACertKey)
 	}
-	return data, nil
+	return configMap.CACert, nil
 }
 
 // noPolicyTLSBackendHosts inspects compiled rules for backends and mirrors reached over TLS

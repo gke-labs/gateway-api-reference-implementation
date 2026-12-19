@@ -82,7 +82,7 @@ func (s *GRPCRouteState) Validate() error {
 func (s *GRPCRouteState) Compile(
 	services map[types.NamespacedName]*corev1.Service,
 	backendTLSPolicies *CompiledBackendTLSPolicies,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 	refValidator ReferenceGrantValidator,
 ) *InternalGRPCRoute {
 	if s == nil || s.GRPCRoute == nil {
@@ -97,7 +97,7 @@ func CompileGRPCRoute(
 	route *gatewayv1.GRPCRoute,
 	services map[types.NamespacedName]*corev1.Service,
 	backendTLSPolicies *CompiledBackendTLSPolicies,
-	configMaps map[types.NamespacedName]*corev1.ConfigMap,
+	configMaps map[types.NamespacedName]*CompiledConfigMap,
 	refValidator ReferenceGrantValidator,
 ) *InternalGRPCRoute {
 	if route == nil {

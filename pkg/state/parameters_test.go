@@ -39,7 +39,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "params", Namespace: "default"},
 			Data:       map[string]string{},
 		}
-		p, err := ParseConfigMapParameters(cm)
+		p, err := ParseConfigMapParameters(CompileConfigMap(cm))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -53,7 +53,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 			cm := &corev1.ConfigMap{
 				Data: map[string]string{ParameterKeyServiceType: string(st)},
 			}
-			p, err := ParseConfigMapParameters(cm)
+			p, err := ParseConfigMapParameters(CompileConfigMap(cm))
 			if err != nil {
 				t.Fatalf("unexpected error for %s: %v", st, err)
 			}
@@ -67,7 +67,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 		cm := &corev1.ConfigMap{
 			Data: map[string]string{ParameterKeyServiceType: "NodePort"},
 		}
-		_, err := ParseConfigMapParameters(cm)
+		_, err := ParseConfigMapParameters(CompileConfigMap(cm))
 		if err == nil {
 			t.Fatalf("expected error for NodePort, got nil")
 		}
@@ -78,7 +78,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 			cm := &corev1.ConfigMap{
 				Data: map[string]string{ParameterKeyExternalTrafficPolicy: string(policy)},
 			}
-			p, err := ParseConfigMapParameters(cm)
+			p, err := ParseConfigMapParameters(CompileConfigMap(cm))
 			if err != nil {
 				t.Fatalf("unexpected error for %s: %v", policy, err)
 			}
@@ -92,7 +92,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 		cm := &corev1.ConfigMap{
 			Data: map[string]string{ParameterKeyExternalTrafficPolicy: "InvalidPolicy"},
 		}
-		_, err := ParseConfigMapParameters(cm)
+		_, err := ParseConfigMapParameters(CompileConfigMap(cm))
 		if err == nil {
 			t.Fatalf("expected error for InvalidPolicy, got nil")
 		}
@@ -104,7 +104,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 				ParameterKeyServiceAnnotations: "cloud.google.com/neg: '{\"ingress\": true}'\ncustom.io/foo: bar\n",
 			},
 		}
-		p, err := ParseConfigMapParameters(cm)
+		p, err := ParseConfigMapParameters(CompileConfigMap(cm))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -122,7 +122,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 				ParameterKeyServiceAnnotations: `{"cloud.google.com/neg": "{\"ingress\": true}"}`,
 			},
 		}
-		p, err := ParseConfigMapParameters(cm)
+		p, err := ParseConfigMapParameters(CompileConfigMap(cm))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -147,7 +147,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 				ParameterKeyBackendService:            "my-backend-service",
 			},
 		}
-		p, err := ParseConfigMapParameters(cm)
+		p, err := ParseConfigMapParameters(CompileConfigMap(cm))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -174,7 +174,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 				ParameterKeyAllowedSourceCIDRs: "invalid-cidr",
 			},
 		}
-		_, err := ParseConfigMapParameters(cm)
+		_, err := ParseConfigMapParameters(CompileConfigMap(cm))
 		if err == nil {
 			t.Fatalf("expected error for invalid CIDR, got nil")
 		}
@@ -186,7 +186,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 				ParameterKeyProxyProtocol: "unsupported",
 			},
 		}
-		_, err := ParseConfigMapParameters(cm)
+		_, err := ParseConfigMapParameters(CompileConfigMap(cm))
 		if err == nil {
 			t.Fatalf("expected error for invalid proxyProtocol, got nil")
 		}
@@ -198,7 +198,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 				ParameterKeyExternalIP: "not-an-ip",
 			},
 		}
-		_, err := ParseConfigMapParameters(cm)
+		_, err := ParseConfigMapParameters(CompileConfigMap(cm))
 		if err == nil {
 			t.Fatalf("expected error for invalid externalIP, got nil")
 		}
@@ -210,7 +210,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 				ParameterKeyServiceAnnotations: "- item1\n- item2\n",
 			},
 		}
-		_, err := ParseConfigMapParameters(cm)
+		_, err := ParseConfigMapParameters(CompileConfigMap(cm))
 		if err == nil {
 			t.Fatalf("expected error for list serviceAnnotations, got nil")
 		}
@@ -222,7 +222,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 				ParameterKeyServiceAnnotations: "key: 12345",
 			},
 		}
-		_, err := ParseConfigMapParameters(cm)
+		_, err := ParseConfigMapParameters(CompileConfigMap(cm))
 		if err == nil {
 			t.Fatalf("expected error for non-string value in serviceAnnotations, got nil")
 		}
@@ -234,7 +234,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 				"unexpectedKey": "value",
 			},
 		}
-		_, err := ParseConfigMapParameters(cm)
+		_, err := ParseConfigMapParameters(CompileConfigMap(cm))
 		if err == nil {
 			t.Fatalf("expected error for unknown key in Data, got nil")
 		}
@@ -246,7 +246,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 				"serviceType": []byte("LoadBalancer"),
 			},
 		}
-		_, err := ParseConfigMapParameters(cm)
+		_, err := ParseConfigMapParameters(CompileConfigMap(cm))
 		if err == nil {
 			t.Fatalf("expected error for non-empty BinaryData, got nil")
 		}
@@ -255,7 +255,7 @@ func TestParseConfigMapParameters(t *testing.T) {
 
 func TestValidateGatewayClassParametersRef(t *testing.T) {
 	ns := gatewayv1.Namespace("default")
-	configMaps := map[types.NamespacedName]*corev1.ConfigMap{
+	configMaps := compileConfigMaps(map[types.NamespacedName]*corev1.ConfigMap{
 		{Namespace: "default", Name: "valid-cm"}: {
 			Data: map[string]string{
 				ParameterKeyServiceType: "ClusterIP",
@@ -266,7 +266,7 @@ func TestValidateGatewayClassParametersRef(t *testing.T) {
 				"unknownKey": "val",
 			},
 		},
-	}
+	})
 
 	t.Run("nil ref", func(t *testing.T) {
 		p, err := ValidateGatewayClassParametersRef(nil, configMaps)
@@ -370,7 +370,7 @@ func TestValidateGatewayClassParametersRef(t *testing.T) {
 }
 
 func TestValidateGatewayParametersRef(t *testing.T) {
-	configMaps := map[types.NamespacedName]*corev1.ConfigMap{
+	configMaps := compileConfigMaps(map[types.NamespacedName]*corev1.ConfigMap{
 		{Namespace: "default", Name: "valid-cm"}: {
 			Data: map[string]string{
 				ParameterKeyServiceType: "ClusterIP",
@@ -381,7 +381,7 @@ func TestValidateGatewayParametersRef(t *testing.T) {
 				"unknownKey": "val",
 			},
 		},
-	}
+	})
 
 	t.Run("nil ref", func(t *testing.T) {
 		p, err := ValidateGatewayParametersRef(nil, "default", configMaps)

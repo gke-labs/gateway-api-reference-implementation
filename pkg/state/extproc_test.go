@@ -799,9 +799,9 @@ func TestCompileHTTPRoute_ExtensionRef_Section13Conditions(t *testing.T) {
 				policyStatus := ComputeDesiredBackendTLSPolicyStatus(
 					compiled.BackendTLSPolicies.PolicyForService(extSvcKey, "grpc-tls"),
 					compiled,
-					map[types.NamespacedName]*corev1.ConfigMap{
+					compileConfigMaps(map[types.NamespacedName]*corev1.ConfigMap{
 						{Namespace: "redirect-system", Name: "extproc-ca"}: validCAConfigMap,
-					},
+					}),
 					controllerName,
 				)
 				if len(policyStatus.Ancestors) != 1 || string(policyStatus.Ancestors[0].AncestorRef.Name) != "test-gw" {
@@ -820,7 +820,7 @@ func TestCompileHTTPRoute_ExtensionRef_Section13Conditions(t *testing.T) {
 				HTTPRoutes:         []*gatewayv1.HTTPRoute{tc.route},
 				Services:           tc.services,
 				BackendTLSPolicies: tc.backendTLSPolicies,
-				ConfigMaps:         tc.configMaps,
+				ConfigMaps:         compileConfigMaps(tc.configMaps),
 				ExtProcServices:    tc.extProcServices,
 				ControllerName:     controllerName,
 			})
@@ -1046,12 +1046,12 @@ func TestExtensionRef_GatewayBackendClientCert(t *testing.T) {
 				},
 			},
 		},
-		ConfigMaps: map[types.NamespacedName]*corev1.ConfigMap{
+		ConfigMaps: compileConfigMaps(map[types.NamespacedName]*corev1.ConfigMap{
 			{Namespace: "redirect-system", Name: "extproc-ca"}: caConfigMap,
-		},
-		Secrets: map[types.NamespacedName]*corev1.Secret{
+		}),
+		Secrets: compileSecrets(map[types.NamespacedName]*corev1.Secret{
 			{Namespace: "default", Name: "gw-client-cert"}: clientCertSecret,
-		},
+		}),
 		ExtProcServices: map[schema.GroupKind]string{
 			vanityGK: "redirect-system/extproc-tls:9443",
 			plainGK:  "redirect-system/extproc-plain:9001",

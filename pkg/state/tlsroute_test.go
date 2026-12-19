@@ -975,7 +975,7 @@ func TestTLSRoute_InvalidNoMatchingListener(t *testing.T) {
 			GatewayClasses: []*gatewayv1.GatewayClass{gc},
 			TLSRoutes:      []*gatewayv1.TLSRoute{route},
 			Services:       services,
-			Secrets:        map[types.NamespacedName]*corev1.Secret{{Namespace: "default", Name: "cert-secret"}: secret},
+			Secrets:        compileSecrets(map[types.NamespacedName]*corev1.Secret{{Namespace: "default", Name: "cert-secret"}: secret}),
 			ControllerName: "example.net/gateway-controller",
 		}
 		outputs := ComputeOutputs(inputs)
@@ -1096,7 +1096,7 @@ func TestTLSRoute_TerminateListener_SupportedKinds(t *testing.T) {
 		GatewayAddresses: map[types.NamespacedName][]gatewayv1.GatewayStatusAddress{
 			{Namespace: "default", Name: gw.Name}: {{Value: "192.0.2.1"}},
 		},
-		Secrets:        secrets,
+		Secrets:        compileSecrets(secrets),
 		ControllerName: "example.net/gateway-controller",
 	}
 
@@ -1230,7 +1230,7 @@ func TestTLSRoute_BindsToTerminateListener(t *testing.T) {
 		GatewayClasses: []*gatewayv1.GatewayClass{gc},
 		TLSRoutes:      []*gatewayv1.TLSRoute{route},
 		Services:       services,
-		Secrets:        secrets,
+		Secrets:        compileSecrets(secrets),
 		ControllerName: "example.net/gateway-controller",
 	}
 
@@ -1416,7 +1416,7 @@ func TestTLSRoute_MixedTerminationGateway(t *testing.T) {
 		GatewayClasses: []*gatewayv1.GatewayClass{gc},
 		TLSRoutes:      []*gatewayv1.TLSRoute{routeTerminate, routePassthrough},
 		Services:       services,
-		Secrets:        secrets,
+		Secrets:        compileSecrets(secrets),
 		ControllerName: "example.net/gateway-controller",
 	}
 
@@ -1590,7 +1590,7 @@ func TestTLSRoute_WeightedBackendsSelection(t *testing.T) {
 		GatewayClasses: []*gatewayv1.GatewayClass{gc},
 		TLSRoutes:      []*gatewayv1.TLSRoute{route},
 		Services:       services,
-		Secrets:        secrets,
+		Secrets:        compileSecrets(secrets),
 		ControllerName: "example.net/gateway-controller",
 	}
 
@@ -1718,12 +1718,12 @@ func TestTLSRoute_BackendTLSPolicy(t *testing.T) {
 				Services: map[types.NamespacedName]*corev1.Service{
 					{Namespace: "default", Name: "tls-backend"}: {ObjectMeta: metav1.ObjectMeta{Name: "tls-backend", Namespace: "default"}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 443}}}},
 				},
-				ConfigMaps: map[types.NamespacedName]*corev1.ConfigMap{
+				ConfigMaps: compileConfigMaps(map[types.NamespacedName]*corev1.ConfigMap{
 					{Namespace: "default", Name: "backend-ca"}: {ObjectMeta: metav1.ObjectMeta{Name: "backend-ca", Namespace: "default"}, Data: map[string]string{ConfigMapCACertKey: string(caCertPEM)}},
-				},
-				Secrets: map[types.NamespacedName]*corev1.Secret{
+				}),
+				Secrets: compileSecrets(map[types.NamespacedName]*corev1.Secret{
 					{Namespace: "default", Name: "cert-secret"}: {Type: corev1.SecretTypeTLS, Data: map[string][]byte{corev1.TLSCertKey: certPEM, corev1.TLSPrivateKeyKey: keyPEM}},
-				},
+				}),
 				ControllerName: "example.net/gateway-controller",
 			})
 

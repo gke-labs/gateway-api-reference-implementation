@@ -170,8 +170,8 @@ type State struct {
 	udpRoutes                     map[types.NamespacedName]*UDPRouteState
 	backendTLSPolicies            map[types.NamespacedName]*gatewayv1.BackendTLSPolicy
 	services                      map[types.NamespacedName]*corev1.Service
-	configMaps                    map[types.NamespacedName]*corev1.ConfigMap
-	secrets                       map[types.NamespacedName]*corev1.Secret
+	configMaps                    map[types.NamespacedName]*CompiledConfigMap
+	secrets                       map[types.NamespacedName]*CompiledSecret
 	referenceGrants               map[types.NamespacedName]*gatewayv1beta1.ReferenceGrant
 	namespaces                    map[string]*corev1.Namespace
 
@@ -226,8 +226,8 @@ func NewState() *State {
 		udpRoutes:              make(map[types.NamespacedName]*UDPRouteState),
 		backendTLSPolicies:     make(map[types.NamespacedName]*gatewayv1.BackendTLSPolicy),
 		services:               make(map[types.NamespacedName]*corev1.Service),
-		configMaps:             make(map[types.NamespacedName]*corev1.ConfigMap),
-		secrets:                make(map[types.NamespacedName]*corev1.Secret),
+		configMaps:             make(map[types.NamespacedName]*CompiledConfigMap),
+		secrets:                make(map[types.NamespacedName]*CompiledSecret),
 		referenceGrants:        make(map[types.NamespacedName]*gatewayv1beta1.ReferenceGrant),
 		namespaces:             make(map[string]*corev1.Namespace),
 		extProcServices:        make(map[schema.GroupKind]string),
@@ -1073,12 +1073,12 @@ func (s *State) snapshotInputsLocked() ModelInputs {
 		services[k] = v
 	}
 
-	configMaps := make(map[types.NamespacedName]*corev1.ConfigMap)
+	configMaps := make(map[types.NamespacedName]*CompiledConfigMap, len(s.configMaps))
 	for k, v := range s.configMaps {
 		configMaps[k] = v
 	}
 
-	secrets := make(map[types.NamespacedName]*corev1.Secret)
+	secrets := make(map[types.NamespacedName]*CompiledSecret, len(s.secrets))
 	for k, v := range s.secrets {
 		secrets[k] = v
 	}
@@ -1866,16 +1866,20 @@ func (s *State) UpsertSecret(secret *corev1.Secret) {
 	if secret == nil {
 		return
 	}
+	compiled := CompileSecret(secret)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := types.NamespacedName{Namespace: secret.Namespace, Name: secret.Name}
-	old := s.secrets[key]
-	if old != nil && reflect.DeepEqual(old.Data, secret.Data) && reflect.DeepEqual(old.Labels, secret.Labels) {
+	old := s.secrets[compiled.Key]
+	if old != nil && old.equalContent(compiled) {
+		if old.ResourceVersion != compiled.ResourceVersion {
+			s.secrets[compiled.Key] = compiled
+		}
 		return
 	}
 
-	s.secrets[key] = secret.DeepCopy()
+	s.secrets[compiled.Key] = compiled
 	s.revision++
 	s.markDirtyLocked()
 }
@@ -1891,31 +1895,37 @@ func (s *State) DeleteSecret(name types.NamespacedName) {
 	}
 }
 
-func (s *State) GetSecrets() map[types.NamespacedName]*corev1.Secret {
+func (s *State) GetSecrets() map[types.NamespacedName]*CompiledSecret {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	secrets := make(map[types.NamespacedName]*corev1.Secret)
-	for k, v := range s.secrets {
-		secrets[k] = v
+	secrets := make(map[types.NamespacedName]*CompiledSecret, len(s.secrets))
+	for key, compiled := range s.secrets {
+		secrets[key] = compiled
 	}
 	return secrets
 }
 
-func (s *State) UpsertConfigMap(cm *corev1.ConfigMap) {
-	if cm == nil {
+func (s *State) UpsertConfigMap(configMap *corev1.ConfigMap) {
+	if configMap == nil {
 		return
 	}
+	compiled := CompileConfigMap(configMap)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := types.NamespacedName{Namespace: cm.Namespace, Name: cm.Name}
-	old := s.configMaps[key]
-	if old != nil && reflect.DeepEqual(old.Data, cm.Data) && reflect.DeepEqual(old.BinaryData, cm.BinaryData) && reflect.DeepEqual(old.Labels, cm.Labels) {
+	old := s.configMaps[compiled.Key]
+	if old != nil && old.equalContent(compiled) {
+		if old.ResourceVersion != compiled.ResourceVersion ||
+			old.UnknownDataKey != compiled.UnknownDataKey ||
+			old.UnknownBinaryDataKey != compiled.UnknownBinaryDataKey {
+			s.configMaps[compiled.Key] = compiled
+		}
 		return
 	}
 
-	s.configMaps[key] = cm.DeepCopy()
+	s.configMaps[compiled.Key] = compiled
 	s.revision++
 	s.markDirtyLocked()
 }
@@ -1931,15 +1941,15 @@ func (s *State) DeleteConfigMap(name types.NamespacedName) {
 	}
 }
 
-func (s *State) GetConfigMaps() map[types.NamespacedName]*corev1.ConfigMap {
+func (s *State) GetConfigMaps() map[types.NamespacedName]*CompiledConfigMap {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	cms := make(map[types.NamespacedName]*corev1.ConfigMap)
-	for k, v := range s.configMaps {
-		cms[k] = v
+	configMaps := make(map[types.NamespacedName]*CompiledConfigMap, len(s.configMaps))
+	for key, compiled := range s.configMaps {
+		configMaps[key] = compiled
 	}
-	return cms
+	return configMaps
 }
 
 func (s *State) UpsertService(svc *corev1.Service) {
