@@ -88,6 +88,10 @@ var unsupportedFeatures = []features.FeatureName{
 	features.SupportClusterTrustBundle,
 	// Gateway listener filters are experimental and not implemented.
 	features.SupportGatewayListenerFilters,
+	// HTTPRoute ExternalAuth filters are experimental and not implemented.
+	features.SupportHTTPRouteExternalAuth,
+	features.SupportHTTPRouteExternalAuthForwardBody,
+	features.SupportHTTPRouteExternalAuthHTTP,
 
 	// GARI does not implement service mesh (GAMMA).
 	features.SupportMesh,
