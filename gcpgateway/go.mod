@@ -2,6 +2,8 @@ module github.com/gke-labs/gateway-api-reference-implementation/gcpgateway
 
 go 1.27.2
 
+toolchain go1.27.5
+
 require (
 	cloud.google.com/go/auth v0.24.8
 	github.com/gke-labs/gateway-api-reference-implementation v0.0.0-20261024134123-7373c0c33da0

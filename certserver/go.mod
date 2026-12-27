@@ -2,6 +2,8 @@ module github.com/gke-labs/gateway-api-reference-implementation/certserver
 
 go 1.27.2
 
+toolchain go1.27.5
+
 require (
 	github.com/gke-labs/gateway-api-reference-implementation/certserver/api v0.0.0
 	github.com/letsencrypt/pebble/v2 v2.10.3

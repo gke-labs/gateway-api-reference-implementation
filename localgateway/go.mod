@@ -2,6 +2,8 @@ module github.com/gke-labs/gateway-api-reference-implementation/localgateway
 
 go 1.27.2
 
+toolchain go1.27.5
+
 require (
 	github.com/gke-labs/gateway-api-reference-implementation v0.0.0-20261024134123-7373c0c33da0
 	golang.org/x/net v0.65.0
