@@ -16,13 +16,8 @@ package gari_test
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/pem"
-	"math/big"
 	"strings"
 	"testing"
 	"time"
@@ -41,39 +36,9 @@ import (
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/controller"
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/gari"
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/state"
+	"github.com/gke-labs/gateway-api-reference-implementation/pkg/testdataplane"
 	"github.com/gke-labs/gateway-api-reference-implementation/pkg/testenv"
 )
-
-func generateTestCertAndKey(t *testing.T, cn string, isCA bool) ([]byte, []byte) {
-	t.Helper()
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("failed to generate key: %v", err)
-	}
-	tmpl := x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: cn},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		IsCA:                  isCA,
-		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-	}
-	if isCA {
-		tmpl.KeyUsage |= x509.KeyUsageCertSign
-	}
-	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
-	if err != nil {
-		t.Fatalf("failed to create cert: %v", err)
-	}
-	keyDER, err := x509.MarshalECPrivateKey(priv)
-	if err != nil {
-		t.Fatalf("failed to marshal key: %v", err)
-	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	return certPEM, keyPEM
-}
 
 func startControllerForTest(t *testing.T, env *testenv.Environment) context.Context {
 	t.Helper()
@@ -81,25 +46,17 @@ func startControllerForTest(t *testing.T, env *testenv.Environment) context.Cont
 	t.Cleanup(cancel)
 
 	opts := gari.DefaultOptions()
-	opts.RestConfig = env.Config
-	opts.Scheme = env.Scheme
-	opts.MetricsAddr = "0"
-	opts.HealthProbeBindAddress = "0"
-	opts.ProxyAddr = ""
-	opts.ProxyHTTPSAddr = ""
-	opts.LeaderElection = false
+	opts.RestConfig, opts.Scheme, opts.LeaderElection = env.Config, env.Scheme, false
+	opts.MetricsAddr, opts.HealthProbeBindAddress, opts.ProxyAddr, opts.ProxyHTTPSAddr = "0", "0", "", ""
 
 	mgr, err := ctrl.NewManager(env.Config, ctrl.Options{
-		Scheme:  env.Scheme,
-		Metrics: metricsserver.Options{BindAddress: "0"},
-		Controller: config.Controller{
-			SkipNameValidation: state.Ptr(true),
-		},
+		Scheme:     env.Scheme,
+		Metrics:    metricsserver.Options{BindAddress: "0"},
+		Controller: config.Controller{SkipNameValidation: state.Ptr(true)},
 	})
 	if err != nil {
 		t.Fatalf("ctrl.NewManager failed: %v", err)
 	}
-
 	server, err := gari.NewWithManager(mgr, opts)
 	if err != nil {
 		t.Fatalf("gari.NewWithManager failed: %v", err)
@@ -115,9 +72,18 @@ func startControllerForTest(t *testing.T, env *testenv.Environment) context.Cont
 	return ctx
 }
 
-func createClusterTrustBundleFixtures(t *testing.T, ctx context.Context, c client.Client, bundleName string) {
+func createClusterTrustBundleFixtures(t *testing.T, ctx context.Context, c client.Client, bundleName string) []byte {
 	t.Helper()
-	serverCert, serverKey := generateTestCertAndKey(t, "server.example.com", false)
+	caPEM, serverCert, err := testdataplane.GenerateTestCAAndServerCert()
+	if err != nil {
+		t.Fatalf("GenerateTestCAAndServerCert failed: %v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(serverCert.PrivateKey)
+	if err != nil {
+		t.Fatalf("MarshalPKCS8PrivateKey failed: %v", err)
+	}
+	ctbRef := gatewayv1.ObjectReference{Group: state.ClusterTrustBundleGroup, Kind: state.ClusterTrustBundleKind, Name: gatewayv1.ObjectName(bundleName)}
+
 	objects := []client.Object{
 		&gatewayv1.GatewayClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "gari-class"},
@@ -125,7 +91,10 @@ func createClusterTrustBundleFixtures(t *testing.T, ctx context.Context, c clien
 		},
 		&corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "server-cert"},
-			Data:       map[string][]byte{corev1.TLSCertKey: serverCert, corev1.TLSPrivateKeyKey: serverKey},
+			Data: map[string][]byte{
+				corev1.TLSCertKey:       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverCert.Certificate[0]}),
+				corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
+			},
 		},
 		&corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "backend-svc"},
@@ -138,9 +107,7 @@ func createClusterTrustBundleFixtures(t *testing.T, ctx context.Context, c clien
 				Listeners: []gatewayv1.Listener{
 					{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType},
 					{
-						Name:     "https",
-						Port:     443,
-						Protocol: gatewayv1.HTTPSProtocolType,
+						Name: "https", Port: 443, Protocol: gatewayv1.HTTPSProtocolType,
 						TLS: &gatewayv1.ListenerTLSConfig{
 							Mode:            state.Ptr(gatewayv1.TLSModeTerminate),
 							CertificateRefs: []gatewayv1.SecretObjectReference{{Name: "server-cert"}},
@@ -149,15 +116,7 @@ func createClusterTrustBundleFixtures(t *testing.T, ctx context.Context, c clien
 				},
 				TLS: &gatewayv1.GatewayTLSConfig{
 					Frontend: &gatewayv1.FrontendTLSConfig{
-						Default: gatewayv1.TLSConfig{
-							Validation: &gatewayv1.FrontendTLSValidation{
-								CACertificateRefs: []gatewayv1.ObjectReference{{
-									Group: state.ClusterTrustBundleGroup,
-									Kind:  state.ClusterTrustBundleKind,
-									Name:  gatewayv1.ObjectName(bundleName),
-								}},
-							},
-						},
+						Default: gatewayv1.TLSConfig{Validation: &gatewayv1.FrontendTLSValidation{CACertificateRefs: []gatewayv1.ObjectReference{ctbRef}}},
 					},
 				},
 			},
@@ -165,38 +124,19 @@ func createClusterTrustBundleFixtures(t *testing.T, ctx context.Context, c clien
 		&gatewayv1.HTTPRoute{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "route"},
 			Spec: gatewayv1.HTTPRouteSpec{
-				CommonRouteSpec: gatewayv1.CommonRouteSpec{
-					ParentRefs: []gatewayv1.ParentReference{{Name: "gw", SectionName: state.Ptr(gatewayv1.SectionName("http"))}},
-				},
-				Rules: []gatewayv1.HTTPRouteRule{{
-					BackendRefs: []gatewayv1.HTTPBackendRef{{
-						BackendRef: gatewayv1.BackendRef{
-							BackendObjectReference: gatewayv1.BackendObjectReference{
-								Name: "backend-svc",
-								Port: state.Ptr(gatewayv1.PortNumber(443)),
-							},
-						},
-					}},
-				}},
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gw", SectionName: state.Ptr(gatewayv1.SectionName("http"))}}},
+				Rules: []gatewayv1.HTTPRouteRule{{BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+					BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend-svc", Port: state.Ptr(gatewayv1.PortNumber(443))},
+				}}}}},
 			},
 		},
 		&gatewayv1.BackendTLSPolicy{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "btls"},
 			Spec: gatewayv1.BackendTLSPolicySpec{
-				TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
-					LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{
-						Group: "",
-						Kind:  "Service",
-						Name:  "backend-svc",
-					},
-				}},
+				TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Kind: "Service", Name: "backend-svc"}}},
 				Validation: gatewayv1.BackendTLSPolicyValidation{
-					Hostname: "backend.example.com",
-					CACertificateRefs: []gatewayv1.LocalObjectReference{{
-						Group: state.ClusterTrustBundleGroup,
-						Kind:  state.ClusterTrustBundleKind,
-						Name:  gatewayv1.ObjectName(bundleName),
-					}},
+					Hostname:          "backend.example.com",
+					CACertificateRefs: []gatewayv1.LocalObjectReference{{Group: ctbRef.Group, Kind: ctbRef.Kind, Name: ctbRef.Name}},
 				},
 			},
 		},
@@ -205,6 +145,59 @@ func createClusterTrustBundleFixtures(t *testing.T, ctx context.Context, c clien
 		if err := c.Create(ctx, obj); err != nil {
 			t.Fatalf("failed to create %T %s: %v", obj, obj.GetName(), err)
 		}
+	}
+	return caPEM
+}
+
+func waitForBundleConditions(t *testing.T, ctx context.Context, c client.Client, wantResolved bool, wantMsgSubstr string) {
+	t.Helper()
+	wantStatus := metav1.ConditionFalse
+	if wantResolved {
+		wantStatus = metav1.ConditionTrue
+	}
+	err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
+		var gw gatewayv1.Gateway
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "gw"}, &gw); err != nil {
+			return false, nil
+		}
+		var httpOK, httpsOK bool
+		for _, l := range gw.Status.Listeners {
+			if l.Name == "http" {
+				cond := state.FindCondition(l.Conditions, string(gatewayv1.ListenerConditionAccepted))
+				httpOK = cond != nil && cond.Status == metav1.ConditionTrue
+			}
+			if l.Name == "https" {
+				cond := state.FindCondition(l.Conditions, string(gatewayv1.ListenerConditionResolvedRefs))
+				httpsOK = cond != nil && cond.Status == wantStatus &&
+					(wantResolved || cond.Reason == string(gatewayv1.ListenerReasonInvalidCACertificateRef)) &&
+					strings.Contains(cond.Message, wantMsgSubstr)
+			}
+		}
+		if !httpOK || !httpsOK {
+			return false, nil
+		}
+
+		var btls gatewayv1.BackendTLSPolicy
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "btls"}, &btls); err != nil {
+			return false, nil
+		}
+		for _, anc := range btls.Status.Ancestors {
+			res := state.FindCondition(anc.Conditions, string(gatewayv1.BackendTLSPolicyConditionResolvedRefs))
+			if res == nil || res.Status != wantStatus || !strings.Contains(res.Message, wantMsgSubstr) {
+				continue
+			}
+			if !wantResolved && res.Reason == string(gatewayv1.BackendTLSPolicyReasonInvalidCACertificateRef) {
+				return true, nil
+			}
+			acc := state.FindCondition(anc.Conditions, string(gatewayv1.PolicyConditionAccepted))
+			if wantResolved && acc != nil && acc.Status == metav1.ConditionTrue {
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	if err != nil {
+		t.Fatalf("timed out waiting for ClusterTrustBundle conditions (wantResolved=%v, msg=%q): %v", wantResolved, wantMsgSubstr, err)
 	}
 }
 
@@ -229,50 +222,7 @@ func TestClusterTrustBundle_APIUnavailable(t *testing.T) {
 
 	ctx := startControllerForTest(t, env)
 	createClusterTrustBundleFixtures(t, ctx, env.Client, "shared-ca")
-
-	// Verify the controller still reconciles unaffected listeners while reporting clear errors on ClusterTrustBundle refs.
-	err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
-		var gw gatewayv1.Gateway
-		if err := env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "gw"}, &gw); err != nil {
-			return false, nil
-		}
-		var httpAccepted, httpsRejected bool
-		for _, l := range gw.Status.Listeners {
-			for _, c := range l.Conditions {
-				if l.Name == "http" && c.Type == string(gatewayv1.ListenerConditionAccepted) && c.Status == metav1.ConditionTrue {
-					httpAccepted = true
-				}
-				if l.Name == "https" && c.Type == string(gatewayv1.ListenerConditionResolvedRefs) &&
-					c.Status == metav1.ConditionFalse &&
-					c.Reason == string(gatewayv1.ListenerReasonInvalidCACertificateRef) &&
-					strings.Contains(c.Message, "not served by the cluster") {
-					httpsRejected = true
-				}
-			}
-		}
-		if !httpAccepted || !httpsRejected {
-			return false, nil
-		}
-
-		var btls gatewayv1.BackendTLSPolicy
-		if err := env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "btls"}, &btls); err != nil {
-			return false, nil
-		}
-		for _, anc := range btls.Status.Ancestors {
-			for _, c := range anc.Conditions {
-				if c.Type == string(gatewayv1.BackendTLSPolicyConditionResolvedRefs) &&
-					c.Status == metav1.ConditionFalse &&
-					c.Reason == string(gatewayv1.BackendTLSPolicyReasonInvalidCACertificateRef) &&
-					strings.Contains(c.Message, "not served by the cluster") {
-					return true, nil
-				}
-			}
-		}
-		return false, nil
-	})
-	if err != nil {
-		t.Fatalf("timed out waiting for expected conditions without ClusterTrustBundle API: %v", err)
-	}
+	waitForBundleConditions(t, ctx, env.Client, false, "not served by the cluster")
 }
 
 func TestClusterTrustBundle_WatchAndReconcile(t *testing.T) {
@@ -280,101 +230,20 @@ func TestClusterTrustBundle_WatchAndReconcile(t *testing.T) {
 	ctx := startControllerForTest(t, env)
 
 	const bundleName = "watched-ca"
-	createClusterTrustBundleFixtures(t, ctx, env.Client, bundleName)
+	caPEM := createClusterTrustBundleFixtures(t, ctx, env.Client, bundleName)
+	waitForBundleConditions(t, ctx, env.Client, false, "")
 
-	// Wait for missing-bundle conditions before the ClusterTrustBundle is created.
-	err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
-		var gw gatewayv1.Gateway
-		if err := env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "gw"}, &gw); err != nil {
-			return false, nil
-		}
-		var httpsMissing bool
-		for _, l := range gw.Status.Listeners {
-			if l.Name != "https" {
-				continue
-			}
-			for _, c := range l.Conditions {
-				if c.Type == string(gatewayv1.ListenerConditionResolvedRefs) &&
-					c.Status == metav1.ConditionFalse &&
-					c.Reason == string(gatewayv1.ListenerReasonInvalidCACertificateRef) {
-					httpsMissing = true
-				}
-			}
-		}
-		if !httpsMissing {
-			return false, nil
-		}
-		var btls gatewayv1.BackendTLSPolicy
-		if err := env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "btls"}, &btls); err != nil {
-			return false, nil
-		}
-		for _, anc := range btls.Status.Ancestors {
-			for _, c := range anc.Conditions {
-				if c.Type == string(gatewayv1.BackendTLSPolicyConditionResolvedRefs) &&
-					c.Status == metav1.ConditionFalse &&
-					c.Reason == string(gatewayv1.BackendTLSPolicyReasonInvalidCACertificateRef) {
-					return true, nil
-				}
-			}
-		}
-		return false, nil
-	})
-	if err != nil {
-		t.Fatalf("timed out waiting for initial missing ClusterTrustBundle conditions: %v", err)
-	}
-
-	// Create the ClusterTrustBundle and verify the watch triggers reconciliation for both Gateway and BackendTLSPolicy.
-	caCert, _ := generateTestCertAndKey(t, "ca.example.com", true)
 	ctb := &certificatesv1.ClusterTrustBundle{
 		ObjectMeta: metav1.ObjectMeta{Name: bundleName},
-		Spec: certificatesv1.ClusterTrustBundleSpec{
-			TrustBundle: string(caCert),
-		},
+		Spec:       certificatesv1.ClusterTrustBundleSpec{TrustBundle: string(caPEM)},
 	}
 	if err := env.Client.Create(ctx, ctb); err != nil {
 		t.Fatalf("failed to create ClusterTrustBundle: %v", err)
 	}
+	waitForBundleConditions(t, ctx, env.Client, true, "")
 
-	err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
-		var gw gatewayv1.Gateway
-		if err := env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "gw"}, &gw); err != nil {
-			return false, nil
-		}
-		var httpsResolved bool
-		for _, l := range gw.Status.Listeners {
-			if l.Name != "https" {
-				continue
-			}
-			for _, c := range l.Conditions {
-				if c.Type == string(gatewayv1.ListenerConditionResolvedRefs) && c.Status == metav1.ConditionTrue {
-					httpsResolved = true
-				}
-			}
-		}
-		if !httpsResolved {
-			return false, nil
-		}
-		var btls gatewayv1.BackendTLSPolicy
-		if err := env.Client.Get(ctx, types.NamespacedName{Namespace: "default", Name: "btls"}, &btls); err != nil {
-			return false, nil
-		}
-		for _, anc := range btls.Status.Ancestors {
-			var accepted, resolved bool
-			for _, c := range anc.Conditions {
-				if c.Type == string(gatewayv1.PolicyConditionAccepted) && c.Status == metav1.ConditionTrue {
-					accepted = true
-				}
-				if c.Type == string(gatewayv1.BackendTLSPolicyConditionResolvedRefs) && c.Status == metav1.ConditionTrue {
-					resolved = true
-				}
-			}
-			if accepted && resolved {
-				return true, nil
-			}
-		}
-		return false, nil
-	})
-	if err != nil {
-		t.Fatalf("timed out waiting for ClusterTrustBundle reconciliation to succeed: %v", err)
+	if err := env.Client.Delete(ctx, ctb); err != nil {
+		t.Fatalf("failed to delete ClusterTrustBundle: %v", err)
 	}
+	waitForBundleConditions(t, ctx, env.Client, false, "")
 }
