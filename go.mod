@@ -11,7 +11,7 @@ require (
 	github.com/google/go-cmp v0.7.0
 	github.com/klauspost/compress v1.21.0
 	github.com/prometheus/client_golang v1.25.0
-	github.com/quic-go/quic-go v0.66.0
+	github.com/quic-go/quic-go v0.67.0
 	go.etcd.io/bbolt v1.5.1
 	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
