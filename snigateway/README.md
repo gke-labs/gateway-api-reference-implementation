@@ -245,7 +245,7 @@ Before deploying the controller, complete these prerequisites:
 1. Verify that cluster nodes run Linux 5.6 or later and that the cluster allows outbound UDP traffic to the frontend's WireGuard port (default `51820/udp`).
 2. Install the Gateway API CRDs. For example, run:
    ```bash
-   kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
+   kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/standard-install.yaml
    ```
 3. Create the target namespace if it does not already exist, ensure its Pod Security Standard allows `CAP_NET_ADMIN` and `allowPrivilegeEscalation: true` (the `restricted` level does not), and create the `snigateway-client-cert` Secret in that namespace as shown in Step 3.
 4. Set the `--frontend` argument in `snigateway/k8s/controller.yaml` to the address (`<host-or-ip>:443`) of your `snigateway-frontend` instance. `controller.yaml` ships with `--frontend=snigateway-frontend.example.com:443`. Deployment tools apply the manifest as written.

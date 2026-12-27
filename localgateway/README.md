@@ -24,7 +24,7 @@
 - A Kubernetes cluster with CNI `hostPort` (portmap) support, such as kubeadm or kind.
 - Standard Gateway API CRDs installed:
   ```bash
-  kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
+  kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/standard-install.yaml
   ```
 
 ### 2. Deploy localgateway
