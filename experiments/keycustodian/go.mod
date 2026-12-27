@@ -2,6 +2,8 @@ module github.com/gke-labs/gateway-api-reference-implementation/experiments/keyc
 
 go 1.27.2
 
+toolchain go1.27.5
+
 require (
 	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.86.0

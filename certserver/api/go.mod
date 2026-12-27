@@ -2,6 +2,8 @@ module github.com/gke-labs/gateway-api-reference-implementation/certserver/api
 
 go 1.27.2
 
+toolchain go1.27.5
+
 require (
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
