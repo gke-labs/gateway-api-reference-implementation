@@ -146,7 +146,7 @@ func (h *Harness) DumpDeploymentLogs(namespace, name string) {
 
 func (h *Harness) InstallGatewayAPI() {
 	h.T.Log("Installing Gateway API CRDs")
-	h.KubectlApplyWithRetry("-f", "https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml")
+	h.KubectlApplyWithRetry("-f", "https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/standard-install.yaml")
 }
 
 func (h *Harness) CreateGenericSecret(name, namespace string, data map[string][]byte) {
