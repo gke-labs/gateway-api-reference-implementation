@@ -311,19 +311,17 @@ func (l *sniListener) terminateTLSToBackend(clientConn net.Conn, selected state.
 	default:
 	}
 
-	if len(selected.Certificates) == 0 && !l.p.HasCertificate(sniHostname) {
+	if len(selected.Certificates) == 0 {
 		klog.Errorf("no certificate found for SNI %q", sniHostname)
 		closeConn(clientConn)
 		return
 	}
 
 	tlsConfig := l.p.TLSConfig()
-	if len(selected.Certificates) > 0 {
-		selectedListeners := []state.InternalListener{selected}
-		tlsConfig.GetConfigForClient = nil
-		tlsConfig.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			return selectMatchedListenersCertificate(selectedListeners, hello)
-		}
+	selectedListeners := []state.InternalListener{selected}
+	tlsConfig.GetConfigForClient = nil
+	tlsConfig.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return selectMatchedListenersCertificate(selectedListeners, hello)
 	}
 	tlsConn := tls.Server(clientConn, tlsConfig)
 	if err := clientConn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {

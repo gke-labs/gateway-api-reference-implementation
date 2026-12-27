@@ -1338,7 +1338,7 @@ func TestStreamConfig_OversizedConfigNotSentStreamStaysOpen(t *testing.T) {
 		Listeners: []state.InternalListener{
 			{Name: "http", Port: 80, Protocol: "HTTP"},
 		},
-		DefaultCertID: hugePayload,
+		BackendClientCertID: hugePayload,
 	}
 
 	gateway := &gatewayv1.Gateway{

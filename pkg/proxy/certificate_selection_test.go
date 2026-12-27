@@ -121,14 +121,13 @@ func assertGetCertificateOnPort(t *testing.T, p *Proxy, port int, serverName str
 func TestGetCertificate_SameHostnameDifferentPorts(t *testing.T) {
 	certificate1, certificate2 := testCertificate(t, "shared.example.com"), testCertificate(t, "shared.example.com")
 	certificateA, certificateB := testCertificate(t, "a.example.com"), testCertificate(t, "b.example.com")
-	defaultCertificate := testCertificate(t, "default.example.com")
 
 	p := NewProxy()
 	address1, port1 := startTLSListenerOnPort(t, p)
 	address2, port2 := startTLSListenerOnPort(t, p)
 
-	// Exercise DataplaneConfig serialization with a colliding flat HostCertificates map
-	// and verify both same-hostname selection and cross-port isolation.
+	// Exercise DataplaneConfig serialization and verify both same-hostname
+	// selection and cross-port isolation.
 	config, err := state.BuildDataplaneConfig(
 		types.NamespacedName{Namespace: "default", Name: "gw"},
 		[]state.InternalListener{
@@ -138,8 +137,6 @@ func TestGetCertificate_SameHostnameDifferentPorts(t *testing.T) {
 			httpsListener(port2, "b.example.com", certificateB),
 		},
 		nil,
-		map[string]*tls.Certificate{"shared.example.com": certificate1, "a.example.com": certificateA, "b.example.com": certificateB},
-		defaultCertificate,
 		nil,
 	)
 	if err != nil {
@@ -166,7 +163,6 @@ func TestGetCertificate_Selection(t *testing.T) {
 	catchAllCertificate := testCertificate(t, "catchall.invalid")
 	shared443Certificate, shared8443Certificate := testCertificate(t, "shared.example.com"), testCertificate(t, "shared.example.com")
 	certificateA, certificateB := testCertificate(t, "a.example.com"), testCertificate(t, "b.example.com")
-	defaultCertificate := testCertificate(t, "default.example.com")
 
 	tests := []struct {
 		name      string
@@ -174,6 +170,16 @@ func TestGetCertificate_Selection(t *testing.T) {
 		listeners []state.InternalListener
 		queries   []certificateQuery
 	}{
+		{
+			name:      "no listeners configured fails handshake",
+			listeners: nil,
+			queries:   []certificateQuery{{"a.example.com", nil}, {"", nil}},
+		},
+		{
+			name:      "matched listener without certificates fails handshake",
+			listeners: []state.InternalListener{httpsListener(443, "a.example.com")},
+			queries:   []certificateQuery{{"a.example.com", nil}},
+		},
 		{
 			name: "longest matching hostname precedence",
 			listeners: []state.InternalListener{
@@ -205,7 +211,7 @@ func TestGetCertificate_Selection(t *testing.T) {
 			queries:   []certificateQuery{{"b.example.com", certificateB}, {"c.example.com", certificateA}},
 		},
 		{
-			name:      "unmatched and empty SNI fail instead of serving default cert",
+			name:      "unmatched and empty SNI fail handshake",
 			listeners: []state.InternalListener{httpsListener(443, "a.example.com", certificateA)},
 			queries:   []certificateQuery{{"unknown.example.com", nil}, {"", nil}},
 		},
@@ -255,8 +261,9 @@ func TestGetCertificate_Selection(t *testing.T) {
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
 			p := NewProxy()
-			p.UpdateCertificates(map[string]*tls.Certificate{"a.example.com": certificateA}, defaultCertificate)
-			p.UpdateConfig(testCase.listeners, nil)
+			if err := p.UpdateConfig(testCase.listeners, nil); err != nil {
+				t.Fatalf("UpdateConfig failed: %v", err)
+			}
 			port := testCase.localPort
 			if port == 0 {
 				port = 443
@@ -285,10 +292,10 @@ func TestSNIListener_TLSTerminateUsesListenerCertificates(t *testing.T) {
 	rawListener := listenLocal(t)
 	rawPort := gatewayv1.PortNumber(rawListener.Addr().(*net.TCPAddr).Port)
 
-	// Populate only per-listener Certificates (no flat UpdateCertificates call)
-	// and include an HTTPS listener sharing the hostname on the local port to
-	// ensure TLS terminate serves the already-matched TLS listener's certificate.
-	p.UpdateConfig([]state.InternalListener{
+	// Populate per-listener Certificates on the TLS-terminating listener and include
+	// an HTTPS listener sharing the hostname on the local port to ensure TLS terminate
+	// serves the already-matched TLS listener's certificate.
+	if err := p.UpdateConfig([]state.InternalListener{
 		{
 			Name:         "tls-terminate",
 			Protocol:     gatewayv1.TLSProtocolType,
@@ -299,7 +306,9 @@ func TestSNIListener_TLSTerminateUsesListenerCertificates(t *testing.T) {
 			TLSBackends:  map[string][]state.InternalTLSBackend{"terminate.example.com": {{Target: echoListener.Addr().String(), Weight: 1}}},
 		},
 		httpsListener(rawPort, "terminate.example.com", httpsCertificate),
-	}, nil)
+	}, nil); err != nil {
+		t.Fatalf("UpdateConfig failed: %v", err)
+	}
 
 	sniListener := p.NewSNIListener(rawListener)
 	t.Cleanup(func() { _ = sniListener.Close() })

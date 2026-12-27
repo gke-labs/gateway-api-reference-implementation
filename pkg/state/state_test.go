@@ -16,7 +16,6 @@ package state
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"slices"
@@ -2577,9 +2576,6 @@ func (c *countingProxyUpdater) UpdateConfig(listeners []InternalListener, routes
 	defer c.mu.Unlock()
 	c.updateCount++
 	return nil
-}
-
-func (c *countingProxyUpdater) UpdateCertificates(certs map[string]*tls.Certificate, defaultCert *tls.Certificate) {
 }
 
 func (c *countingProxyUpdater) UpdateChallenges(challenges []HTTP01Challenge) {

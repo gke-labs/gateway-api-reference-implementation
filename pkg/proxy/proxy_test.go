@@ -5715,11 +5715,12 @@ func TestProxy_ListenerIsolation_RealSockets(t *testing.T) {
 			}},
 		}
 		listener := state.InternalListener{
-			Name:     "https-val",
-			Protocol: gatewayv1.HTTPSProtocolType,
-			Port:     443,
-			Hostname: "val.example.com",
-			Routes:   []state.InternalRoute{route},
+			Name:         "https-val",
+			Protocol:     gatewayv1.HTTPSProtocolType,
+			Port:         443,
+			Hostname:     "val.example.com",
+			Routes:       []state.InternalRoute{route},
+			Certificates: []*tls.Certificate{&serverCert},
 			ClientValidation: &state.InternalClientValidation{
 				CACertPEMs: [][]byte{caPEM},
 				Mode:       gatewayv1.AllowValidOnly,
@@ -5727,7 +5728,6 @@ func TestProxy_ListenerIsolation_RealSockets(t *testing.T) {
 		}
 
 		p := NewProxy()
-		p.UpdateCertificates(map[string]*tls.Certificate{"val.example.com": &serverCert}, &serverCert)
 		p.UpdateConfig([]state.InternalListener{listener}, []state.InternalRoute{route})
 
 		httpsAddr, _ := startRealProxyServers(t, p)
@@ -5777,15 +5777,11 @@ func TestProxy_ListenerIsolation_RealSockets(t *testing.T) {
 			}},
 		}
 		listeners := []state.InternalListener{
-			{Name: "https-a", Protocol: gatewayv1.HTTPSProtocolType, Port: 443, Hostname: "a.example.com", Routes: []state.InternalRoute{routeA}},
-			{Name: "https-b", Protocol: gatewayv1.HTTPSProtocolType, Port: 443, Hostname: "b.example.com", Routes: []state.InternalRoute{routeB}},
+			{Name: "https-a", Protocol: gatewayv1.HTTPSProtocolType, Port: 443, Hostname: "a.example.com", Routes: []state.InternalRoute{routeA}, Certificates: []*tls.Certificate{&serverCertA}},
+			{Name: "https-b", Protocol: gatewayv1.HTTPSProtocolType, Port: 443, Hostname: "b.example.com", Routes: []state.InternalRoute{routeB}, Certificates: []*tls.Certificate{&serverCertB}},
 		}
 
 		p := NewProxy()
-		p.UpdateCertificates(map[string]*tls.Certificate{
-			"a.example.com": &serverCertA,
-			"b.example.com": &serverCertB,
-		}, &serverCertA)
 		p.UpdateConfig(listeners, []state.InternalRoute{routeA, routeB})
 
 		httpsAddr, _ := startRealProxyServers(t, p)
